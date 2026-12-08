@@ -26,6 +26,8 @@ pub struct Picker {
     pub selected: usize,
 }
 
+const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
 pub struct App {
     pub screen: Screen,
     pub should_quit: bool,
@@ -33,6 +35,10 @@ pub struct App {
     pub messages: Vec<ChatMessage>,
     pub provider: ProviderId,
     pub model: &'static str,
+    pub path: String,
+    pub effort: &'static str,
+    pub auto_mode: bool,
+    pub agents: u8,
     pub picker: Option<Picker>,
     pub auth_status: [AuthStatus; 3],
 }
@@ -85,6 +91,10 @@ impl App {
             messages,
             provider,
             model,
+            path: "~/".to_string(),
+            effort: "medium",
+            auto_mode: true,
+            agents: 0,
             picker: None,
             auth_status: ProviderId::ALL.map(auth::status),
         }
@@ -151,6 +161,7 @@ impl App {
             Screen::Chat => match key.code {
                 KeyCode::Esc => self.should_quit = true,
                 KeyCode::Enter => self.submit(),
+                KeyCode::BackTab => self.auto_mode = !self.auto_mode,
                 KeyCode::Backspace => {
                     self.input.pop();
                 }
@@ -259,8 +270,10 @@ impl App {
         match command {
             "/model" | "/models" => self.command_model(argument),
             "/provider" => self.command_provider(argument),
+            "/effort" => self.command_effort(argument),
             "/help" => self.system(
-                "Commands: /model [provider/model], /provider [id], /help, /quit.".to_string(),
+                "Commands: /model [provider/model], /provider [id], /effort [low|medium|high], /help, /quit."
+                    .to_string(),
             ),
             "/quit" | "/exit" => self.should_quit = true,
             other => self.system(format!("Unknown command {other}. Try /help.")),
@@ -297,6 +310,27 @@ impl App {
         match result {
             Ok(model) => self.select_model(model, true),
             Err(err) => self.system(err),
+        }
+    }
+
+    fn command_effort(&mut self, argument: Option<&str>) {
+        let Some(value) = argument else {
+            let index = EFFORTS
+                .iter()
+                .position(|effort| *effort == self.effort)
+                .unwrap_or(1);
+            self.effort = EFFORTS[(index + 1) % EFFORTS.len()];
+            self.system(format!("Effort set to {}.", self.effort));
+            return;
+        };
+
+        if let Some(effort) = EFFORTS.iter().find(|effort| **effort == value) {
+            self.effort = effort;
+            self.system(format!("Effort set to {}.", self.effort));
+        } else {
+            self.system(format!(
+                "Unknown effort '{value}'. Use low, medium or high."
+            ));
         }
     }
 

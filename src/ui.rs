@@ -15,6 +15,9 @@ const MUTED: Color = Color::Rgb(132, 128, 148);
 const BORDER: Color = Color::Rgb(58, 46, 72);
 const OK: Color = Color::Rgb(142, 214, 154);
 const MISSING: Color = Color::Rgb(226, 120, 120);
+const PATH_COLOR: Color = Color::Rgb(92, 164, 255);
+const EFFORT_COLOR: Color = Color::Rgb(255, 120, 200);
+const QUOTA_COLOR: Color = Color::Rgb(110, 170, 255);
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -60,38 +63,14 @@ fn draw_splash(frame: &mut Frame, app: &App) {
 
 fn draw_chat(frame: &mut Frame, app: &App) {
     let chunks = Layout::vertical([
-        Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(frame.area());
-
-    let status = app.auth_status[app.provider.index()];
-    let status_color = if status.is_ready() { OK } else { MISSING };
-
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " dani ",
-            Style::default()
-                .bg(ACCENT)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            app.provider.slug(),
-            Style::default()
-                .fg(provider_color(app.provider))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" / ", Style::default().fg(BORDER)),
-        Span::styled(app.model, Style::default().fg(Color::Rgb(226, 214, 238))),
-        Span::raw("  "),
-        Span::styled(status.label(), Style::default().fg(status_color)),
-    ]))
-    .style(Style::default().bg(PANEL));
-    frame.render_widget(header, chunks[0]);
 
     let mut lines: Vec<Line> = Vec::new();
     for message in &app.messages {
@@ -122,54 +101,88 @@ fn draw_chat(frame: &mut Frame, app: &App) {
         lines.push(Line::from(""));
     }
 
-    let visible = chunks[1].height as usize;
+    let visible = chunks[0].height as usize;
     let scroll = lines.len().saturating_sub(visible) as u16;
-
     let transcript = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::LEFT)
-                .border_style(Style::default().fg(BORDER)),
-        )
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
-    frame.render_widget(transcript, chunks[1]);
+    frame.render_widget(transcript, chunks[0]);
 
-    let input = Paragraph::new(Line::from(vec![
-        Span::styled(
-            "> ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(app.input.as_str()),
-        Span::styled("▌", Style::default().fg(ACCENT)),
-    ]))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" message ")
-            .border_style(Style::default().fg(BORDER)),
-    );
-    frame.render_widget(input, chunks[2]);
-
-    let footer = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " Enter ",
-            Style::default().bg(BORDER).fg(Color::Rgb(225, 215, 235)),
-        ),
-        Span::styled(" send   ", Style::default().fg(MUTED)),
-        Span::styled(
-            " /model ",
-            Style::default().bg(BORDER).fg(Color::Rgb(225, 215, 235)),
-        ),
-        Span::styled(" choose   ", Style::default().fg(MUTED)),
-        Span::styled(
-            " Esc / Ctrl-C ",
-            Style::default().bg(BORDER).fg(Color::Rgb(225, 215, 235)),
-        ),
-        Span::styled(" quit", Style::default().fg(MUTED)),
+    let hint = Paragraph::new(Line::from(vec![
+        Span::styled("◐ ", Style::default().fg(EFFORT_COLOR)),
+        Span::styled(app.effort, Style::default().fg(EFFORT_COLOR)),
+        Span::styled(" · /effort", Style::default().fg(MUTED)),
     ]))
     .alignment(Alignment::Right);
-    frame.render_widget(footer, chunks[3]);
+    frame.render_widget(hint, chunks[1]);
+
+    let input = if app.input.is_empty() {
+        Line::from(vec![
+            Span::styled(
+                "> ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▌ ", Style::default().fg(ACCENT)),
+            Span::styled(
+                "\"fix typecheck errors\"",
+                Style::default()
+                    .fg(Color::Rgb(100, 95, 115))
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                "> ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(app.input.as_str()),
+            Span::styled("▌", Style::default().fg(ACCENT)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(input), chunks[2]);
+
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(Color::Rgb(45, 45, 58))),
+        chunks[3],
+    );
+
+    let model = catalog::find_model(app.provider, app.model)
+        .map(|model| model.short)
+        .unwrap_or(app.model);
+    let status = Paragraph::new(Line::from(vec![
+        Span::styled(app.path.as_str(), Style::default().fg(PATH_COLOR)),
+        Span::styled(" | ", Style::default().fg(BORDER)),
+        Span::styled(model, Style::default().fg(ACCENT)),
+        Span::styled(" | ", Style::default().fg(BORDER)),
+        Span::styled(
+            format!("effort: {}", app.effort),
+            Style::default().fg(EFFORT_COLOR),
+        ),
+        Span::styled(" | ", Style::default().fg(BORDER)),
+        Span::styled("5h: -- left", Style::default().fg(QUOTA_COLOR)),
+        Span::styled(", ", Style::default().fg(BORDER)),
+        Span::styled("7d: -- left", Style::default().fg(QUOTA_COLOR)),
+    ]));
+    frame.render_widget(status, chunks[4]);
+
+    let auto_mode = if app.auto_mode { "on" } else { "off" };
+    let mode = Paragraph::new(Line::from(vec![
+        Span::styled("↘↘ ", Style::default().fg(QUOTA_COLOR)),
+        Span::styled(
+            format!("auto mode {auto_mode} "),
+            Style::default().fg(QUOTA_COLOR),
+        ),
+        Span::styled("(shift+tab to cycle)", Style::default().fg(MUTED)),
+        Span::styled(" · ", Style::default().fg(BORDER)),
+        Span::styled(
+            format!("↻ {} agents", app.agents),
+            Style::default().fg(QUOTA_COLOR),
+        ),
+    ]));
+    frame.render_widget(mode, chunks[5]);
 }
 
 fn draw_picker(frame: &mut Frame, app: &App, picker: &Picker) {
