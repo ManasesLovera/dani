@@ -1,6 +1,8 @@
+<!-- markdownlint-disable MD033 MD041 -->
 <p align="center">
   <img src="assets/logo-pixel.png" alt="dani pixel baby logo" width="320">
 </p>
+<!-- markdownlint-enable MD033 MD041 -->
 
 # dani
 
@@ -8,9 +10,15 @@ A Rust coding-agent harness for OpenCode Go, Claude and Antigravity.
 
 ## Status
 
-Provider and model selection work. The startup splash renders a pixel version of
-the logo, and `/model` opens a picker for the current OpenCode Go, Claude and
-Antigravity models. Inference, tools, memory and MCP are the next steps.
+Provider and model selection work. Each provider has its own view and model
+picker:
+
+- Claude uses a Claude Code-style bottom status bar and model sheet.
+- OpenCode Go uses an OpenCode-style top prompt with model/mode/effort status.
+- Antigravity uses a top prompt and a "Switch Model" panel with search and an
+  effort slider.
+
+Inference, tools, memory and MCP are the next steps.
 
 ## Run
 
@@ -33,26 +41,50 @@ cargo run -- --provider claude --model claude-sonnet-5-5
 Press any key to leave the splash. Type to test the input, and press `Esc` or
 `Ctrl-C` to quit.
 
-## Controls
+## Keys
 
 | Key | Action |
 | --- | --- |
 | Any key on splash | Enter the chat shell |
 | `Enter` | Send the current input |
-| `/model` | Open the provider/model picker |
-| `/model provider/model` | Select directly, for example `/model claude/claude-sonnet-5-5` |
+| `Ctrl+Shift+Tab` | Switch provider |
+| `Shift+Tab` | Switch agent mode for the current provider |
+| `Ctrl+P` | Open the command palette |
+| `/model` | Open the current provider's model picker |
+| `/model p/m` | Select a provider/model directly |
 | `/provider id` | Select a provider's default model |
-| `/effort` | Cycle effort through low, medium and high |
-| `Shift+Tab` | Toggle auto mode |
+| `/mode` | Cycle the provider agent mode |
+| `/effort` | Cycle effort through low, medium, high and xhigh |
+| `/commands` | Open the command palette |
 | `/help` | Show commands |
-| `/quit` | Quit |
 | `Esc` / `Ctrl-C` | Quit |
+
+Example direct selection: `/model claude/claude-sonnet-5-5`.
+
+Inside a model picker:
+
+| Key | Action |
+| --- | --- |
+| `Up` / `Down` | Navigate |
+| `Left` / `Right` | Change effort |
+| `Enter` | Select and save |
+| `s` | Select for this session only |
+| `Esc` | Cancel |
+| Typing | Filter models in OpenCode Go and Antigravity pickers |
+
+## Provider modes
+
+| Provider | Modes |
+| --- | --- |
+| Claude | `auto`, `plan` |
+| OpenCode Go | `build`, `ask` |
+| Antigravity | `agent`, `ask`, `plan` |
 
 ## Status bar
 
-The bottom bar shows the working path, active model, effort, quota placeholders
-and auto-mode state. The path currently defaults to `~/`; `dani .` will use the
-current directory later.
+Claude and OpenCode show the working path, active model, effort and quota
+placeholders. The path currently defaults to `~/`; `dani .` will use the current
+directory later.
 
 ## Config
 
@@ -77,8 +109,10 @@ back to the config.
 | Path | Purpose |
 | --- | --- |
 | `src/main.rs` | Terminal lifecycle, event loop and CLI flags |
-| `src/app.rs` | App state, key handling, commands and picker |
-| `src/ui.rs` | Splash, chat, picker and bottom status bar |
+| `src/app.rs` | App state, key handling, commands, provider/mode switching |
+| `src/ui.rs` | Provider-specific chat views, pickers and command palette |
+| `src/theme.rs` | Claude, OpenCode and Antigravity colour themes |
+| `src/input.rs` | Raw key parser for modified Tab shortcuts |
 | `src/logo.rs` | Half-block renderer for the pixel logo |
 | `src/catalog.rs` | Providers and model catalog |
 | `src/auth.rs` | Existing on-disk auth detection |
