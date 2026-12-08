@@ -1,8 +1,12 @@
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
+use crate::llm::{self, ChatRequest, ChatTurn, LlmEvent, TurnRole};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -60,6 +64,8 @@ pub struct App {
     pub picker: Option<Picker>,
     pub commands: Option<CommandPalette>,
     pub auth_status: [AuthStatus; 3],
+    pub streaming: bool,
+    pub stream_rx: Option<Receiver<LlmEvent>>,
 }
 
 impl App {
@@ -80,12 +86,11 @@ impl App {
         let mut messages = vec![
             ChatMessage {
                 role: Role::System,
-                text: "TUI shell is running. Provider selection is live; inference is not wired yet."
-                    .into(),
+                text: "Chat is live. Streaming responses come from the selected provider.".into(),
             },
             ChatMessage {
                 role: Role::Assistant,
-                text: "Use /model to choose a model. Ctrl+Shift+Tab switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
+                text: "Type a message. /model chooses a model, Ctrl+Shift+Tab or Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
                     .into(),
             },
         ];
@@ -121,6 +126,8 @@ impl App {
             picker: None,
             commands: None,
             auth_status: ProviderId::ALL.map(auth::status),
+            streaming: false,
+            stream_rx: None,
         }
     }
 
@@ -171,6 +178,11 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+            self.switch_provider();
             return;
         }
 
@@ -433,18 +445,131 @@ impl App {
             return;
         }
 
+        if self.streaming {
+            self.system("A response is already streaming. Wait for it to finish.".to_string());
+            return;
+        }
+
         self.messages.push(ChatMessage {
             role: Role::User,
             text: text.clone(),
         });
+
+        let request = ChatRequest {
+            provider: self.provider,
+            model: self.model.to_string(),
+            effort: self.effort.to_string(),
+            system: self.system_prompt(),
+            messages: self.chat_history(),
+        };
+
+        let (tx, rx) = channel();
+        self.stream_rx = Some(rx);
+        self.streaming = true;
         self.messages.push(ChatMessage {
             role: Role::Assistant,
-            text: format!(
-                "Echo: {text}\n\nSelection is ready; inference is next. Current model: {} / {}.",
-                self.provider.slug(),
-                self.model
-            ),
+            text: String::new(),
         });
+
+        thread::spawn(move || llm::run(request, tx));
+    }
+
+    pub fn poll_llm(&mut self) {
+        let Some(rx) = self.stream_rx.take() else {
+            return;
+        };
+
+        let mut keep = true;
+        loop {
+            match rx.try_recv() {
+                Ok(LlmEvent::Delta(text)) => self.append_assistant(&text),
+                Ok(LlmEvent::Error(err)) => self.set_assistant_error(&err),
+                Ok(LlmEvent::Done) => {
+                    keep = false;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+
+        if keep {
+            self.stream_rx = Some(rx);
+        } else {
+            self.streaming = false;
+            self.finish_assistant();
+        }
+    }
+
+    fn chat_history(&self) -> Vec<ChatTurn> {
+        self.messages
+            .iter()
+            .filter_map(|message| match message.role {
+                Role::User => Some(ChatTurn {
+                    role: TurnRole::User,
+                    text: message.text.clone(),
+                }),
+                Role::Assistant if !message.text.is_empty() => Some(ChatTurn {
+                    role: TurnRole::Assistant,
+                    text: message.text.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn system_prompt(&self) -> String {
+        format!(
+            "You are dani, a concise coding assistant running in a terminal.\n\
+             Working directory: {}\n\
+             Provider: {} ({})\n\
+             You do not have tools yet. Do not claim to have run commands or read files.\n\
+             Answer the user directly and keep responses useful and brief.",
+            self.path,
+            self.provider.label(),
+            self.model
+        )
+    }
+
+    fn append_assistant(&mut self, text: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            message.text.push_str(text);
+        }
+    }
+
+    fn set_assistant_error(&mut self, error: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            if message.text.is_empty() {
+                message.text = format!("Error: {error}");
+            } else {
+                message.text.push_str(&format!("\n\nError: {error}"));
+            }
+        }
+    }
+
+    fn finish_assistant(&mut self) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            && message.text.is_empty()
+        {
+            message.text = "No response text was returned.".to_string();
+        }
     }
 
     fn run_command(&mut self, text: &str) {

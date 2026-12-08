@@ -1,0 +1,392 @@
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use reqwest::blocking::{Client, Response};
+use serde_json::{Value, json};
+
+use crate::auth;
+use crate::catalog::ProviderId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatTurn {
+    pub role: TurnRole,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    pub provider: ProviderId,
+    pub model: String,
+    pub effort: String,
+    pub system: String,
+    pub messages: Vec<ChatTurn>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LlmEvent {
+    Delta(String),
+    Error(String),
+    Done,
+}
+
+pub fn run(request: ChatRequest, tx: Sender<LlmEvent>) {
+    let result = match request.provider {
+        ProviderId::OpencodeGo => opencode_go(&request, &tx),
+        ProviderId::Claude => claude(&request, &tx),
+        ProviderId::Antigravity => antigravity(&request, &tx),
+    };
+
+    if let Err(err) = result {
+        let _ = tx.send(LlmEvent::Error(err));
+    }
+    let _ = tx.send(LlmEvent::Done);
+}
+
+fn client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(180))
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|err| format!("could not build HTTP client: {err}"))
+}
+
+fn opencode_go(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), String> {
+    let key = auth::opencode_go_key().ok_or_else(|| {
+        "OpenCode Go API key not found in ~/.local/share/opencode/auth.json".to_string()
+    })?;
+    let client = client()?;
+    let session = format!("dani-{}-{}", std::process::id(), now_ms());
+
+    let mut messages = vec![json!({"role": "system", "content": request.system})];
+    for turn in &request.messages {
+        messages.push(json!({
+            "role": match turn.role {
+                TurnRole::User => "user",
+                TurnRole::Assistant => "assistant",
+            },
+            "content": turn.text,
+        }));
+    }
+
+    let body = json!({
+        "model": request.model,
+        "messages": messages,
+        "max_tokens": 8192,
+        "stream": true,
+    });
+
+    let urls = [
+        "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        "https://opencode.ai/zen/go/v1/chat/completions",
+    ];
+    let mut last_error = String::new();
+
+    for url in urls {
+        let response = client
+            .post(url)
+            .bearer_auth(&key)
+            .header("User-Agent", format!("dani/{}", env!("CARGO_PKG_VERSION")))
+            .header("x-opencode-session", &session)
+            .json(&body)
+            .send()
+            .map_err(|err| format!("OpenCode Go request failed: {err}"))?;
+
+        if response.status().is_success() {
+            return read_openai_sse(response, tx);
+        }
+
+        let status = response.status();
+        let detail = response.text().unwrap_or_default();
+        last_error = format!("OpenCode Go returned HTTP {status}: {}", snippet(&detail));
+
+        if status.as_u16() != 404 && status.as_u16() != 405 {
+            return Err(last_error);
+        }
+    }
+
+    Err(last_error)
+}
+
+fn read_openai_sse(response: Response, tx: &Sender<LlmEvent>) -> Result<(), String> {
+    let reader = BufReader::new(response);
+
+    for line in reader.lines() {
+        let line = line.map_err(|err| format!("OpenCode Go stream read failed: {err}"))?;
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            break;
+        }
+
+        let value: Value = serde_json::from_str(data)
+            .map_err(|err| format!("invalid OpenCode Go event: {err}"))?;
+
+        if let Some(error) = value.get("error") {
+            return Err(error_message(error));
+        }
+
+        if let Some(text) = value
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
+            && !text.is_empty()
+            && tx.send(LlmEvent::Delta(text.to_string())).is_err()
+        {
+            return Ok(());
+        }
+    }
+
+    Ok(())
+}
+
+fn claude(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), String> {
+    let prompt = build_prompt(request);
+    let mut command = Command::new("claude");
+
+    command
+        .arg("-p")
+        .arg(&prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--verbose")
+        .arg("--include-partial-messages")
+        .arg("--model")
+        .arg(&request.model)
+        .arg("--effort")
+        .arg(&request.effort)
+        .arg("--tools")
+        .arg("")
+        .arg("--system-prompt")
+        .arg(&request.system);
+
+    run_json_stream(&mut command, tx, parse_claude_event)
+}
+
+fn parse_claude_event(
+    value: &Value,
+    tx: &Sender<LlmEvent>,
+    saw_text: &mut bool,
+) -> Result<(), String> {
+    match value.get("type").and_then(Value::as_str) {
+        Some("stream_event") => {
+            let event = value.get("event").unwrap_or(value);
+
+            if event.get("type").and_then(Value::as_str) == Some("content_block_delta")
+                && let Some(text) = event.pointer("/delta/text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                *saw_text = true;
+                let _ = tx.send(LlmEvent::Delta(text.to_string()));
+            }
+        }
+        Some("result") => {
+            if value.get("is_error").and_then(Value::as_bool) == Some(true)
+                || value.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
+            {
+                return Err(value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Claude returned an error")
+                    .to_string());
+            }
+
+            if !*saw_text
+                && let Some(text) = value.get("result").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                *saw_text = true;
+                let _ = tx.send(LlmEvent::Delta(text.to_string()));
+            }
+        }
+        Some("error") => return Err(error_message(value)),
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn antigravity(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), String> {
+    let prompt = build_prompt_with_history(request);
+    let mut command = Command::new("agy");
+
+    command
+        .arg("-p")
+        .arg(&prompt)
+        .arg("--model")
+        .arg(&request.model)
+        .arg("--effort")
+        .arg(&request.effort)
+        .arg("--output-format")
+        .arg("stream-json");
+
+    run_json_stream(&mut command, tx, parse_agy_event)
+}
+
+fn parse_agy_event(
+    value: &Value,
+    tx: &Sender<LlmEvent>,
+    saw_text: &mut bool,
+) -> Result<(), String> {
+    match value.get("event").and_then(Value::as_str) {
+        Some("step_update") => {
+            if let Some(text) = value
+                .pointer("/step_update/text_delta")
+                .and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                *saw_text = true;
+                let _ = tx.send(LlmEvent::Delta(text.to_string()));
+            }
+        }
+        Some("result") => {
+            let status = value.pointer("/result/status").and_then(Value::as_str);
+            if status != Some("SUCCESS") {
+                return Err(value
+                    .pointer("/result/response")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Antigravity returned an error")
+                    .to_string());
+            }
+
+            if !*saw_text
+                && let Some(text) = value.pointer("/result/response").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                *saw_text = true;
+                let _ = tx.send(LlmEvent::Delta(text.to_string()));
+            }
+        }
+        Some("error") => return Err(error_message(value)),
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn run_json_stream(
+    command: &mut Command,
+    tx: &Sender<LlmEvent>,
+    parser: fn(&Value, &Sender<LlmEvent>, &mut bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let program = command.get_program().to_string_lossy().to_string();
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("could not start {program}: {err}"))?;
+
+    let stderr = child.stderr.take().map(|stderr| {
+        thread::spawn(move || {
+            let mut buffer = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut buffer);
+            buffer
+        })
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("could not read {program} stdout"))?;
+    let reader = BufReader::new(stdout);
+    let mut saw_text = false;
+
+    for line in reader.lines() {
+        let line = line.map_err(|err| format!("{program} stream read failed: {err}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let value: Value =
+            serde_json::from_str(&line).map_err(|err| format!("invalid {program} event: {err}"))?;
+        parser(&value, tx, &mut saw_text)?;
+    }
+
+    let status = child
+        .wait()
+        .map_err(|err| format!("could not wait for {program}: {err}"))?;
+    let stderr = stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        return Err(format!(
+            "{program} exited with {status}: {}",
+            snippet(&stderr)
+        ));
+    }
+
+    Ok(())
+}
+
+fn build_prompt(request: &ChatRequest) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(&request.system);
+    prompt.push_str("\n\nConversation:\n");
+
+    for turn in &request.messages {
+        prompt.push_str(match turn.role {
+            TurnRole::User => "User: ",
+            TurnRole::Assistant => "Assistant: ",
+        });
+        prompt.push_str(&turn.text);
+        prompt.push('\n');
+    }
+
+    prompt.push_str("Assistant:");
+    prompt
+}
+
+fn build_prompt_with_history(request: &ChatRequest) -> String {
+    let mut prompt = String::new();
+    prompt.push_str("System instructions:\n");
+    prompt.push_str(&request.system);
+    prompt.push_str("\n\nConversation:\n");
+
+    for turn in &request.messages {
+        prompt.push_str(match turn.role {
+            TurnRole::User => "User: ",
+            TurnRole::Assistant => "Assistant: ",
+        });
+        prompt.push_str(&turn.text);
+        prompt.push('\n');
+    }
+
+    prompt.push_str("Respond as the assistant:");
+    prompt
+}
+
+fn error_message(value: &Value) -> String {
+    if let Some(message) = value.get("message").and_then(Value::as_str) {
+        return message.to_string();
+    }
+
+    value.to_string()
+}
+
+fn snippet(text: &str) -> String {
+    let cleaned = text.trim().replace('\n', " ");
+    cleaned.chars().take(800).collect()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
+}

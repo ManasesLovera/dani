@@ -167,14 +167,43 @@ fn parse_csi(sequence: &[u8]) -> Option<KeyEvent> {
         b'H' => KeyCode::Home,
         b'F' => KeyCode::End,
         b'Z' => KeyCode::BackTab,
-        b'~' => {
-            let first = body
-                .split(|byte| *byte == b';')
+        b'u' => {
+            let mut parts = body.split(|byte| *byte == b';');
+            let codepoint = parts
                 .next()
                 .and_then(|value| std::str::from_utf8(value).ok())
-                .and_then(|value| value.parse::<u16>().ok())?;
+                .and_then(|value| value.parse::<u32>().ok())?;
 
-            match first {
+            match codepoint {
+                9 => KeyCode::Tab,
+                13 => KeyCode::Enter,
+                27 => KeyCode::Esc,
+                127 => KeyCode::Backspace,
+                value => KeyCode::Char(char::from_u32(value)?),
+            }
+        }
+        b'~' => {
+            let params: Vec<u16> = body
+                .split(|byte| *byte == b';')
+                .filter_map(|value| std::str::from_utf8(value).ok())
+                .filter_map(|value| value.split(':').next())
+                .filter_map(|value| value.parse::<u16>().ok())
+                .collect();
+
+            if params.first() == Some(&27) && params.len() >= 3 {
+                let keycode = params[2];
+                let modifiers = parse_modifiers(format!("27;{}", params[1]).as_bytes());
+                let code = match keycode {
+                    9 => KeyCode::Tab,
+                    13 => KeyCode::Enter,
+                    27 => KeyCode::Esc,
+                    127 => KeyCode::Backspace,
+                    value => KeyCode::Char(char::from_u32(value as u32)?),
+                };
+                return Some(KeyEvent::new(code, modifiers));
+            }
+
+            match params.first().copied()? {
                 1 | 7 => KeyCode::Home,
                 2 => KeyCode::Insert,
                 3 => KeyCode::Delete,

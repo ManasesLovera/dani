@@ -3,6 +3,7 @@ mod auth;
 mod catalog;
 mod config;
 mod input;
+mod llm;
 mod logo;
 mod theme;
 mod ui;
@@ -92,6 +93,8 @@ fn run(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+
+        app.poll_llm();
 
         if app.should_quit {
             break;

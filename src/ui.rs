@@ -117,7 +117,10 @@ fn draw_claude_chat(frame: &mut Frame, app: &App, theme: Theme) {
             Style::default().fg(theme.quota),
         ),
         Span::styled(" · ", Style::default().fg(theme.border)),
-        Span::styled("ctrl+shift+tab provider", Style::default().fg(theme.muted)),
+        Span::styled(
+            "ctrl+shift+tab or ctrl+o provider",
+            Style::default().fg(theme.muted),
+        ),
     ]));
     frame.render_widget(mode, chunks[5]);
 }
@@ -167,7 +170,14 @@ fn draw_opencode_chat(frame: &mut Frame, app: &App, theme: Theme) {
         Span::styled(" · ", Style::default().fg(theme.muted)),
         Span::styled(app.effort, Style::default().fg(theme.effort)),
     ]);
-    frame.render_widget(Paragraph::new(status), inner_chunks[2]);
+    let mut status_spans = status.spans;
+    if app.streaming {
+        status_spans.push(Span::styled(
+            " · streaming…",
+            Style::default().fg(theme.accent2),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), inner_chunks[2]);
 
     draw_transcript(frame, app, chunks[1], theme);
 
@@ -235,12 +245,22 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &App, theme: Theme) {
         Span::styled(" | ", Style::default().fg(theme.border)),
         Span::styled(mode_text(app), Style::default().fg(theme.quota)),
     ]);
-    frame.render_widget(Paragraph::new(status), chunks[3]);
+    let mut status_spans = status.spans;
+    if app.streaming {
+        status_spans.push(Span::styled(
+            " · streaming…",
+            Style::default().fg(theme.accent2),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), chunks[3]);
 
     let hints = Paragraph::new(Line::from(vec![
         Span::styled("shift+tab ", Style::default().fg(theme.accent)),
         Span::styled("mode  ·  ", Style::default().fg(theme.muted)),
-        Span::styled("ctrl+shift+tab ", Style::default().fg(theme.accent)),
+        Span::styled(
+            "ctrl+shift+tab / ctrl+o ",
+            Style::default().fg(theme.accent),
+        ),
         Span::styled("provider  ·  ", Style::default().fg(theme.muted)),
         Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
         Span::styled("commands", Style::default().fg(theme.muted)),
@@ -324,7 +344,7 @@ fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'stati
 }
 
 fn status_line(app: &App, theme: Theme) -> Line<'static> {
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(app.path.clone(), Style::default().fg(theme.path)),
         Span::styled(" | ", Style::default().fg(theme.border)),
         Span::styled(model_short(app), Style::default().fg(theme.accent)),
@@ -337,7 +357,16 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
         Span::styled("5h: -- left", Style::default().fg(theme.quota)),
         Span::styled(", ", Style::default().fg(theme.border)),
         Span::styled("7d: -- left", Style::default().fg(theme.quota)),
-    ])
+    ];
+
+    if app.streaming {
+        spans.push(Span::styled(
+            " · streaming…",
+            Style::default().fg(theme.accent2),
+        ));
+    }
+
+    Line::from(spans)
 }
 
 fn draw_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
@@ -523,7 +552,7 @@ fn draw_opencode_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Th
         Span::styled("Esc", Style::default().fg(theme.accent)),
         Span::styled(" cancel", Style::default().fg(theme.muted)),
         Span::styled(" · ", Style::default().fg(theme.border)),
-        Span::styled("ctrl+shift+tab", Style::default().fg(theme.accent)),
+        Span::styled("ctrl+shift+tab / ctrl+o", Style::default().fg(theme.accent)),
         Span::styled(" provider", Style::default().fg(theme.muted)),
     ]);
     frame.render_widget(Paragraph::new(hint), chunks[2]);

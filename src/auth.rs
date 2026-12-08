@@ -129,6 +129,19 @@ fn antigravity_status() -> AuthStatus {
     }
 }
 
+pub fn opencode_go_key() -> Option<String> {
+    data_home()
+        .map(|home| home.join("opencode").join("auth.json"))
+        .and_then(read_json)
+        .and_then(|auth| {
+            auth.get("opencode-go")
+                .and_then(|entry| entry.get("key"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|key| !key.is_empty())
+}
+
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
