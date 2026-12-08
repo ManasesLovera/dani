@@ -31,9 +31,7 @@ fn fit_rect(area: Rect) -> Rect {
         return Rect::new(area.x, area.y, 0, 0);
     }
 
-    let max_side = (area.width as usize)
-        .min(area.height as usize * 2)
-        .min(W);
+    let max_side = (area.width as usize).min(area.height as usize * 2).min(W);
     let side = max_side & !1;
 
     if side == 0 {

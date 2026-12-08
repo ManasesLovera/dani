@@ -1,10 +1,14 @@
 mod app;
+mod auth;
+mod catalog;
+mod config;
 mod logo;
 mod ui;
 
-use std::io::{self, stdout, Stdout};
+use std::io::{self, Stdout, stdout};
 use std::time::Duration;
 
+use clap::Parser;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
@@ -16,7 +20,37 @@ use ratatui::backend::CrosstermBackend;
 
 use app::App;
 
+#[derive(Debug, Parser)]
+#[command(name = "dani", version, about = "Rust coding-agent harness")]
+struct Cli {
+    /// Provider: opencode-go, claude, or antigravity.
+    #[arg(short, long)]
+    provider: Option<String>,
+
+    /// Model id, for example claude-sonnet-4-6.
+    #[arg(short, long)]
+    model: Option<String>,
+
+    /// List providers and models, then exit.
+    #[arg(long)]
+    list_models: bool,
+}
+
 fn main() -> io::Result<()> {
+    let cli = Cli::parse();
+
+    if cli.list_models {
+        catalog::print_catalog();
+        return Ok(());
+    }
+
+    let mut app = App::new();
+    if let Err(err) = app.apply_cli(cli.provider.as_deref(), cli.model.as_deref()) {
+        eprintln!("dani: {err}");
+        eprintln!("Try `dani --list-models`.");
+        std::process::exit(2);
+    }
+
     install_panic_hook();
 
     enable_raw_mode()?;
@@ -27,7 +61,6 @@ fn main() -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut app = App::new();
     let result = run(&mut terminal, &mut app);
 
     disable_raw_mode()?;
@@ -42,10 +75,7 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn run(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    app: &mut App,
-) -> io::Result<()> {
+fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
