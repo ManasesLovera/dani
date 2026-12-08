@@ -5,7 +5,7 @@ use ratatui::widgets::Widget;
 
 const W: usize = 64;
 const H: usize = 64;
-const PALETTE_LEN: usize = 24;
+const PALETTE_LEN: usize = 64;
 const BG: Color = Color::Rgb(7, 4, 14);
 
 const PIXELS: &[u8; W * H] = include_bytes!("../assets/logo.pixels");
