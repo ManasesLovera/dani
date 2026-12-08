@@ -18,7 +18,8 @@ picker:
 - Antigravity uses a top prompt and a "Switch Model" panel with search and an
   effort slider.
 
-Inference, tools, memory and MCP are the next steps.
+Chat streams from the selected provider using the credentials already on disk.
+Tools, memory and MCP are the next steps.
 
 ## Run
 
@@ -47,7 +48,8 @@ Press any key to leave the splash. Type to test the input, and press `Esc` or
 | --- | --- |
 | Any key on splash | Enter the chat shell |
 | `Enter` | Send the current input |
-| `Ctrl+Shift+Tab` | Switch provider |
+| `Ctrl+Shift+Tab` | Switch provider (where the terminal forwards it) |
+| `Ctrl+O` | Switch provider fallback |
 | `Shift+Tab` | Switch agent mode for the current provider |
 | `Ctrl+P` | Open the command palette |
 | `/model` | Open the current provider's model picker |
@@ -71,6 +73,21 @@ Inside a model picker:
 | `s` | Select for this session only |
 | `Esc` | Cancel |
 | Typing | Filter models in OpenCode Go and Antigravity pickers |
+
+## Chat
+
+Type a message and press `Enter`. Responses stream into the transcript and use
+the provider selected in the header/status bar.
+
+| Provider | Credential source |
+| --- | --- |
+| OpenCode Go | `~/.local/share/opencode/auth.json` → `opencode-go.key` |
+| Claude | installed `claude` CLI (existing Claude Code login) |
+| Antigravity | installed `agy` CLI (existing Antigravity login) |
+
+Provider errors are shown in the transcript. A Claude `429` means the
+subscription quota is currently exhausted. If `agy` reports an auth error,
+re-authenticate the Antigravity CLI.
 
 ## Provider modes
 
@@ -111,6 +128,7 @@ back to the config.
 | `src/main.rs` | Terminal lifecycle, event loop and CLI flags |
 | `src/app.rs` | App state, key handling, commands, provider/mode switching |
 | `src/ui.rs` | Provider-specific chat views, pickers and command palette |
+| `src/llm.rs` | Streaming clients for OpenCode Go, Claude and Antigravity |
 | `src/theme.rs` | Claude, OpenCode and Antigravity colour themes |
 | `src/input.rs` | Raw key parser for modified Tab shortcuts |
 | `src/logo.rs` | Half-block renderer for the pixel logo |
