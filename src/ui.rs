@@ -2,66 +2,79 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+};
 
-use crate::app::{App, Picker, Role, Screen};
+use crate::app::{App, COMMANDS, CommandPalette, Picker, Role, Screen};
 use crate::catalog::{self, ProviderId};
 use crate::logo;
+use crate::theme::{self, Theme};
 
-const BG: Color = Color::Rgb(7, 4, 14);
-const PANEL: Color = Color::Rgb(14, 10, 24);
-const ACCENT: Color = Color::Rgb(255, 166, 120);
-const MUTED: Color = Color::Rgb(132, 128, 148);
-const BORDER: Color = Color::Rgb(58, 46, 72);
-const OK: Color = Color::Rgb(142, 214, 154);
-const MISSING: Color = Color::Rgb(226, 120, 120);
-const PATH_COLOR: Color = Color::Rgb(92, 164, 255);
-const EFFORT_COLOR: Color = Color::Rgb(255, 120, 200);
-const QUOTA_COLOR: Color = Color::Rgb(110, 170, 255);
+const LOGO_BG: Color = Color::Rgb(7, 4, 14);
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(BG)), area);
+    let theme = theme::for_provider(app.provider);
+    let background = if app.screen == Screen::Splash {
+        LOGO_BG
+    } else {
+        theme.bg
+    };
+
+    frame.render_widget(
+        Block::default().style(Style::default().bg(background)),
+        frame.area(),
+    );
 
     match app.screen {
-        Screen::Splash => draw_splash(frame, app),
-        Screen::Chat => draw_chat(frame, app),
+        Screen::Splash => draw_splash(frame, app, theme),
+        Screen::Chat => match app.provider {
+            ProviderId::Claude => draw_claude_chat(frame, app, theme),
+            ProviderId::OpencodeGo => draw_opencode_chat(frame, app, theme),
+            ProviderId::Antigravity => draw_antigravity_chat(frame, app, theme),
+        },
     }
 
     if let Some(picker) = &app.picker {
-        draw_picker(frame, app, picker);
+        draw_picker(frame, app, picker, theme);
+    } else if let Some(commands) = &app.commands {
+        draw_command_palette(frame, app, commands, theme);
     }
 }
 
-fn draw_splash(frame: &mut Frame, app: &App) {
+fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(6)]).split(frame.area());
 
     frame.render_widget(logo::Logo, chunks[0]);
 
+    let model = model_short(app);
     let text = Text::from(vec![
         Line::from(Span::styled(
             "dani",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
             "rust coding-agent harness",
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         )),
         Line::from(Span::styled(
-            format!("{} / {}", app.provider.slug(), app.model),
-            Style::default().fg(Color::Rgb(196, 176, 214)),
+            format!("{} / {model}", app.provider.label()),
+            Style::default().fg(theme.accent2),
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "press any key  ·  /model to change",
-            Style::default().fg(Color::Rgb(92, 84, 108)),
+            "any key  ·  /model  ·  ctrl+shift+tab provider",
+            Style::default().fg(theme.muted),
         )),
     ]);
 
     frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), chunks[1]);
 }
 
-fn draw_chat(frame: &mut Frame, app: &App) {
+fn draw_claude_chat(frame: &mut Frame, app: &App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
@@ -72,12 +85,187 @@ fn draw_chat(frame: &mut Frame, app: &App) {
     ])
     .split(frame.area());
 
-    let mut lines: Vec<Line> = Vec::new();
+    draw_transcript(frame, app, chunks[0], theme);
+
+    let hint = Paragraph::new(Line::from(vec![
+        Span::styled("◐ ", Style::default().fg(theme.effort)),
+        Span::styled(app.effort, Style::default().fg(theme.effort)),
+        Span::styled(" · /effort", Style::default().fg(theme.muted)),
+    ]))
+    .alignment(Alignment::Right);
+    frame.render_widget(hint, chunks[1]);
+
+    let input = input_line(app, theme, "fix typecheck errors");
+    frame.render_widget(Paragraph::new(input), chunks[2]);
+
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(theme.border)),
+        chunks[3],
+    );
+
+    frame.render_widget(Paragraph::new(status_line(app, theme)), chunks[4]);
+
+    let mode = Paragraph::new(Line::from(vec![
+        Span::styled("↘↘ ", Style::default().fg(theme.quota)),
+        Span::styled(mode_text(app), Style::default().fg(theme.quota)),
+        Span::styled(" (shift+tab to cycle)", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled(
+            format!("↻ {} agents", app.agents),
+            Style::default().fg(theme.quota),
+        ),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("ctrl+shift+tab provider", Style::default().fg(theme.muted)),
+    ]));
+    frame.render_widget(mode, chunks[5]);
+}
+
+fn draw_opencode_chat(frame: &mut Frame, app: &App, theme: Theme) {
+    let chunks = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
+
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.panel));
+    let inner = block.inner(chunks[0]);
+    frame.render_widget(block, chunks[0]);
+
+    let inner_chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(input_line(app, theme, "fix typecheck errors")),
+        inner_chunks[0],
+    );
+
+    let model = model_short(app);
+    let status = Line::from(vec![
+        Span::styled(
+            capitalize(app.mode()),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", Style::default().fg(theme.muted)),
+        Span::styled(model, Style::default().fg(theme.fg)),
+        Span::styled(
+            format!(" {}", app.provider.label()),
+            Style::default().fg(theme.muted),
+        ),
+        Span::styled(" · ", Style::default().fg(theme.muted)),
+        Span::styled(app.effort, Style::default().fg(theme.effort)),
+    ]);
+    frame.render_widget(Paragraph::new(status), inner_chunks[2]);
+
+    draw_transcript(frame, app, chunks[1], theme);
+
+    let path = Paragraph::new(Line::from(Span::styled(
+        app.path.clone(),
+        Style::default().fg(theme.path),
+    )))
+    .alignment(Alignment::Right);
+    frame.render_widget(path, chunks[2]);
+
+    let bottom = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(chunks[3]);
+
+    let left = Paragraph::new(Line::from(vec![
+        Span::styled("....... ", Style::default().fg(theme.accent)),
+        Span::styled("esc quit", Style::default().fg(theme.muted)),
+    ]));
+    frame.render_widget(left, bottom[0]);
+
+    let right = Paragraph::new(Line::from(vec![
+        Span::styled("-- (--%) · $--   ", Style::default().fg(theme.muted)),
+        Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
+        Span::styled("commands   ", Style::default().fg(theme.muted)),
+        Span::styled("● ", Style::default().fg(theme.ok)),
+        Span::styled("OpenCode Go", Style::default().fg(theme.ok)),
+    ]))
+    .alignment(Alignment::Right);
+    frame.render_widget(right, bottom[1]);
+}
+
+fn draw_antigravity_chat(frame: &mut Frame, app: &App, theme: Theme) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
+
+    frame.render_widget(
+        Paragraph::new(input_line(app, theme, "Ask anything")),
+        chunks[0],
+    );
+
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(theme.border)),
+        chunks[1],
+    );
+
+    draw_transcript(frame, app, chunks[2], theme);
+
+    let model = model_short(app);
+    let status = Line::from(vec![
+        Span::styled(app.path.clone(), Style::default().fg(theme.path)),
+        Span::styled(" | ", Style::default().fg(theme.border)),
+        Span::styled(model, Style::default().fg(theme.accent)),
+        Span::styled(" | ", Style::default().fg(theme.border)),
+        Span::styled(
+            format!("effort: {}", app.effort),
+            Style::default().fg(theme.effort),
+        ),
+        Span::styled(" | ", Style::default().fg(theme.border)),
+        Span::styled(mode_text(app), Style::default().fg(theme.quota)),
+    ]);
+    frame.render_widget(Paragraph::new(status), chunks[3]);
+
+    let hints = Paragraph::new(Line::from(vec![
+        Span::styled("shift+tab ", Style::default().fg(theme.accent)),
+        Span::styled("mode  ·  ", Style::default().fg(theme.muted)),
+        Span::styled("ctrl+shift+tab ", Style::default().fg(theme.accent)),
+        Span::styled("provider  ·  ", Style::default().fg(theme.muted)),
+        Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
+        Span::styled("commands", Style::default().fg(theme.muted)),
+    ]));
+    frame.render_widget(hints, chunks[4]);
+}
+
+fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
+    let lines = transcript_lines(app, theme);
+    let scroll = lines.len().saturating_sub(area.height as usize) as u16;
+
+    let transcript = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    frame.render_widget(transcript, area);
+}
+
+fn transcript_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+
     for message in &app.messages {
         let (label, color) = match message.role {
-            Role::User => ("you", Color::Rgb(120, 200, 255)),
-            Role::Assistant => ("dani", ACCENT),
-            Role::System => ("sys", MUTED),
+            Role::User => ("you", theme.accent2),
+            Role::Assistant => ("dani", theme.accent),
+            Role::System => ("sys", theme.muted),
         };
 
         let mut first = true;
@@ -101,144 +289,458 @@ fn draw_chat(frame: &mut Frame, app: &App) {
         lines.push(Line::from(""));
     }
 
-    let visible = chunks[0].height as usize;
-    let scroll = lines.len().saturating_sub(visible) as u16;
-    let transcript = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll, 0));
-    frame.render_widget(transcript, chunks[0]);
+    lines
+}
 
-    let hint = Paragraph::new(Line::from(vec![
-        Span::styled("◐ ", Style::default().fg(EFFORT_COLOR)),
-        Span::styled(app.effort, Style::default().fg(EFFORT_COLOR)),
-        Span::styled(" · /effort", Style::default().fg(MUTED)),
-    ]))
-    .alignment(Alignment::Right);
-    frame.render_widget(hint, chunks[1]);
-
-    let input = if app.input.is_empty() {
+fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'static> {
+    if app.input.is_empty() {
         Line::from(vec![
             Span::styled(
-                "> ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("▌ ", Style::default().fg(ACCENT)),
-            Span::styled(
-                "\"fix typecheck errors\"",
+                format!("{} ", theme.prompt),
                 Style::default()
-                    .fg(Color::Rgb(100, 95, 115))
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▌ ", Style::default().fg(theme.accent)),
+            Span::styled(
+                format!("\"{placeholder}\""),
+                Style::default()
+                    .fg(theme.muted)
                     .add_modifier(Modifier::ITALIC),
             ),
         ])
     } else {
         Line::from(vec![
             Span::styled(
-                "> ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                format!("{} ", theme.prompt),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(app.input.as_str()),
-            Span::styled("▌", Style::default().fg(ACCENT)),
+            Span::raw(app.input.clone()),
+            Span::styled("▌", Style::default().fg(theme.accent)),
         ])
-    };
-    frame.render_widget(Paragraph::new(input), chunks[2]);
-
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::TOP)
-            .border_style(Style::default().fg(Color::Rgb(45, 45, 58))),
-        chunks[3],
-    );
-
-    let model = catalog::find_model(app.provider, app.model)
-        .map(|model| model.short)
-        .unwrap_or(app.model);
-    let status = Paragraph::new(Line::from(vec![
-        Span::styled(app.path.as_str(), Style::default().fg(PATH_COLOR)),
-        Span::styled(" | ", Style::default().fg(BORDER)),
-        Span::styled(model, Style::default().fg(ACCENT)),
-        Span::styled(" | ", Style::default().fg(BORDER)),
-        Span::styled(
-            format!("effort: {}", app.effort),
-            Style::default().fg(EFFORT_COLOR),
-        ),
-        Span::styled(" | ", Style::default().fg(BORDER)),
-        Span::styled("5h: -- left", Style::default().fg(QUOTA_COLOR)),
-        Span::styled(", ", Style::default().fg(BORDER)),
-        Span::styled("7d: -- left", Style::default().fg(QUOTA_COLOR)),
-    ]));
-    frame.render_widget(status, chunks[4]);
-
-    let auto_mode = if app.auto_mode { "on" } else { "off" };
-    let mode = Paragraph::new(Line::from(vec![
-        Span::styled("↘↘ ", Style::default().fg(QUOTA_COLOR)),
-        Span::styled(
-            format!("auto mode {auto_mode} "),
-            Style::default().fg(QUOTA_COLOR),
-        ),
-        Span::styled("(shift+tab to cycle)", Style::default().fg(MUTED)),
-        Span::styled(" · ", Style::default().fg(BORDER)),
-        Span::styled(
-            format!("↻ {} agents", app.agents),
-            Style::default().fg(QUOTA_COLOR),
-        ),
-    ]));
-    frame.render_widget(mode, chunks[5]);
+    }
 }
 
-fn draw_picker(frame: &mut Frame, app: &App, picker: &Picker) {
-    let area = centered_rect(78, 80, frame.area());
+fn status_line(app: &App, theme: Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(app.path.clone(), Style::default().fg(theme.path)),
+        Span::styled(" | ", Style::default().fg(theme.border)),
+        Span::styled(model_short(app), Style::default().fg(theme.accent)),
+        Span::styled(" | ", Style::default().fg(theme.border)),
+        Span::styled(
+            format!("effort: {}", app.effort),
+            Style::default().fg(theme.effort),
+        ),
+        Span::styled(" | ", Style::default().fg(theme.border)),
+        Span::styled("5h: -- left", Style::default().fg(theme.quota)),
+        Span::styled(", ", Style::default().fg(theme.border)),
+        Span::styled("7d: -- left", Style::default().fg(theme.quota)),
+    ])
+}
+
+fn draw_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
+    match app.provider {
+        ProviderId::Claude => draw_claude_picker(frame, app, picker, theme),
+        ProviderId::OpencodeGo => draw_opencode_picker(frame, app, picker, theme),
+        ProviderId::Antigravity => draw_antigravity_picker(frame, app, picker, theme),
+    }
+}
+
+fn draw_claude_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
+    let area = frame.area();
+    let height = (area.height as u32 * 55 / 100)
+        .max(12)
+        .min(area.height as u32) as u16;
+    let sheet = Rect::new(
+        area.x,
+        area.y + area.height.saturating_sub(height),
+        area.width,
+        height,
+    );
+    frame.render_widget(Clear, sheet);
+
+    let rule = "─".repeat(sheet.width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            rule,
+            Style::default().fg(theme.border),
+        ))),
+        Rect::new(sheet.x, sheet.y, sheet.width, 1),
+    );
+
+    let inner = Rect::new(
+        sheet.x + 2,
+        sheet.y + 1,
+        sheet.width.saturating_sub(4),
+        sheet.height.saturating_sub(2),
+    );
+
+    let models: Vec<_> = catalog::models_for(app.provider).collect();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Select model",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Your pick is the default for new sessions. For other models, use --model.",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(""),
+    ];
+
+    for (index, model) in models.iter().enumerate() {
+        let selected = index == picker.selected;
+        let current = model.id == app.model;
+        let prefix = if selected { "> " } else { "  " };
+        let name_style = if selected {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+
+        let mut spans = vec![
+            Span::styled(prefix, Style::default().fg(theme.accent)),
+            Span::styled(format!("{}. ", index + 1), Style::default().fg(theme.muted)),
+            Span::styled(format!("{:<18}", model.short), name_style),
+            Span::styled(model.blurb, Style::default().fg(theme.muted)),
+        ];
+
+        if current {
+            spans.push(Span::styled("  ✓", Style::default().fg(theme.ok)));
+        }
+
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("● ", Style::default().fg(theme.effort)),
+        Span::styled(
+            format!("{} effort", capitalize(app.effort)),
+            Style::default().fg(theme.effort),
+        ),
+        Span::styled("  ←/→ to adjust", Style::default().fg(theme.muted)),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("↑/↓ navigate", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("s", Style::default().fg(theme.accent)),
+        Span::styled(" session only", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("Enter", Style::default().fg(theme.accent)),
+        Span::styled(" save", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("Esc", Style::default().fg(theme.accent)),
+        Span::styled(" cancel", Style::default().fg(theme.muted)),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_opencode_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
+    let area = centered_rect(76, 70, frame.area());
     frame.render_widget(Clear, area);
 
-    let items: Vec<ListItem> = catalog::MODELS
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" OpenCode Go · Select model ")
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.panel));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let search = Line::from(vec![
+        Span::styled("Search: ", Style::default().fg(theme.muted)),
+        Span::styled(picker.query.clone(), Style::default().fg(theme.fg)),
+        Span::styled("▌", Style::default().fg(theme.accent)),
+        Span::styled(
+            if picker.query.is_empty() {
+                "  type to filter"
+            } else {
+                ""
+            },
+            Style::default().fg(theme.muted),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(search), chunks[0]);
+
+    let models = catalog::search_models(app.provider, &picker.query);
+    let items: Vec<ListItem> = models
         .iter()
         .map(|model| {
-            let status = app.auth_status[model.provider.index()];
-            let status_color = if status.is_ready() { OK } else { MISSING };
-
-            let line = Line::from(vec![
+            let current = model.id == app.model;
+            let mut spans = vec![
                 Span::styled(
-                    format!("{:<13}", model.provider.slug()),
-                    Style::default().fg(provider_color(model.provider)),
+                    format!("{:<26}", model.short),
+                    Style::default().fg(theme.fg),
                 ),
-                Span::raw(" "),
-                Span::styled(
-                    format!("{:<36}", model.id),
-                    Style::default().fg(Color::Rgb(226, 214, 238)),
-                ),
-                Span::raw(" "),
-                Span::styled(status.label(), Style::default().fg(status_color)),
-            ]);
-
-            ListItem::new(line)
+                Span::styled(model.blurb, Style::default().fg(theme.muted)),
+            ];
+            if current {
+                spans.push(Span::styled("  ✓", Style::default().fg(theme.ok)));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" select model  ·  ↑↓ move  ·  Enter apply  ·  Esc cancel ")
-                .border_style(Style::default().fg(BORDER))
-                .style(Style::default().bg(PANEL)),
-        )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(48, 32, 62))
-                .fg(Color::White)
+                .bg(theme.accent)
+                .fg(Color::Black)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("> ");
 
     let mut state = ListState::default();
-    state.select(Some(picker.selected));
-    frame.render_stateful_widget(list, area, &mut state);
+    if !models.is_empty() {
+        state.select(Some(picker.selected.min(models.len() - 1)));
+    }
+    frame.render_stateful_widget(list, chunks[1], &mut state);
+
+    let hint = Line::from(vec![
+        Span::styled("↑↓ navigate", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("Enter", Style::default().fg(theme.accent)),
+        Span::styled(" save", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("s", Style::default().fg(theme.accent)),
+        Span::styled(" session", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("Esc", Style::default().fg(theme.accent)),
+        Span::styled(" cancel", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("ctrl+shift+tab", Style::default().fg(theme.accent)),
+        Span::styled(" provider", Style::default().fg(theme.muted)),
+    ]);
+    frame.render_widget(Paragraph::new(hint), chunks[2]);
 }
 
-fn provider_color(provider: ProviderId) -> Color {
-    match provider {
-        ProviderId::OpencodeGo => ACCENT,
-        ProviderId::Claude => Color::Rgb(255, 138, 120),
-        ProviderId::Antigravity => Color::Rgb(128, 190, 255),
+fn draw_antigravity_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
+
+    let inner = Rect::new(
+        area.x + 2,
+        area.y + 1,
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(2),
+    );
+
+    let mut lines = vec![
+        Line::from(Span::styled(">", Style::default().fg(theme.accent))),
+        Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(theme.border),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Switch Model",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled("Search: ", Style::default().fg(theme.muted)),
+            Span::styled(picker.query.clone(), Style::default().fg(theme.fg)),
+            Span::styled("▌", Style::default().fg(theme.accent)),
+        ]),
+        Line::from(Span::styled(
+            "─".repeat(30.min(inner.width as usize)),
+            Style::default().fg(theme.border),
+        )),
+        Line::from(""),
+    ];
+
+    let models = catalog::search_models(app.provider, &picker.query);
+    for (index, model) in models.iter().enumerate() {
+        let selected = index == picker.selected;
+        let current = model.id == app.model;
+        let prefix = if selected { "> " } else { "  " };
+        let style = if selected {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if current {
+            Style::default().fg(theme.accent2)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+
+        let mut spans = vec![
+            Span::styled(prefix, Style::default().fg(theme.accent)),
+            Span::styled(model.short, style),
+        ];
+        if current {
+            spans.push(Span::styled(
+                "  (current)",
+                Style::default().fg(theme.accent2),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    let effort_index = EFFORTS
+        .iter()
+        .position(|effort| *effort == app.effort)
+        .unwrap_or(1);
+
+    lines.push(Line::from(""));
+    let mut slider = vec![Span::styled("Effort ◀ ", Style::default().fg(theme.muted))];
+    for (index, _) in EFFORTS.iter().enumerate() {
+        let dot = if index <= effort_index { "●" } else { "○" };
+        let style = if index == effort_index {
+            Style::default()
+                .fg(theme.effort)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        slider.push(Span::styled(dot, style));
+        if index + 1 < EFFORTS.len() {
+            slider.push(Span::styled("────", Style::default().fg(theme.border)));
+        }
+    }
+    slider.push(Span::styled(" ▶", Style::default().fg(theme.muted)));
+    lines.push(Line::from(slider));
+
+    let mut labels = vec![Span::raw("       ")];
+    for (index, effort) in EFFORTS.iter().enumerate() {
+        let style = if index == effort_index {
+            Style::default()
+                .fg(theme.effort)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        labels.push(Span::styled(format!("{effort:<8}"), style));
+    }
+    lines.push(Line::from(labels));
+    lines.push(Line::from(Span::styled(
+        effort_description(app.effort),
+        Style::default().fg(theme.muted),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("Keyboard: ", Style::default().fg(theme.muted)),
+        Span::styled("↑/↓", Style::default().fg(theme.accent)),
+        Span::styled(" Navigate  ", Style::default().fg(theme.muted)),
+        Span::styled("←/→", Style::default().fg(theme.accent)),
+        Span::styled(" Effort  ", Style::default().fg(theme.muted)),
+        Span::styled("enter", Style::default().fg(theme.accent)),
+        Span::styled(" Select  ", Style::default().fg(theme.muted)),
+        Span::styled("esc", Style::default().fg(theme.accent)),
+        Span::styled(" Go Back", Style::default().fg(theme.muted)),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette, theme: Theme) {
+    let area = centered_rect(62, 45, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Commands ")
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.panel));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+
+    let items: Vec<ListItem> = COMMANDS
+        .iter()
+        .map(|(name, description)| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{name:<16}"), Style::default().fg(theme.fg)),
+                Span::styled(*description, Style::default().fg(theme.muted)),
+            ]))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .bg(theme.accent)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+
+    let mut state = ListState::default();
+    state.select(Some(commands.selected.min(COMMANDS.len() - 1)));
+    frame.render_stateful_widget(list, chunks[0], &mut state);
+
+    let status = app.auth_status[app.provider.index()];
+    let status_color = if status.is_ready() {
+        theme.ok
+    } else {
+        theme.warn
+    };
+
+    let hint = Line::from(vec![
+        Span::styled("↑↓ navigate", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("Enter", Style::default().fg(theme.accent)),
+        Span::styled(" run", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("Esc", Style::default().fg(theme.accent)),
+        Span::styled(" close", Style::default().fg(theme.muted)),
+        Span::styled(
+            format!("   {} / {}", app.provider.slug(), app.model),
+            Style::default().fg(theme.muted),
+        ),
+        Span::styled(
+            format!("  auth: {}", status.label()),
+            Style::default().fg(status_color),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(hint), chunks[1]);
+}
+
+fn model_short(app: &App) -> String {
+    catalog::find_model(app.provider, app.model)
+        .map(|model| model.short.to_string())
+        .unwrap_or_else(|| app.model.to_string())
+}
+
+fn mode_text(app: &App) -> String {
+    match app.provider {
+        ProviderId::Claude => format!("{} mode on", app.mode()),
+        _ => format!("{} mode", app.mode()),
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn effort_description(effort: &str) -> &'static str {
+    match effort {
+        "low" => "Fastest responses with minimal reasoning",
+        "medium" => "Balanced speed and reasoning quality for most tasks",
+        "high" => "More reasoning for harder tasks",
+        "xhigh" => "Maximum reasoning for the hardest tasks",
+        _ => "Balanced speed and reasoning quality for most tasks",
     }
 }
 

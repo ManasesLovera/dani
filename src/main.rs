@@ -2,15 +2,18 @@ mod app;
 mod auth;
 mod catalog;
 mod config;
+mod input;
 mod logo;
+mod theme;
 mod ui;
 
 use std::io::{self, Stdout, stdout};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use clap::Parser;
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::KeyEvent;
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -27,7 +30,7 @@ struct Cli {
     #[arg(short, long)]
     provider: Option<String>,
 
-    /// Model id, for example claude-sonnet-4-6.
+    /// Model id, for example claude-sonnet-5-5.
     #[arg(short, long)]
     model: Option<String>,
 
@@ -61,7 +64,8 @@ fn main() -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let result = run(&mut terminal, &mut app);
+    let keys = input::spawn_key_reader();
+    let result = run(&mut terminal, &mut app, &keys);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, Show)?;
@@ -75,16 +79,18 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
+fn run(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    keys: &Receiver<KeyEvent>,
+) -> io::Result<()> {
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                Event::Resize(_, _) => {}
-                _ => {}
-            }
+        match keys.recv_timeout(Duration::from_millis(100)) {
+            Ok(key) => app.handle_key(key),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
 
         if app.should_quit {

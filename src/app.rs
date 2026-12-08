@@ -24,9 +24,26 @@ pub struct ChatMessage {
 
 pub struct Picker {
     pub selected: usize,
+    pub query: String,
 }
 
-const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+pub struct CommandPalette {
+    pub selected: usize,
+}
+
+pub const COMMANDS: [(&str, &str); 6] = [
+    ("Model picker", "Choose a model for the current provider"),
+    (
+        "Switch provider",
+        "Cycle OpenCode Go, Claude and Antigravity",
+    ),
+    ("Cycle mode", "Change the provider agent mode"),
+    ("Cycle effort", "low, medium, high, xhigh"),
+    ("Help", "Show commands and shortcuts"),
+    ("Quit", "Exit dani"),
+];
+
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub struct App {
     pub screen: Screen,
@@ -37,9 +54,11 @@ pub struct App {
     pub model: &'static str,
     pub path: String,
     pub effort: &'static str,
-    pub auto_mode: bool,
+    pub mode_index: [usize; 3],
+    pub last_models: [&'static str; 3],
     pub agents: u8,
     pub picker: Option<Picker>,
+    pub commands: Option<CommandPalette>,
     pub auth_status: [AuthStatus; 3],
 }
 
@@ -55,6 +74,9 @@ impl App {
             .map(|model| model.id)
             .unwrap_or_else(|| catalog::default_model(provider).id);
 
+        let mut last_models = ProviderId::ALL.map(|provider| catalog::default_model(provider).id);
+        last_models[provider.index()] = model;
+
         let mut messages = vec![
             ChatMessage {
                 role: Role::System,
@@ -63,7 +85,7 @@ impl App {
             },
             ChatMessage {
                 role: Role::Assistant,
-                text: "Use /model to choose a provider and model. CLI flags also work: --provider and --model."
+                text: "Use /model to choose a model. Ctrl+Shift+Tab switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
                     .into(),
             },
         ];
@@ -93,9 +115,11 @@ impl App {
             model,
             path: "~/".to_string(),
             effort: "medium",
-            auto_mode: true,
+            mode_index: [0; 3],
+            last_models,
             agents: 0,
             picker: None,
+            commands: None,
             auth_status: ProviderId::ALL.map(auth::status),
         }
     }
@@ -139,14 +163,42 @@ impl App {
         Ok(())
     }
 
+    pub fn mode(&self) -> &'static str {
+        let modes = self.provider.modes();
+        modes[self.mode_index[self.provider.index()] % modes.len()]
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
         }
 
+        if is_provider_switch(&key) {
+            self.switch_provider();
+            return;
+        }
+
+        if self.commands.is_some() {
+            self.handle_command_key(key);
+            return;
+        }
+
         if self.picker.is_some() {
             self.handle_picker_key(key);
+            return;
+        }
+
+        if self.screen == Screen::Chat
+            && key.code == KeyCode::Char('p')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.commands = Some(CommandPalette { selected: 0 });
+            return;
+        }
+
+        if self.screen == Screen::Chat && is_mode_switch(&key) {
+            self.cycle_mode();
             return;
         }
 
@@ -161,7 +213,6 @@ impl App {
             Screen::Chat => match key.code {
                 KeyCode::Esc => self.should_quit = true,
                 KeyCode::Enter => self.submit(),
-                KeyCode::BackTab => self.auto_mode = !self.auto_mode,
                 KeyCode::Backspace => {
                     self.input.pop();
                 }
@@ -177,46 +228,155 @@ impl App {
         }
     }
 
-    fn handle_picker_key(&mut self, key: KeyEvent) {
+    fn handle_command_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => self.picker = None,
-            KeyCode::Up | KeyCode::Char('k') => self.move_picker(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_picker(1),
-            KeyCode::Enter => self.accept_picker(),
+            KeyCode::Esc => self.commands = None,
+            KeyCode::Up | KeyCode::Char('k') => self.move_commands(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_commands(1),
+            KeyCode::Enter => self.execute_command(),
             _ => {}
         }
     }
 
+    fn move_commands(&mut self, delta: isize) {
+        let Some(commands) = &mut self.commands else {
+            return;
+        };
+
+        let len = COMMANDS.len() as isize;
+        commands.selected = (commands.selected as isize + delta).rem_euclid(len) as usize;
+    }
+
+    fn execute_command(&mut self) {
+        let Some(commands) = self.commands.take() else {
+            return;
+        };
+
+        match commands.selected {
+            0 => self.open_picker(),
+            1 => self.switch_provider(),
+            2 => self.cycle_mode(),
+            3 => self.cycle_effort(1),
+            4 => self.show_help(),
+            5 => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn handle_picker_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Up => self.move_picker(-1),
+            KeyCode::Down => self.move_picker(1),
+            KeyCode::Left => self.cycle_effort(-1),
+            KeyCode::Right => self.cycle_effort(1),
+            KeyCode::Enter => self.accept_picker(false),
+            KeyCode::Backspace => self.picker_backspace(),
+            KeyCode::Char('s')
+                if self.provider != ProviderId::Antigravity && self.picker_query().is_empty() =>
+            {
+                self.accept_picker(true);
+            }
+            KeyCode::Char('k')
+                if self.provider != ProviderId::Antigravity && self.picker_query().is_empty() =>
+            {
+                self.move_picker(-1);
+            }
+            KeyCode::Char('j')
+                if self.provider != ProviderId::Antigravity && self.picker_query().is_empty() =>
+            {
+                self.move_picker(1);
+            }
+            KeyCode::Char(c)
+                if self.provider != ProviderId::Claude
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.picker_push(c);
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                let index = c.to_digit(10).unwrap_or(1) as usize;
+                if index > 0 {
+                    let models = self.picker_models();
+                    if index <= models.len() {
+                        if let Some(picker) = &mut self.picker {
+                            picker.selected = index - 1;
+                        }
+                        self.accept_picker(false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn picker_query(&self) -> &str {
+        self.picker
+            .as_ref()
+            .map(|picker| picker.query.as_str())
+            .unwrap_or("")
+    }
+
+    fn picker_models(&self) -> Vec<&'static ModelInfo> {
+        catalog::search_models(self.provider, self.picker_query())
+    }
+
+    fn picker_push(&mut self, c: char) {
+        if let Some(picker) = &mut self.picker {
+            picker.query.push(c);
+            picker.selected = 0;
+        }
+    }
+
+    fn picker_backspace(&mut self) {
+        if let Some(picker) = &mut self.picker {
+            picker.query.pop();
+            picker.selected = 0;
+        }
+    }
+
     fn move_picker(&mut self, delta: isize) {
+        let len = self.picker_models().len();
+        if len == 0 {
+            return;
+        }
+
         let Some(picker) = &mut self.picker else {
             return;
         };
 
-        let len = catalog::MODELS.len() as isize;
-        picker.selected = (picker.selected as isize + delta).rem_euclid(len) as usize;
+        picker.selected = (picker.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
 
     fn open_picker(&mut self) {
-        let selected = catalog::MODELS
-            .iter()
-            .position(|model| model.provider == self.provider && model.id == self.model)
+        let selected = catalog::models_for(self.provider)
+            .position(|model| model.id == self.model)
             .unwrap_or(0);
 
         self.auth_status = ProviderId::ALL.map(auth::status);
-        self.picker = Some(Picker { selected });
+        self.commands = None;
+        self.picker = Some(Picker {
+            selected,
+            query: String::new(),
+        });
     }
 
-    fn accept_picker(&mut self) {
+    fn accept_picker(&mut self, session_only: bool) {
         let Some(picker) = self.picker.take() else {
             return;
         };
 
-        self.select_model(&catalog::MODELS[picker.selected], true);
+        let models = catalog::search_models(self.provider, &picker.query);
+        if let Some(model) = models.get(picker.selected).copied() {
+            self.select_model(model, !session_only);
+        }
     }
 
     fn select_model(&mut self, model: &'static ModelInfo, persist: bool) {
         self.provider = model.provider;
         self.model = model.id;
+        self.last_models[model.provider.index()] = model.id;
 
         let mut text = format!("Selected {} / {}.", model.provider.slug(), model.id);
 
@@ -233,6 +393,31 @@ impl App {
         }
 
         self.system(text);
+    }
+
+    fn switch_provider(&mut self) {
+        let next = ProviderId::ALL[(self.provider.index() + 1) % ProviderId::ALL.len()];
+        let model_id = self.last_models[next.index()];
+        let model =
+            catalog::find_model(next, model_id).unwrap_or_else(|| catalog::default_model(next));
+
+        self.picker = None;
+        self.commands = None;
+        self.select_model(model, true);
+    }
+
+    fn cycle_mode(&mut self) {
+        let index = self.provider.index();
+        let len = self.provider.modes().len();
+        self.mode_index[index] = (self.mode_index[index] + 1) % len;
+    }
+
+    fn cycle_effort(&mut self, delta: isize) {
+        let index = EFFORTS
+            .iter()
+            .position(|effort| *effort == self.effort)
+            .unwrap_or(1) as isize;
+        self.effort = EFFORTS[(index + delta).rem_euclid(EFFORTS.len() as isize) as usize];
     }
 
     fn submit(&mut self) {
@@ -270,11 +455,10 @@ impl App {
         match command {
             "/model" | "/models" => self.command_model(argument),
             "/provider" => self.command_provider(argument),
+            "/mode" => self.cycle_mode(),
             "/effort" => self.command_effort(argument),
-            "/help" => self.system(
-                "Commands: /model [provider/model], /provider [id], /effort [low|medium|high], /help, /quit."
-                    .to_string(),
-            ),
+            "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
+            "/help" => self.show_help(),
             "/quit" | "/exit" => self.should_quit = true,
             other => self.system(format!("Unknown command {other}. Try /help.")),
         }
@@ -315,21 +499,17 @@ impl App {
 
     fn command_effort(&mut self, argument: Option<&str>) {
         let Some(value) = argument else {
-            let index = EFFORTS
-                .iter()
-                .position(|effort| *effort == self.effort)
-                .unwrap_or(1);
-            self.effort = EFFORTS[(index + 1) % EFFORTS.len()];
+            self.cycle_effort(1);
             self.system(format!("Effort set to {}.", self.effort));
             return;
         };
 
         if let Some(effort) = EFFORTS.iter().find(|effort| **effort == value) {
-            self.effort = effort;
+            self.effort = *effort;
             self.system(format!("Effort set to {}.", self.effort));
         } else {
             self.system(format!(
-                "Unknown effort '{value}'. Use low, medium or high."
+                "Unknown effort '{value}'. Use low, medium, high or xhigh."
             ));
         }
     }
@@ -346,10 +526,31 @@ impl App {
         }
     }
 
+    fn show_help(&mut self) {
+        self.system(
+            "Commands: /model, /provider, /mode, /effort, /commands, /help, /quit. Keys: Ctrl+Shift+Tab provider, Shift+Tab mode, Ctrl+P commands."
+                .to_string(),
+        );
+    }
+
     fn system(&mut self, text: String) {
         self.messages.push(ChatMessage {
             role: Role::System,
             text,
         });
     }
+}
+
+fn is_provider_switch(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    ctrl && matches!(key.code, KeyCode::BackTab | KeyCode::Tab)
+}
+
+fn is_mode_switch(key: &KeyEvent) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+
+    key.code == KeyCode::BackTab
+        || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
 }
