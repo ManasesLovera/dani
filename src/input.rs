@@ -226,7 +226,10 @@ fn parse_csi(sequence: &[u8]) -> Option<KeyEvent> {
 }
 
 fn parse_modifiers(body: &[u8]) -> KeyModifiers {
-    let Some(value) = body.split(|byte| *byte == b';').next_back() else {
+    // CSI modifier parameters are the second parameter: key;modifiers;event.
+    // This also covers arrows, Tab/BackTab (Z), KitK keyboard (u), and
+    // modifyOtherKeys (~) encodings.
+    let Some(value) = body.split(|byte| *byte == b';').nth(1) else {
         return KeyModifiers::NONE;
     };
     let value = value.split(|byte| *byte == b':').next().unwrap_or(value);
