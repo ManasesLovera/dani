@@ -19,7 +19,8 @@ picker:
   effort slider.
 
 Chat streams from the selected provider using the credentials already on disk.
-Tools, memory and MCP are the next steps.
+Local `bash`, `read_file` and `write_file` tools are available, gated by the
+permission mode. Memory and MCP are the next steps.
 
 ## Run
 
@@ -39,8 +40,8 @@ Start with a provider and model directly:
 cargo run -- --provider claude --model claude-sonnet-5-5
 ```
 
-Press any key to leave the splash. Type to test the input, and press `Esc` or
-`Ctrl-C` to quit.
+Press any key to leave the splash. Type to test the input. `Esc` or `Ctrl-C`
+interrupts a response while it is streaming; use `/quit` to exit.
 
 ## Keys
 
@@ -62,7 +63,7 @@ Press any key to leave the splash. Type to test the input, and press `Esc` or
 | `/theme` | Open the Claude theme picker |
 | `/commands` | Open the command palette |
 | `/help` | Show commands |
-| `Esc` / `Ctrl-C` | Quit |
+| `Esc` / `Ctrl-C` | Interrupt the current response (clears input when idle) |
 
 Example direct selection: `/model claude/claude-sonnet-5-5`.
 
@@ -100,6 +101,29 @@ spinner shows while the model is generating.
 Provider errors are shown in the transcript. A Claude `429` means the
 subscription quota is currently exhausted. If `agy` reports an auth error,
 re-authenticate the Antigravity CLI.
+
+## Tools
+
+dani exposes three local tools to the model: `bash` (run a shell command),
+`read_file` and `write_file`. The model calls them by emitting a `<tool_call>`
+block; dani executes the call, returns the result, and continues the turn.
+
+Which tools run without asking depends on the current permission mode:
+
+| Mode | `read_file` | `write_file` | `bash` |
+| --- | --- | --- | --- |
+| `auto` | auto | auto | auto |
+| `manual` | auto | ask | ask |
+| `acceptEdits` | auto | auto | ask |
+| `plan` | auto | blocked | blocked |
+
+When a call needs approval, a "Permission required" panel appears; press
+`y`/`Enter` to approve or `n`/`Esc` to deny. Denials are returned to the model so
+it can adjust, and a turn stops after 24 tool steps.
+
+> [!caution]
+> `auto` mode runs arbitrary shell commands and writes files without asking.
+> Only use it where that is safe.
 
 ## Provider modes
 
@@ -154,6 +178,7 @@ back to the config.
 | `src/app.rs` | App state, key handling, commands, provider/mode switching |
 | `src/ui.rs` | Provider-specific chat views, pickers and command palette |
 | `src/llm.rs` | Streaming clients for OpenCode Go, Claude and Antigravity |
+| `src/tools.rs` | Local bash/read/write tools and permission-mode gating |
 | `src/theme.rs` | Claude, OpenCode and Antigravity colour themes |
 | `src/input.rs` | Raw key parser for modified Tab shortcuts |
 | `src/logo.rs` | Half-block renderer for the pixel logo |

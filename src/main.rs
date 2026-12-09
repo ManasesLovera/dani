@@ -6,6 +6,7 @@ mod input;
 mod llm;
 mod logo;
 mod theme;
+mod tools;
 mod ui;
 
 use std::io::{self, Stdout, stdout};

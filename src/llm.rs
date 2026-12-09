@@ -1,5 +1,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,11 +49,11 @@ pub enum LlmEvent {
     Done,
 }
 
-pub fn run(request: ChatRequest, tx: Sender<LlmEvent>) {
+pub fn run(request: ChatRequest, tx: Sender<LlmEvent>, cancel: Arc<AtomicBool>) {
     let result = match request.provider {
-        ProviderId::OpencodeGo => opencode_go(&request, &tx),
-        ProviderId::Claude => claude(&request, &tx),
-        ProviderId::Antigravity => antigravity(&request, &tx),
+        ProviderId::OpencodeGo => opencode_go(&request, &tx, &cancel),
+        ProviderId::Claude => claude(&request, &tx, &cancel),
+        ProviderId::Antigravity => antigravity(&request, &tx, &cancel),
     };
 
     if let Err(err) = result {
@@ -68,7 +70,11 @@ fn client() -> Result<Client, String> {
         .map_err(|err| format!("could not build HTTP client: {err}"))
 }
 
-fn opencode_go(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), String> {
+fn opencode_go(
+    request: &ChatRequest,
+    tx: &Sender<LlmEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let key = auth::opencode_go_key().ok_or_else(|| {
         "OpenCode Go API key not found in ~/.local/share/opencode/auth.json".to_string()
     })?;
@@ -110,7 +116,7 @@ fn opencode_go(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), Strin
             .map_err(|err| format!("OpenCode Go request failed: {err}"))?;
 
         if response.status().is_success() {
-            return read_openai_sse(response, tx);
+            return read_openai_sse(response, tx, cancel);
         }
 
         let status = response.status();
@@ -125,10 +131,18 @@ fn opencode_go(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), Strin
     Err(last_error)
 }
 
-fn read_openai_sse(response: Response, tx: &Sender<LlmEvent>) -> Result<(), String> {
+fn read_openai_sse(
+    response: Response,
+    tx: &Sender<LlmEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let reader = BufReader::new(response);
 
     for line in reader.lines() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
         let line = line.map_err(|err| format!("OpenCode Go stream read failed: {err}"))?;
         let Some(data) = line.strip_prefix("data:") else {
             continue;
@@ -161,7 +175,11 @@ fn read_openai_sse(response: Response, tx: &Sender<LlmEvent>) -> Result<(), Stri
     Ok(())
 }
 
-fn claude(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), String> {
+fn claude(
+    request: &ChatRequest,
+    tx: &Sender<LlmEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let prompt = build_prompt(request);
     let mut command = Command::new("claude");
 
@@ -181,7 +199,7 @@ fn claude(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), String> {
         .arg("--system-prompt")
         .arg(&request.system);
 
-    run_json_stream(&mut command, tx, parse_claude_event)
+    run_json_stream(&mut command, tx, cancel, parse_claude_event)
 }
 
 fn parse_claude_event(
@@ -258,7 +276,11 @@ fn parse_claude_event(
     Ok(())
 }
 
-fn antigravity(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), String> {
+fn antigravity(
+    request: &ChatRequest,
+    tx: &Sender<LlmEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let prompt = build_prompt_with_history(request);
     let mut command = Command::new("agy");
 
@@ -272,7 +294,7 @@ fn antigravity(request: &ChatRequest, tx: &Sender<LlmEvent>) -> Result<(), Strin
         .arg("--output-format")
         .arg("stream-json");
 
-    run_json_stream(&mut command, tx, parse_agy_event)
+    run_json_stream(&mut command, tx, cancel, parse_agy_event)
 }
 
 fn parse_agy_event(
@@ -319,6 +341,7 @@ fn parse_agy_event(
 fn run_json_stream(
     command: &mut Command,
     tx: &Sender<LlmEvent>,
+    cancel: &AtomicBool,
     parser: fn(&Value, &Sender<LlmEvent>, &mut bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let program = command.get_program().to_string_lossy().to_string();
@@ -347,6 +370,11 @@ fn run_json_stream(
     let mut saw_text = false;
 
     for line in reader.lines() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            break;
+        }
+
         let line = line.map_err(|err| format!("{program} stream read failed: {err}"))?;
         if line.trim().is_empty() {
             continue;
@@ -355,6 +383,10 @@ fn run_json_stream(
         let value: Value =
             serde_json::from_str(&line).map_err(|err| format!("invalid {program} event: {err}"))?;
         parser(&value, tx, &mut saw_text)?;
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
     }
 
     let status = child

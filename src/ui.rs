@@ -10,6 +10,7 @@ use crate::app::{App, COMMANDS, CommandPalette, Picker, Role, Screen, ThemePicke
 use crate::catalog::{self, ProviderId};
 use crate::logo;
 use crate::theme::{self, Theme};
+use crate::tools::{self, ToolCall};
 
 const LOGO_BG: Color = Color::Rgb(7, 4, 14);
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
@@ -36,7 +37,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         },
     }
 
-    if let Some(theme_picker) = &app.theme_picker {
+    if let Some(call) = &app.pending_tool {
+        draw_tool_prompt(frame, app, call, theme);
+    } else if let Some(theme_picker) = &app.theme_picker {
         draw_theme_picker(frame, app, theme_picker, theme);
     } else if let Some(picker) = &app.picker {
         draw_picker(frame, app, picker, theme);
@@ -297,67 +300,6 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
 }
 
 fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
-    if app.provider == ProviderId::Claude {
-        return claude_transcript_lines(app, theme, width);
-    }
-
-    let mut lines = Vec::new();
-
-    for message in &app.messages {
-        let (label, color) = match message.role {
-            Role::User => ("you", theme.accent2),
-            Role::Assistant => ("dani", theme.accent),
-            Role::System => ("sys", theme.muted),
-        };
-
-        let mut first = true;
-        for text_line in message.text.lines() {
-            if first {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{label:>4} "),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(text_line.to_string()),
-                ]));
-                first = false;
-            } else {
-                lines.push(Line::from(vec![
-                    Span::raw("     "),
-                    Span::raw(text_line.to_string()),
-                ]));
-            }
-        }
-        lines.push(Line::from(""));
-    }
-
-    if app.streaming
-        && app
-            .messages
-            .last()
-            .is_some_and(|message| message.role == Role::Assistant && message.text.is_empty())
-    {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "dani ",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                app.spinner(),
-                Style::default()
-                    .fg(theme.quota)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" generating…", Style::default().fg(theme.muted)),
-        ]));
-    }
-
-    lines
-}
-
-fn claude_transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
     for message in &app.messages {
@@ -371,18 +313,67 @@ fn claude_transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'sta
                 }
             }
             Role::Assistant => {
+                let (prose, call) = match tools::parse(&message.text) {
+                    Some(parsed) => (parsed.text, Some(parsed.call)),
+                    None => {
+                        let prose = match message.text.find("<tool_call>") {
+                            Some(index) => message.text[..index].trim_end().to_string(),
+                            None => message.text.clone(),
+                        };
+                        (prose, None)
+                    }
+                };
+
                 let mut first = true;
-                for text_line in message.text.lines() {
+                for text_line in prose.lines() {
+                    let interrupted = text_line == "Interrupted.";
+                    let text_style = if interrupted {
+                        Style::default()
+                            .fg(theme.warn)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    let bullet_color = if interrupted { theme.warn } else { theme.muted };
                     if first {
                         lines.push(Line::from(vec![
-                            Span::styled("● ", Style::default().fg(theme.muted)),
-                            Span::raw(text_line.to_string()),
+                            Span::styled("● ", Style::default().fg(bullet_color)),
+                            Span::styled(text_line.to_string(), text_style),
                         ]));
                         first = false;
                     } else {
                         lines.push(Line::from(vec![
                             Span::raw("  "),
-                            Span::raw(text_line.to_string()),
+                            Span::styled(text_line.to_string(), text_style),
+                        ]));
+                    }
+                }
+
+                if let Some(call) = call {
+                    lines.push(Line::from(vec![
+                        Span::styled("  ⏺ ", Style::default().fg(theme.accent)),
+                        Span::styled(
+                            call.summary(),
+                            Style::default()
+                                .fg(theme.fg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                }
+            }
+            Role::Tool => {
+                let mut first = true;
+                for text_line in message.text.lines() {
+                    if first {
+                        lines.push(Line::from(vec![
+                            Span::styled("  ⎿ ", Style::default().fg(theme.muted)),
+                            Span::styled(text_line.to_string(), Style::default().fg(theme.muted)),
+                        ]));
+                        first = false;
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(text_line.to_string(), Style::default().fg(theme.muted)),
                         ]));
                     }
                 }
@@ -532,6 +523,75 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     }
 
     Line::from(spans)
+}
+
+fn draw_tool_prompt(frame: &mut Frame, app: &App, call: &ToolCall, theme: Theme) {
+    let area = frame.area();
+    let height = 12.min(area.height);
+    let sheet = Rect::new(
+        area.x,
+        area.y + area.height.saturating_sub(height),
+        area.width,
+        height,
+    );
+    frame.render_widget(Clear, sheet);
+    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), sheet);
+
+    let rule = "─".repeat(sheet.width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            rule,
+            Style::default().fg(theme.border),
+        ))),
+        Rect::new(sheet.x, sheet.y, sheet.width, 1),
+    );
+
+    let inner = Rect::new(
+        sheet.x + 2,
+        sheet.y + 1,
+        sheet.width.saturating_sub(4),
+        sheet.height.saturating_sub(2),
+    );
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Permission required",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("{} mode wants to use a tool", app.mode()),
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            call.summary(),
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    if let ToolCall::WriteFile { content, .. } = call {
+        for text_line in content.lines().take(4) {
+            lines.push(Line::from(Span::styled(
+                format!("  │ {text_line}"),
+                Style::default().fg(theme.muted),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("y", Style::default().fg(theme.ok)),
+        Span::styled(" / ", Style::default().fg(theme.border)),
+        Span::styled("Enter", Style::default().fg(theme.ok)),
+        Span::styled(" approve", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("n", Style::default().fg(theme.warn)),
+        Span::styled(" / ", Style::default().fg(theme.border)),
+        Span::styled("Esc", Style::default().fg(theme.warn)),
+        Span::styled(" deny", Style::default().fg(theme.muted)),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_theme_picker(frame: &mut Frame, app: &App, picker: &ThemePicker, theme: Theme) {

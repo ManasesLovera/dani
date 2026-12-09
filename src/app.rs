@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
@@ -8,6 +10,7 @@ use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
 use crate::llm::{self, ChatRequest, ChatTurn, LlmEvent, TurnRole};
 use crate::theme;
+use crate::tools::{self, ToolCall};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -20,6 +23,7 @@ pub enum Role {
     User,
     Assistant,
     System,
+    Tool,
 }
 
 pub struct ChatMessage {
@@ -74,6 +78,9 @@ pub struct App {
     pub auth_status: [AuthStatus; 3],
     pub streaming: bool,
     pub stream_rx: Option<Receiver<LlmEvent>>,
+    pub stream_cancel: Option<Arc<AtomicBool>>,
+    pub pending_tool: Option<ToolCall>,
+    pub tool_round: u32,
     pub scroll: u16,
     pub tick: u64,
     pub last_key_tick: u64,
@@ -151,6 +158,9 @@ impl App {
             auth_status: ProviderId::ALL.map(auth::status),
             streaming: false,
             stream_rx: None,
+            stream_cancel: None,
+            pending_tool: None,
+            tool_round: 0,
             scroll: 0,
             tick: 0,
             last_key_tick: 0,
@@ -196,7 +206,7 @@ impl App {
             }
         };
 
-        self.select_model(selected, false, true);
+        self.select_model(selected, false);
         Ok(())
     }
 
@@ -219,7 +229,14 @@ impl App {
         self.last_key_tick = self.tick;
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
+            if self.streaming {
+                self.interrupt();
+            }
+            return;
+        }
+
+        if self.pending_tool.is_some() {
+            self.handle_tool_confirm_key(key);
             return;
         }
 
@@ -263,14 +280,16 @@ impl App {
 
         match self.screen {
             Screen::Splash => {
-                if key.code == KeyCode::Esc {
-                    self.should_quit = true;
-                } else {
-                    self.screen = Screen::Chat;
-                }
+                self.screen = Screen::Chat;
             }
             Screen::Chat => match key.code {
-                KeyCode::Esc => self.should_quit = true,
+                KeyCode::Esc => {
+                    if self.streaming {
+                        self.interrupt();
+                    } else {
+                        self.input.clear();
+                    }
+                }
                 KeyCode::Enter => self.submit(),
                 KeyCode::PageUp => self.scroll_up(10),
                 KeyCode::PageDown => self.scroll_down(10),
@@ -482,16 +501,14 @@ impl App {
 
         let models = catalog::search_models(self.provider, &picker.query);
         if let Some(model) = models.get(picker.selected).copied() {
-            self.select_model(model, !session_only, true);
+            self.select_model(model, !session_only);
         }
     }
 
-    fn select_model(&mut self, model: &'static ModelInfo, persist: bool, announce: bool) {
+    fn select_model(&mut self, model: &'static ModelInfo, persist: bool) {
         self.provider = model.provider;
         self.model = model.id;
         self.last_models[model.provider.index()] = model.id;
-
-        let mut text = format!("Selected {} / {}.", model.provider.slug(), model.id);
 
         if persist {
             let config = Config {
@@ -500,14 +517,7 @@ impl App {
                 theme: Some(self.theme_slug().to_string()),
             };
 
-            match config::save(&config) {
-                Ok(()) => text.push_str(" Saved to config.toml."),
-                Err(err) => text.push_str(&format!(" Could not save config: {err}")),
-            }
-        }
-
-        if announce {
-            self.system(text);
+            let _ = config::save(&config);
         }
     }
 
@@ -519,7 +529,7 @@ impl App {
 
         self.picker = None;
         self.commands = None;
-        self.select_model(model, true, false);
+        self.select_model(model, true);
     }
 
     fn cycle_mode(&mut self) {
@@ -568,6 +578,12 @@ impl App {
             text: text.clone(),
         });
 
+        self.tool_round = 0;
+        self.pending_tool = None;
+        self.send_request();
+    }
+
+    fn send_request(&mut self) {
         let request = ChatRequest {
             provider: self.provider,
             model: self.model.to_string(),
@@ -577,14 +593,106 @@ impl App {
         };
 
         let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         self.stream_rx = Some(rx);
+        self.stream_cancel = Some(cancel);
         self.streaming = true;
         self.messages.push(ChatMessage {
             role: Role::Assistant,
             text: String::new(),
         });
 
-        thread::spawn(move || llm::run(request, tx));
+        thread::spawn(move || llm::run(request, tx, worker_cancel));
+    }
+
+    fn interrupt(&mut self) {
+        if let Some(cancel) = self.stream_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.stream_rx = None;
+        self.streaming = false;
+
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            if message.text.is_empty() {
+                message.text = "Interrupted.".to_string();
+            } else {
+                message.text.push_str("\n\nInterrupted.");
+            }
+        }
+    }
+
+    fn handle_tool_confirm_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if let Some(call) = self.pending_tool.take() {
+                    self.run_tool(call);
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                if let Some(call) = self.pending_tool.take() {
+                    self.push_tool_result(format!("User denied {}.", call.name()));
+                    self.continue_after_tool();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_tool(&mut self, call: ToolCall) {
+        let result = tools::execute(&call);
+        self.push_tool_result(result);
+        self.continue_after_tool();
+    }
+
+    fn push_tool_result(&mut self, text: String) {
+        self.messages.push(ChatMessage {
+            role: Role::Tool,
+            text,
+        });
+    }
+
+    fn continue_after_tool(&mut self) {
+        if self.tool_round >= 24 {
+            self.system("Stopped after too many tool steps.".to_string());
+            return;
+        }
+
+        self.tool_round += 1;
+        self.scroll = 0;
+        self.send_request();
+    }
+
+    fn finish_response(&mut self) {
+        self.finish_assistant();
+
+        let Some(index) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant)
+        else {
+            return;
+        };
+
+        let text = self.messages[index].text.clone();
+        let Some(parsed) = tools::parse(&text) else {
+            return;
+        };
+
+        match tools::decision(self.mode(), &parsed.call) {
+            tools::ToolDecision::Allow => self.run_tool(parsed.call),
+            tools::ToolDecision::Confirm => self.pending_tool = Some(parsed.call),
+            tools::ToolDecision::Block => {
+                let name = parsed.call.name();
+                self.push_tool_result(format!("Tool {name} blocked by {} mode.", self.mode()));
+                self.continue_after_tool();
+            }
+        }
     }
 
     pub fn poll_llm(&mut self) {
@@ -627,7 +735,8 @@ impl App {
             self.stream_rx = Some(rx);
         } else {
             self.streaming = false;
-            self.finish_assistant();
+            self.stream_cancel = None;
+            self.finish_response();
         }
     }
 
@@ -643,6 +752,10 @@ impl App {
                     role: TurnRole::Assistant,
                     text: message.text.clone(),
                 }),
+                Role::Tool => Some(ChatTurn {
+                    role: TurnRole::User,
+                    text: format!("Tool result:\n{}", message.text),
+                }),
                 _ => None,
             })
             .collect()
@@ -653,11 +766,21 @@ impl App {
             "You are dani, a concise coding assistant running in a terminal.\n\
              Working directory: {}\n\
              Provider: {} ({})\n\
-             You do not have tools yet. Do not claim to have run commands or read files.\n\
-             Answer the user directly and keep responses useful and brief.",
+             You can use tools to inspect and modify this computer.\n\
+             To call a tool, reply with exactly one block and nothing after it:\n\
+             <tool_call>\n\
+             {{\"name\": \"bash\", \"arguments\": {{\"command\": \"ls -la\"}}}}\n\
+             </tool_call>\n\
+             Available tools:\n\
+             - bash: {{\"command\": string}} run a shell command\n\
+             - read_file: {{\"path\": string}} read a file\n\
+             - write_file: {{\"path\": string, \"content\": string}} write a file\n\
+             After a tool runs you receive a \"Tool result:\" message and should continue.\n\
+             Current permission mode is {}. Respect it and keep answers brief.",
             self.path,
             self.provider.label(),
-            self.model
+            self.model,
+            self.mode()
         )
     }
 
@@ -745,7 +868,7 @@ impl App {
         };
 
         match result {
-            Ok(model) => self.select_model(model, true, true),
+            Ok(model) => self.select_model(model, true),
             Err(err) => self.system(err),
         }
     }
@@ -774,7 +897,7 @@ impl App {
         };
 
         match ProviderId::from_slug(slug) {
-            Some(provider) => self.select_model(catalog::default_model(provider), true, true),
+            Some(provider) => self.select_model(catalog::default_model(provider), true),
             None => self.system(format!("Unknown provider '{slug}'.")),
         }
     }
