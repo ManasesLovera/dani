@@ -104,13 +104,15 @@ re-authenticate the Antigravity CLI.
 
 ## Tools
 
-dani exposes three local tools to the model: `bash` (run a shell command),
-`read_file` and `write_file`. The model calls them by emitting a `<tool_call>`
-block; dani executes the call, returns the result, and continues the turn.
+dani exposes four local tools to the model: `bash` (run a shell command),
+`read_file`, `write_file`, and `edit_file` (replace text in a file; the
+`old_string` must be unique unless `replace_all` is true). The model calls them
+by emitting a `<tool_call>` block; dani executes the call, returns the result,
+and continues the turn.
 
 Which tools run without asking depends on the current permission mode:
 
-| Mode | `read_file` | `write_file` | `bash` |
+| Mode | `read_file` | `write_file` / `edit_file` | `bash` |
 | --- | --- | --- | --- |
 | `auto` | auto | auto | auto |
 | `manual` | auto | ask | ask |
