@@ -25,6 +25,9 @@ pub enum ToolCall {
         query: String,
         num_results: usize,
     },
+    FetchWeb {
+        url: String,
+    },
 }
 
 impl ToolCall {
@@ -35,6 +38,7 @@ impl ToolCall {
             ToolCall::WriteFile { .. } => "write_file",
             ToolCall::EditFile { .. } => "edit_file",
             ToolCall::SearchWeb { .. } => "search_web",
+            ToolCall::FetchWeb { .. } => "fetch_web",
         }
     }
 
@@ -62,6 +66,7 @@ impl ToolCall {
                 query,
                 num_results,
             } => format!("search_web: {query:?} ({num_results} results)"),
+            ToolCall::FetchWeb { url } => format!("fetch_web: {url}"),
         }
     }
 }
@@ -151,6 +156,9 @@ pub fn parse(text: &str) -> Option<ParsedCall> {
                 .unwrap_or(5)
                 .clamp(1, 10) as usize,
         },
+        "fetch_web" | "web_fetch" | "fetch" => ToolCall::FetchWeb {
+            url: args.get("url").and_then(Value::as_str)?.to_string(),
+        },
         _ => return None,
     };
 
@@ -178,6 +186,7 @@ pub fn execute(call: &ToolCall) -> String {
             query,
             num_results,
         } => run_search(query, *num_results),
+        ToolCall::FetchWeb { url } => run_fetch(url),
     }
 }
 
@@ -276,6 +285,68 @@ fn run_edit(path: &str, old_string: &str, new_string: &str, replace_all: bool) -
         }
         Err(err) => format!("Error writing {path}: {err}"),
     }
+}
+
+fn run_fetch(url: &str) -> String {
+    let client = match Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(format!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) dani/{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => return format!("Error building HTTP client: {err}"),
+    };
+
+    let response = match client
+        .get(url)
+        .header(
+            "accept",
+            "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+        )
+        .send()
+    {
+        Ok(response) => response,
+        Err(err) => return format!("Fetch failed for {url}: {err}"),
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let detail = response.text().unwrap_or_default();
+        return format!("HTTP {status} for {url}: {}", snippet_text(&detail));
+    }
+
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let body = match response.text() {
+        Ok(body) => body,
+        Err(err) => return format!("Could not read {url}: {err}"),
+    };
+
+    let trimmed = body.trim_start();
+    let looks_html = content_type.contains("html")
+        || trimmed.starts_with("<!doctype")
+        || trimmed.starts_with("<html");
+
+    let text = if looks_html {
+        html2md::parse_html(&body)
+    } else {
+        body
+    };
+
+    let text = text.trim();
+    if text.is_empty() {
+        return format!("{url} returned no readable content.");
+    }
+
+    truncate(text.to_string())
 }
 
 fn run_search(query: &str, num_results: usize) -> String {
@@ -434,6 +505,16 @@ mod tests {
                 assert_eq!(num_results, 3);
             }
             _ => panic!("expected search_web"),
+        }
+    }
+
+    #[test]
+    fn parses_fetch_call() {
+        let text = "<tool_call>\n{\"name\":\"fetch_web\",\"arguments\":{\"url\":\"https://example.com\"}}\n</tool_call>";
+        let parsed = parse(text).expect("parses");
+        match parsed.call {
+            ToolCall::FetchWeb { url } => assert_eq!(url, "https://example.com"),
+            _ => panic!("expected fetch_web"),
         }
     }
 
