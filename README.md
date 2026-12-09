@@ -63,6 +63,13 @@ Press any key to leave the splash. Type to test the input, and press `Esc` or
 
 Example direct selection: `/model claude/claude-sonnet-5-5`.
 
+> **Ptyxis note:** Ptyxis reserves `Ctrl+Shift+Tab` for "previous tab", so the
+> key never reaches dani. Use `Ctrl+O`, or free the shortcut:
+
+```bash
+dconf write /org/gnome/Ptyxis/Shortcuts/move-previous-tab "'<Control>Page_Up'"
+```
+
 Inside a model picker:
 
 | Key | Action |
