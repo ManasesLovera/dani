@@ -14,7 +14,7 @@ use crate::theme::{self, Theme};
 const LOGO_BG: Color = Color::Rgb(7, 4, 14);
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let theme = theme::for_provider(app.provider);
     let background = if app.screen == Screen::Splash {
         LOGO_BG
@@ -74,7 +74,7 @@ fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
     frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), chunks[1]);
 }
 
-fn draw_claude_chat(frame: &mut Frame, app: &App, theme: Theme) {
+fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
@@ -132,7 +132,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &App, theme: Theme) {
     frame.render_widget(Paragraph::new(Line::from(mode_spans)), chunks[5]);
 }
 
-fn draw_opencode_chat(frame: &mut Frame, app: &App, theme: Theme) {
+fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(5),
@@ -213,7 +213,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &App, theme: Theme) {
     frame.render_widget(right, bottom[1]);
 }
 
-fn draw_antigravity_chat(frame: &mut Frame, app: &App, theme: Theme) {
+fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
@@ -282,9 +282,11 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &App, theme: Theme) {
     frame.render_widget(hints, chunks[5]);
 }
 
-fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
+fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
     let lines = transcript_lines(app, theme);
-    let scroll = lines.len().saturating_sub(area.height as usize) as u16;
+    let max_scroll = lines.len().saturating_sub(area.height as usize) as u16;
+    app.scroll = app.scroll.min(max_scroll);
+    let scroll = max_scroll - app.scroll;
 
     let transcript = Paragraph::new(lines)
         .wrap(Wrap { trim: false })

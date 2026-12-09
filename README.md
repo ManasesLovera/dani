@@ -49,6 +49,9 @@ Press any key to leave the splash. Type to test the input, and press `Esc` or
 | Any key on splash | Enter the chat shell |
 | `Enter` | Send the current input |
 | `Ctrl+O` | Switch provider |
+| `PageUp` / `PageDown` | Scroll the transcript by a page |
+| `Up` / `Down` | Scroll the transcript by one line |
+| `Home` / `End` | Jump to the top / bottom of the transcript |
 | `Shift+Tab` | Switch agent mode for the current provider |
 | `Ctrl+P` | Open the command palette |
 | `/model` | Open the current provider's model picker |

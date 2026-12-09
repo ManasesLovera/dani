@@ -66,6 +66,7 @@ pub struct App {
     pub auth_status: [AuthStatus; 3],
     pub streaming: bool,
     pub stream_rx: Option<Receiver<LlmEvent>>,
+    pub scroll: u16,
     pub tick: u64,
     pub context_used_pct: Option<f32>,
     pub five_hour_used_pct: Option<f32>,
@@ -133,6 +134,7 @@ impl App {
             auth_status: ProviderId::ALL.map(auth::status),
             streaming: false,
             stream_rx: None,
+            scroll: 0,
             tick: 0,
             context_used_pct: None,
             five_hour_used_pct: None,
@@ -240,6 +242,12 @@ impl App {
             Screen::Chat => match key.code {
                 KeyCode::Esc => self.should_quit = true,
                 KeyCode::Enter => self.submit(),
+                KeyCode::PageUp => self.scroll_up(10),
+                KeyCode::PageDown => self.scroll_down(10),
+                KeyCode::Up => self.scroll_up(1),
+                KeyCode::Down => self.scroll_down(1),
+                KeyCode::Home => self.scroll = u16::MAX,
+                KeyCode::End => self.scroll = 0,
                 KeyCode::Backspace => {
                     self.input.pop();
                 }
@@ -449,6 +457,14 @@ impl App {
         self.effort = EFFORTS[(index + delta).rem_euclid(EFFORTS.len() as isize) as usize];
     }
 
+    fn scroll_up(&mut self, lines: u16) {
+        self.scroll = self.scroll.saturating_add(lines);
+    }
+
+    fn scroll_down(&mut self, lines: u16) {
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
     fn submit(&mut self) {
         let text = self.input.trim().to_string();
         if text.is_empty() {
@@ -456,6 +472,7 @@ impl App {
         }
 
         self.input.clear();
+        self.scroll = 0;
 
         if text.starts_with('/') {
             self.run_command(&text);
