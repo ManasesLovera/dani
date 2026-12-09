@@ -109,7 +109,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     let mode_color = mode_color(app.provider, app.mode());
     let mut mode_spans = vec![
-        Span::styled("↘↘ ", Style::default().fg(mode_color)),
+        Span::styled(format!("{} ", mode_glyph(app.mode())), Style::default().fg(mode_color)),
         Span::styled(
             mode_text(app),
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
@@ -813,24 +813,27 @@ fn model_short(app: &App) -> String {
 
 fn mode_text(app: &App) -> String {
     match (app.provider, app.mode()) {
-        (ProviderId::Claude, "acceptEdits") => "accept edits on".to_string(),
-        (ProviderId::Claude, "dontAsk") => "don't ask mode on".to_string(),
-        (ProviderId::Claude, "bypassPermissions") => "bypass permissions on".to_string(),
         (ProviderId::Claude, "auto") => "auto mode on".to_string(),
-        (ProviderId::Claude, "plan") => "plan mode on".to_string(),
         (ProviderId::Claude, "manual") => "manual mode on".to_string(),
+        (ProviderId::Claude, "acceptEdits") => "accept edits on".to_string(),
+        (ProviderId::Claude, "plan") => "plan mode on".to_string(),
         (_, mode) => format!("{mode} mode"),
+    }
+}
+
+fn mode_glyph(mode: &str) -> &'static str {
+    match mode {
+        "plan" | "manual" => "⏸",
+        _ => "⏵⏵",
     }
 }
 
 fn mode_color(provider: ProviderId, mode: &str) -> Color {
     match (provider, mode) {
-        (ProviderId::Claude, "auto") => Color::LightGreen,
-        (ProviderId::Claude, "acceptEdits") => Color::LightYellow,
-        (ProviderId::Claude, "plan") => Color::LightBlue,
-        (ProviderId::Claude, "dontAsk") => Color::LightMagenta,
-        (ProviderId::Claude, "bypassPermissions") => Color::LightRed,
-        (ProviderId::Claude, "manual") => Color::LightCyan,
+        (ProviderId::Claude, "auto") => Color::Rgb(255, 193, 7),
+        (ProviderId::Claude, "manual") => Color::Rgb(153, 153, 153),
+        (ProviderId::Claude, "acceptEdits") => Color::Rgb(175, 135, 255),
+        (ProviderId::Claude, "plan") => Color::Rgb(72, 150, 140),
         (ProviderId::OpencodeGo, "build") => Color::LightCyan,
         (ProviderId::OpencodeGo, "ask") => Color::LightYellow,
         (ProviderId::Antigravity, "agent") => Color::LightGreen,

@@ -104,11 +104,14 @@ re-authenticate the Antigravity CLI.
 
 | Provider | Modes |
 | --- | --- |
-| Claude | `auto`, `acceptEdits`, `plan`, `dontAsk`, `manual` |
+| Claude | `auto`, `manual`, `acceptEdits`, `plan` |
 | OpenCode Go | `build`, `ask` |
 | Antigravity | `agent`, `ask`, `plan` |
 
-Claude also supports `bypassPermissions`, reachable by cycling with `Shift+Tab`.
+Claude starts in `auto` (matching `permissions.defaultMode` in `settings.json`)
+and cycles `auto` → `manual` → `acceptEdits` → `plan`. The mode indicator mirrors
+Claude Code: `⏵⏵` for `auto`/`acceptEdits`, `⏸` for `manual`/`plan`, with the
+same amber, gray, violet and teal colours.
 
 ## Status bar
 
