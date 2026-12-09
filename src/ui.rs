@@ -66,7 +66,7 @@ fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "any key  ·  /model  ·  ctrl+shift+tab provider",
+            "any key  ·  /model  ·  ctrl+o provider",
             Style::default().fg(theme.muted),
         )),
     ]);
@@ -121,10 +121,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &App, theme: Theme) {
             Style::default().fg(theme.quota),
         ),
         Span::styled(" · ", Style::default().fg(theme.border)),
-        Span::styled(
-            "ctrl+shift+tab or ctrl+o provider",
-            Style::default().fg(theme.muted),
-        ),
+        Span::styled("ctrl+o provider", Style::default().fg(theme.muted)),
     ];
     if app.streaming {
         mode_spans.push(Span::styled(
@@ -277,10 +274,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &App, theme: Theme) {
     let hints = Paragraph::new(Line::from(vec![
         Span::styled("shift+tab ", Style::default().fg(theme.accent)),
         Span::styled("mode  ·  ", Style::default().fg(theme.muted)),
-        Span::styled(
-            "ctrl+shift+tab / ctrl+o ",
-            Style::default().fg(theme.accent),
-        ),
+        Span::styled("ctrl+o ", Style::default().fg(theme.accent)),
         Span::styled("provider  ·  ", Style::default().fg(theme.muted)),
         Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
         Span::styled("commands", Style::default().fg(theme.muted)),
@@ -619,7 +613,7 @@ fn draw_opencode_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Th
         Span::styled("Esc", Style::default().fg(theme.accent)),
         Span::styled(" cancel", Style::default().fg(theme.muted)),
         Span::styled(" · ", Style::default().fg(theme.border)),
-        Span::styled("ctrl+shift+tab / ctrl+o", Style::default().fg(theme.accent)),
+        Span::styled("ctrl+o", Style::default().fg(theme.accent)),
         Span::styled(" provider", Style::default().fg(theme.muted)),
     ]);
     frame.render_widget(Paragraph::new(hint), chunks[2]);

@@ -48,8 +48,7 @@ Press any key to leave the splash. Type to test the input, and press `Esc` or
 | --- | --- |
 | Any key on splash | Enter the chat shell |
 | `Enter` | Send the current input |
-| `Ctrl+Shift+Tab` | Switch provider (where the terminal forwards it) |
-| `Ctrl+O` | Switch provider fallback |
+| `Ctrl+O` | Switch provider |
 | `Shift+Tab` | Switch agent mode for the current provider |
 | `Ctrl+P` | Open the command palette |
 | `/model` | Open the current provider's model picker |
@@ -63,8 +62,9 @@ Press any key to leave the splash. Type to test the input, and press `Esc` or
 
 Example direct selection: `/model claude/claude-sonnet-5-5`.
 
-> **Ptyxis note:** Ptyxis reserves `Ctrl+Shift+Tab` for "previous tab", so the
-> key never reaches dani. Use `Ctrl+O`, or free the shortcut:
+> **Ptyxis note:** Ptyxis reserves `Ctrl+Shift+Tab` for "previous tab", so that
+> key never reaches dani. `Ctrl+O` is the supported shortcut. To also free
+> Ctrl+Shift+Tab for dani:
 
 ```bash
 dconf write /org/gnome/Ptyxis/Shortcuts/move-previous-tab "'<Control>Page_Up'"

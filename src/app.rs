@@ -95,7 +95,7 @@ impl App {
             },
             ChatMessage {
                 role: Role::Assistant,
-                text: "Type a message. /model chooses a model, Ctrl+Shift+Tab or Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
+                text: "Type a message. /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
                     .into(),
             },
         ];
@@ -682,7 +682,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /model, /provider, /mode, /effort, /commands, /help, /quit. Keys: Ctrl+Shift+Tab provider, Shift+Tab mode, Ctrl+P commands."
+            "Commands: /model, /provider, /mode, /effort, /commands, /help, /quit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
                 .to_string(),
         );
     }
