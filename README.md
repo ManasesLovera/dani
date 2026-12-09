@@ -76,8 +76,9 @@ Inside a model picker:
 
 ## Chat
 
-Type a message and press `Enter`. Responses stream into the transcript and use
-the provider selected in the header/status bar.
+Type a message and press `Enter`. The prompt sits at the bottom in every
+provider view, responses stream into the transcript in chunks, and an animated
+spinner shows while the model is generating.
 
 | Provider | Credential source |
 | --- | --- |
@@ -93,15 +94,21 @@ re-authenticate the Antigravity CLI.
 
 | Provider | Modes |
 | --- | --- |
-| Claude | `auto`, `plan` |
+| Claude | `auto`, `acceptEdits`, `plan`, `dontAsk`, `manual` |
 | OpenCode Go | `build`, `ask` |
 | Antigravity | `agent`, `ask`, `plan` |
 
+Claude also supports `bypassPermissions`, reachable by cycling with `Shift+Tab`.
+
 ## Status bar
 
-Claude and OpenCode show the working path, active model, effort and quota
-placeholders. The path currently defaults to `~/`; `dani .` will use the current
-directory later.
+The Claude status bar follows `~/.claude/statusline-command.sh`: path in bright
+cyan, model in bright yellow, effort in bright magenta, context in bright green,
+and the 5h/7d rate limits in bright blue. Context and rate-limit values fill in
+after a Claude response; other providers show the segments they can measure.
+
+The path currently defaults to `~/`; `dani .` will use the current directory
+later.
 
 ## Config
 
