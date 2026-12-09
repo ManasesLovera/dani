@@ -87,6 +87,15 @@ fn parse_buffer(buffer: &mut Vec<u8>, tx: &Sender<KeyEvent>) {
                 continue;
             }
 
+            // Alt+Enter arrives as ESC followed by a carriage return.
+            if buffer[1] == 0x0d {
+                if !emit(tx, KeyCode::Enter, KeyModifiers::ALT) {
+                    return;
+                }
+                buffer.drain(..2);
+                continue;
+            }
+
             if !emit(tx, KeyCode::Esc, KeyModifiers::NONE) {
                 return;
             }
@@ -294,6 +303,11 @@ mod tests {
         let shift_enter = keys(b"\x1b[13;2u");
         assert_eq!(shift_enter[0].code, KeyCode::Enter);
         assert!(shift_enter[0].modifiers.contains(KeyModifiers::SHIFT));
+
+        let alt_enter = keys(b"\x1b\r");
+        assert_eq!(alt_enter.len(), 1);
+        assert_eq!(alt_enter[0].code, KeyCode::Enter);
+        assert!(alt_enter[0].modifiers.contains(KeyModifiers::ALT));
 
         let enter = keys(b"\r");
         assert_eq!(enter[0].code, KeyCode::Enter);

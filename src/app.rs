@@ -290,7 +290,11 @@ impl App {
                         self.input.clear();
                     }
                 }
-                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                KeyCode::Enter
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                {
                     self.input.push('\n');
                 }
                 KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
