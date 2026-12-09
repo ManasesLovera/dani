@@ -156,15 +156,15 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(block, chunks[1]);
 
     let inner_chunks = Layout::vertical([
-        Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(inner);
 
     frame.render_widget(
         Paragraph::new(input_line(app, theme, "fix typecheck errors")),
-        inner_chunks[0],
+        inner_chunks[1],
     );
 
     let model = model_short(app);
@@ -203,7 +203,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     let left = Paragraph::new(Line::from(vec![
         Span::styled("....... ", Style::default().fg(theme.accent)),
-        Span::styled("esc quit", Style::default().fg(theme.muted)),
+        Span::styled("esc interrupt", Style::default().fg(theme.muted)),
     ]));
     frame.render_widget(left, bottom[0]);
 
@@ -1123,6 +1123,7 @@ fn mode_color(provider: ProviderId, mode: &str) -> Color {
         (ProviderId::Claude, "plan") => Color::Rgb(72, 150, 140),
         (ProviderId::OpencodeGo, "build") => Color::LightCyan,
         (ProviderId::OpencodeGo, "ask") => Color::LightYellow,
+        (ProviderId::OpencodeGo, "plan") => Color::LightBlue,
         (ProviderId::Antigravity, "agent") => Color::LightGreen,
         (ProviderId::Antigravity, "ask") => Color::LightYellow,
         (ProviderId::Antigravity, "plan") => Color::LightBlue,

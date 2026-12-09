@@ -130,7 +130,7 @@ it can adjust, and a turn stops after 24 tool steps.
 | Provider | Modes |
 | --- | --- |
 | Claude | `auto`, `manual`, `acceptEdits`, `plan` |
-| OpenCode Go | `build`, `ask` |
+| OpenCode Go | `build`, `ask`, `plan` |
 | Antigravity | `agent`, `ask`, `plan` |
 
 Claude starts in `auto` (matching `permissions.defaultMode` in `settings.json`)
