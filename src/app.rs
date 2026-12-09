@@ -68,6 +68,7 @@ pub struct App {
     pub stream_rx: Option<Receiver<LlmEvent>>,
     pub scroll: u16,
     pub tick: u64,
+    pub last_key_tick: u64,
     pub context_used_pct: Option<f32>,
     pub five_hour_used_pct: Option<f32>,
     pub five_hour_resets_at: Option<u64>,
@@ -136,6 +137,7 @@ impl App {
             stream_rx: None,
             scroll: 0,
             tick: 0,
+            last_key_tick: 0,
             context_used_pct: None,
             five_hour_used_pct: None,
             five_hour_resets_at: None,
@@ -187,12 +189,19 @@ impl App {
         FRAMES[(self.tick as usize / 2) % FRAMES.len()]
     }
 
+    pub fn cursor_visible(&self) -> bool {
+        let idle = self.tick.saturating_sub(self.last_key_tick);
+        idle < 5 || (self.tick / 5) % 2 == 0
+    }
+
     pub fn mode(&self) -> &'static str {
         let modes = self.provider.modes();
         modes[self.mode_index[self.provider.index()] % modes.len()]
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.last_key_tick = self.tick;
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;

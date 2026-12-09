@@ -352,6 +352,8 @@ fn transcript_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
 }
 
 fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'static> {
+    let cursor = if app.cursor_visible() { "▌" } else { " " };
+
     if app.input.is_empty() {
         Line::from(vec![
             Span::styled(
@@ -360,7 +362,7 @@ fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'stati
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("▌ ", Style::default().fg(theme.accent)),
+            Span::styled(format!("{cursor} "), Style::default().fg(theme.accent)),
             Span::styled(
                 format!("\"{placeholder}\""),
                 Style::default()
@@ -377,7 +379,7 @@ fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'stati
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(app.input.clone()),
-            Span::styled("▌", Style::default().fg(theme.accent)),
+            Span::styled(cursor, Style::default().fg(theme.accent)),
         ])
     }
 }
