@@ -285,7 +285,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 }
 
 fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
-    let lines = transcript_lines(app, theme);
+    let lines = transcript_lines(app, theme, area.width);
     let max_scroll = lines.len().saturating_sub(area.height as usize) as u16;
     app.scroll = app.scroll.min(max_scroll);
     let scroll = max_scroll - app.scroll;
@@ -296,7 +296,11 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
     frame.render_widget(transcript, area);
 }
 
-fn transcript_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
+fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
+    if app.provider == ProviderId::Claude {
+        return claude_transcript_lines(app, theme, width);
+    }
+
     let mut lines = Vec::new();
 
     for message in &app.messages {
@@ -351,6 +355,100 @@ fn transcript_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
     }
 
     lines
+}
+
+fn claude_transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+
+    for message in &app.messages {
+        match message.role {
+            Role::User => {
+                let mut first = true;
+                for text_line in message.text.lines() {
+                    let prefix = if first { "> " } else { "  " };
+                    lines.push(user_message_line(prefix, text_line, first, width, theme));
+                    first = false;
+                }
+            }
+            Role::Assistant => {
+                let mut first = true;
+                for text_line in message.text.lines() {
+                    if first {
+                        lines.push(Line::from(vec![
+                            Span::styled("● ", Style::default().fg(theme.muted)),
+                            Span::raw(text_line.to_string()),
+                        ]));
+                        first = false;
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::raw(text_line.to_string()),
+                        ]));
+                    }
+                }
+            }
+            Role::System => {
+                for text_line in message.text.lines() {
+                    lines.push(Line::from(Span::styled(
+                        text_line.to_string(),
+                        Style::default().fg(theme.muted),
+                    )));
+                }
+            }
+        }
+
+        lines.push(Line::from(""));
+    }
+
+    if app.streaming
+        && app
+            .messages
+            .last()
+            .is_some_and(|message| message.role == Role::Assistant && message.text.is_empty())
+    {
+        lines.push(Line::from(vec![
+            Span::styled("● ", Style::default().fg(theme.muted)),
+            Span::styled(
+                app.spinner(),
+                Style::default()
+                    .fg(theme.quota)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" generating…", Style::default().fg(theme.muted)),
+        ]));
+    }
+
+    lines
+}
+
+fn user_message_line(
+    prefix: &'static str,
+    text: &str,
+    bold: bool,
+    width: u16,
+    theme: Theme,
+) -> Line<'static> {
+    let mut text_style = Style::default().fg(theme.fg).bg(theme.panel);
+    if bold {
+        text_style = text_style.add_modifier(Modifier::BOLD);
+    }
+
+    let prefix_style = Style::default().fg(theme.muted).bg(theme.panel);
+    let mut spans = vec![
+        Span::styled(prefix, prefix_style),
+        Span::styled(text.to_string(), text_style),
+    ];
+
+    let used = prefix.chars().count() + text.chars().count();
+    let pad = (width as usize).saturating_sub(used);
+    if pad > 0 {
+        spans.push(Span::styled(
+            " ".repeat(pad),
+            Style::default().bg(theme.panel),
+        ));
+    }
+
+    Line::from(spans)
 }
 
 fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'static> {
