@@ -66,6 +66,11 @@ pub struct App {
     pub auth_status: [AuthStatus; 3],
     pub streaming: bool,
     pub stream_rx: Option<Receiver<LlmEvent>>,
+    pub tick: u64,
+    pub context_used_pct: Option<f32>,
+    pub five_hour_used_pct: Option<f32>,
+    pub five_hour_resets_at: Option<u64>,
+    pub seven_day_used_pct: Option<f32>,
 }
 
 impl App {
@@ -128,6 +133,11 @@ impl App {
             auth_status: ProviderId::ALL.map(auth::status),
             streaming: false,
             stream_rx: None,
+            tick: 0,
+            context_used_pct: None,
+            five_hour_used_pct: None,
+            five_hour_resets_at: None,
+            seven_day_used_pct: None,
         }
     }
 
@@ -168,6 +178,11 @@ impl App {
 
         self.select_model(selected, false);
         Ok(())
+    }
+
+    pub fn spinner(&self) -> &'static str {
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        FRAMES[(self.tick as usize / 2) % FRAMES.len()]
     }
 
     pub fn mode(&self) -> &'static str {
@@ -483,6 +498,20 @@ impl App {
         loop {
             match rx.try_recv() {
                 Ok(LlmEvent::Delta(text)) => self.append_assistant(&text),
+                Ok(LlmEvent::Usage(usage)) => {
+                    if let Some(value) = usage.context_used_pct {
+                        self.context_used_pct = Some(value);
+                    }
+                    if let Some(value) = usage.five_hour_used_pct {
+                        self.five_hour_used_pct = Some(value);
+                    }
+                    if let Some(value) = usage.five_hour_resets_at {
+                        self.five_hour_resets_at = Some(value);
+                    }
+                    if let Some(value) = usage.seven_day_used_pct {
+                        self.seven_day_used_pct = Some(value);
+                    }
+                }
                 Ok(LlmEvent::Error(err)) => self.set_assistant_error(&err),
                 Ok(LlmEvent::Done) => {
                     keep = false;

@@ -32,8 +32,17 @@ pub struct ChatRequest {
 }
 
 #[derive(Debug, Clone)]
+pub struct UsageUpdate {
+    pub context_used_pct: Option<f32>,
+    pub five_hour_used_pct: Option<f32>,
+    pub five_hour_resets_at: Option<u64>,
+    pub seven_day_used_pct: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
 pub enum LlmEvent {
     Delta(String),
+    Usage(UsageUpdate),
     Error(String),
     Done,
 }
@@ -192,6 +201,28 @@ fn parse_claude_event(
                 let _ = tx.send(LlmEvent::Delta(text.to_string()));
             }
         }
+        Some("rate_limit_event") => {
+            let info = value.get("rate_limit_info").unwrap_or(value);
+            let windows = info.get("unifiedWindows");
+
+            let five_hour = windows.and_then(|windows| windows.get("five_hour"));
+            let seven_day = windows.and_then(|windows| windows.get("seven_day"));
+
+            let _ = tx.send(LlmEvent::Usage(UsageUpdate {
+                context_used_pct: None,
+                five_hour_used_pct: five_hour
+                    .and_then(|window| window.get("utilization"))
+                    .and_then(Value::as_f64)
+                    .map(|value| (value * 100.0) as f32),
+                five_hour_resets_at: five_hour
+                    .and_then(|window| window.get("resetsAt"))
+                    .and_then(Value::as_u64),
+                seven_day_used_pct: seven_day
+                    .and_then(|window| window.get("utilization"))
+                    .and_then(Value::as_f64)
+                    .map(|value| (value * 100.0) as f32),
+            }));
+        }
         Some("result") => {
             if value.get("is_error").and_then(Value::as_bool) == Some(true)
                 || value.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
@@ -201,6 +232,15 @@ fn parse_claude_event(
                     .and_then(Value::as_str)
                     .unwrap_or("Claude returned an error")
                     .to_string());
+            }
+
+            if let Some(context_used_pct) = claude_context_used(value) {
+                let _ = tx.send(LlmEvent::Usage(UsageUpdate {
+                    context_used_pct: Some(context_used_pct),
+                    five_hour_used_pct: None,
+                    five_hour_resets_at: None,
+                    seven_day_used_pct: None,
+                }));
             }
 
             if !*saw_text
@@ -369,6 +409,28 @@ fn build_prompt_with_history(request: &ChatRequest) -> String {
 
     prompt.push_str("Respond as the assistant:");
     prompt
+}
+
+fn claude_context_used(value: &Value) -> Option<f32> {
+    let usage = value.get("modelUsage")?.as_object()?;
+    let entry = usage.values().next()?;
+
+    let window = entry.get("contextWindow").and_then(Value::as_u64)? as f32;
+    if window <= 0.0 {
+        return None;
+    }
+
+    let tokens = [
+        "inputTokens",
+        "cacheReadInputTokens",
+        "cacheCreationInputTokens",
+        "outputTokens",
+    ]
+    .iter()
+    .filter_map(|key| entry.get(*key).and_then(Value::as_u64))
+    .sum::<u64>() as f32;
+
+    Some((tokens / window * 100.0).clamp(0.0, 100.0))
 }
 
 fn error_message(value: &Value) -> String {

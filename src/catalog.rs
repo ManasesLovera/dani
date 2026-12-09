@@ -31,7 +31,14 @@ impl ProviderId {
     pub fn modes(self) -> &'static [&'static str] {
         match self {
             ProviderId::OpencodeGo => &["build", "ask"],
-            ProviderId::Claude => &["auto", "plan"],
+            ProviderId::Claude => &[
+                "auto",
+                "acceptEdits",
+                "plan",
+                "dontAsk",
+                "bypassPermissions",
+                "manual",
+            ],
             ProviderId::Antigravity => &["agent", "ask", "plan"],
         }
     }

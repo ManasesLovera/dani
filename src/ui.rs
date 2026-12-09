@@ -107,9 +107,13 @@ fn draw_claude_chat(frame: &mut Frame, app: &App, theme: Theme) {
 
     frame.render_widget(Paragraph::new(status_line(app, theme)), chunks[4]);
 
-    let mode = Paragraph::new(Line::from(vec![
-        Span::styled("↘↘ ", Style::default().fg(theme.quota)),
-        Span::styled(mode_text(app), Style::default().fg(theme.quota)),
+    let mode_color = mode_color(app.provider, app.mode());
+    let mut mode_spans = vec![
+        Span::styled("↘↘ ", Style::default().fg(mode_color)),
+        Span::styled(
+            mode_text(app),
+            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(" (shift+tab to cycle)", Style::default().fg(theme.muted)),
         Span::styled(" · ", Style::default().fg(theme.border)),
         Span::styled(
@@ -121,25 +125,33 @@ fn draw_claude_chat(frame: &mut Frame, app: &App, theme: Theme) {
             "ctrl+shift+tab or ctrl+o provider",
             Style::default().fg(theme.muted),
         ),
-    ]));
-    frame.render_widget(mode, chunks[5]);
+    ];
+    if app.streaming {
+        mode_spans.push(Span::styled(
+            format!(" · {} generating…", app.spinner()),
+            Style::default().fg(mode_color),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(mode_spans)), chunks[5]);
 }
 
 fn draw_opencode_chat(frame: &mut Frame, app: &App, theme: Theme) {
     let chunks = Layout::vertical([
-        Constraint::Length(5),
         Constraint::Min(0),
+        Constraint::Length(5),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(frame.area());
 
+    draw_transcript(frame, app, chunks[0], theme);
+
     let block = Block::default()
         .borders(Borders::LEFT)
         .border_style(Style::default().fg(theme.accent))
         .style(Style::default().bg(theme.panel));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let inner = block.inner(chunks[1]);
+    frame.render_widget(block, chunks[1]);
 
     let inner_chunks = Layout::vertical([
         Constraint::Length(1),
@@ -154,12 +166,11 @@ fn draw_opencode_chat(frame: &mut Frame, app: &App, theme: Theme) {
     );
 
     let model = model_short(app);
-    let status = Line::from(vec![
+    let mode_color = mode_color(app.provider, app.mode());
+    let mut status_spans = vec![
         Span::styled(
             capitalize(app.mode()),
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(" · ", Style::default().fg(theme.muted)),
         Span::styled(model, Style::default().fg(theme.fg)),
@@ -169,17 +180,14 @@ fn draw_opencode_chat(frame: &mut Frame, app: &App, theme: Theme) {
         ),
         Span::styled(" · ", Style::default().fg(theme.muted)),
         Span::styled(app.effort, Style::default().fg(theme.effort)),
-    ]);
-    let mut status_spans = status.spans;
+    ];
     if app.streaming {
         status_spans.push(Span::styled(
-            " · streaming…",
-            Style::default().fg(theme.accent2),
+            format!(" · {} generating…", app.spinner()),
+            Style::default().fg(mode_color),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(status_spans)), inner_chunks[2]);
-
-    draw_transcript(frame, app, chunks[1], theme);
 
     let path = Paragraph::new(Line::from(Span::styled(
         app.path.clone(),
@@ -210,30 +218,40 @@ fn draw_opencode_chat(frame: &mut Frame, app: &App, theme: Theme) {
 
 fn draw_antigravity_chat(frame: &mut Frame, app: &App, theme: Theme) {
     let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(frame.area());
 
+    draw_transcript(frame, app, chunks[0], theme);
+
+    let hint = Paragraph::new(Line::from(vec![
+        Span::styled("◐ ", Style::default().fg(theme.effort)),
+        Span::styled(app.effort, Style::default().fg(theme.effort)),
+        Span::styled(" · /effort", Style::default().fg(theme.muted)),
+    ]))
+    .alignment(Alignment::Right);
+    frame.render_widget(hint, chunks[1]);
+
     frame.render_widget(
         Paragraph::new(input_line(app, theme, "Ask anything")),
-        chunks[0],
+        chunks[2],
     );
 
     frame.render_widget(
         Block::default()
             .borders(Borders::TOP)
             .border_style(Style::default().fg(theme.border)),
-        chunks[1],
+        chunks[3],
     );
 
-    draw_transcript(frame, app, chunks[2], theme);
-
     let model = model_short(app);
-    let status = Line::from(vec![
+    let mode_color = mode_color(app.provider, app.mode());
+    let mut status_spans = vec![
         Span::styled(app.path.clone(), Style::default().fg(theme.path)),
         Span::styled(" | ", Style::default().fg(theme.border)),
         Span::styled(model, Style::default().fg(theme.accent)),
@@ -243,16 +261,18 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &App, theme: Theme) {
             Style::default().fg(theme.effort),
         ),
         Span::styled(" | ", Style::default().fg(theme.border)),
-        Span::styled(mode_text(app), Style::default().fg(theme.quota)),
-    ]);
-    let mut status_spans = status.spans;
+        Span::styled(
+            mode_text(app),
+            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+        ),
+    ];
     if app.streaming {
         status_spans.push(Span::styled(
-            " · streaming…",
-            Style::default().fg(theme.accent2),
+            format!(" · {} generating…", app.spinner()),
+            Style::default().fg(mode_color),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(status_spans)), chunks[3]);
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), chunks[4]);
 
     let hints = Paragraph::new(Line::from(vec![
         Span::styled("shift+tab ", Style::default().fg(theme.accent)),
@@ -265,7 +285,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &App, theme: Theme) {
         Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
         Span::styled("commands", Style::default().fg(theme.muted)),
     ]));
-    frame.render_widget(hints, chunks[4]);
+    frame.render_widget(hints, chunks[5]);
 }
 
 fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
@@ -309,6 +329,29 @@ fn transcript_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
     }
 
+    if app.streaming
+        && app
+            .messages
+            .last()
+            .is_some_and(|message| message.role == Role::Assistant && message.text.is_empty())
+    {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "dani ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                app.spinner(),
+                Style::default()
+                    .fg(theme.quota)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" generating…", Style::default().fg(theme.muted)),
+        ]));
+    }
+
     lines
 }
 
@@ -343,27 +386,51 @@ fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'stati
     }
 }
 
-fn status_line(app: &App, theme: Theme) -> Line<'static> {
+fn status_line(app: &App, _theme: Theme) -> Line<'static> {
+    let bold = |color| Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let separator = || Span::styled(" | ", Style::default());
+
     let mut spans = vec![
-        Span::styled(app.path.clone(), Style::default().fg(theme.path)),
-        Span::styled(" | ", Style::default().fg(theme.border)),
-        Span::styled(model_short(app), Style::default().fg(theme.accent)),
-        Span::styled(" | ", Style::default().fg(theme.border)),
-        Span::styled(
-            format!("effort: {}", app.effort),
-            Style::default().fg(theme.effort),
-        ),
-        Span::styled(" | ", Style::default().fg(theme.border)),
-        Span::styled("5h: -- left", Style::default().fg(theme.quota)),
-        Span::styled(", ", Style::default().fg(theme.border)),
-        Span::styled("7d: -- left", Style::default().fg(theme.quota)),
+        Span::styled(app.path.clone(), bold(Color::LightCyan)),
+        separator(),
+        Span::styled(model_short(app), bold(Color::LightYellow)),
+        separator(),
+        Span::styled(format!("effort: {}", app.effort), bold(Color::LightMagenta)),
     ];
 
-    if app.streaming {
+    if let Some(context_used) = app.context_used_pct {
+        spans.push(separator());
         spans.push(Span::styled(
-            " · streaming…",
-            Style::default().fg(theme.accent2),
+            format!("ctx: {context_used:.0}% used"),
+            bold(Color::LightGreen),
         ));
+    }
+
+    let mut rate = String::new();
+    if let Some(used) = app.five_hour_used_pct {
+        let remaining = (100.0 - used).max(0.0);
+        rate.push_str(&format!("5h: {remaining:.0}% left"));
+
+        if let Some(reset) = app.five_hour_resets_at {
+            let seconds = reset.saturating_sub(now_secs());
+            rate.push_str(&format!(
+                " (resets in {}h{}m)",
+                seconds / 3600,
+                (seconds % 3600) / 60
+            ));
+        }
+    }
+
+    if let Some(used) = app.seven_day_used_pct {
+        if !rate.is_empty() {
+            rate.push_str(", ");
+        }
+        rate.push_str(&format!("7d: {:.0}% left", (100.0 - used).max(0.0)));
+    }
+
+    if !rate.is_empty() {
+        spans.push(separator());
+        spans.push(Span::styled(rate, bold(Color::LightBlue)));
     }
 
     Line::from(spans)
@@ -749,10 +816,39 @@ fn model_short(app: &App) -> String {
 }
 
 fn mode_text(app: &App) -> String {
-    match app.provider {
-        ProviderId::Claude => format!("{} mode on", app.mode()),
-        _ => format!("{} mode", app.mode()),
+    match (app.provider, app.mode()) {
+        (ProviderId::Claude, "acceptEdits") => "accept edits on".to_string(),
+        (ProviderId::Claude, "dontAsk") => "don't ask mode on".to_string(),
+        (ProviderId::Claude, "bypassPermissions") => "bypass permissions on".to_string(),
+        (ProviderId::Claude, "auto") => "auto mode on".to_string(),
+        (ProviderId::Claude, "plan") => "plan mode on".to_string(),
+        (ProviderId::Claude, "manual") => "manual mode on".to_string(),
+        (_, mode) => format!("{mode} mode"),
     }
+}
+
+fn mode_color(provider: ProviderId, mode: &str) -> Color {
+    match (provider, mode) {
+        (ProviderId::Claude, "auto") => Color::LightGreen,
+        (ProviderId::Claude, "acceptEdits") => Color::LightYellow,
+        (ProviderId::Claude, "plan") => Color::LightBlue,
+        (ProviderId::Claude, "dontAsk") => Color::LightMagenta,
+        (ProviderId::Claude, "bypassPermissions") => Color::LightRed,
+        (ProviderId::Claude, "manual") => Color::LightCyan,
+        (ProviderId::OpencodeGo, "build") => Color::LightCyan,
+        (ProviderId::OpencodeGo, "ask") => Color::LightYellow,
+        (ProviderId::Antigravity, "agent") => Color::LightGreen,
+        (ProviderId::Antigravity, "ask") => Color::LightYellow,
+        (ProviderId::Antigravity, "plan") => Color::LightBlue,
+        _ => Color::Reset,
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 fn capitalize(text: &str) -> String {

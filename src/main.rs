@@ -88,13 +88,20 @@ fn run(
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        match keys.recv_timeout(Duration::from_millis(100)) {
+        let timeout = if app.streaming {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(100)
+        };
+
+        match keys.recv_timeout(timeout) {
             Ok(key) => app.handle_key(key),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
         app.poll_llm();
+        app.tick = app.tick.wrapping_add(1);
 
         if app.should_quit {
             break;
