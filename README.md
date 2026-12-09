@@ -104,10 +104,12 @@ re-authenticate the Antigravity CLI.
 
 ## Tools
 
-dani exposes six tools to the model: `bash` (run a shell command),
+dani exposes eight tools to the model: `bash` (run a shell command),
 `read_file`, `write_file`, `edit_file` (replace text in a file; the
-`old_string` must be unique unless `replace_all` is true), `search_web` (Exa
-web search), and `fetch_web` (fetch a page and convert HTML to Markdown). The
+`old_string` must be unique unless `replace_all` is true), `glob` (find files
+by pattern, newest first), `grep` (regex search of file contents, optionally
+filtered by a glob), `search_web` (Exa web search), and `fetch_web` (fetch a
+page and convert HTML to Markdown). `glob` and `grep` respect `.gitignore`. The
 model calls them by emitting a `<tool_call>` block; dani executes the call,
 returns the result, and continues the turn.
 
@@ -120,8 +122,8 @@ Which tools run without asking depends on the current permission mode:
 | `acceptEdits` | auto | auto | ask |
 | `plan` | auto | blocked | blocked |
 
-`search_web` and `fetch_web` are read-only and run in every mode. `search_web`
-needs an Exa API key, read from `EXA_API_KEY` or `~/.config/dani/exa.key`.
+`glob`, `grep`, `search_web` and `fetch_web` are read-only and run in every
+mode. `search_web` needs an Exa API key, read from `EXA_API_KEY` or `~/.config/dani/exa.key`.
 
 When a call needs approval, a "Permission required" panel appears; press
 `y`/`Enter` to approve or `n`/`Esc` to deny. Denials are returned to the model so

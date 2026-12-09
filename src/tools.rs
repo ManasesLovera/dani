@@ -28,6 +28,16 @@ pub enum ToolCall {
     FetchWeb {
         url: String,
     },
+    Glob {
+        pattern: String,
+        path: Option<String>,
+    },
+    Grep {
+        pattern: String,
+        path: Option<String>,
+        glob: Option<String>,
+        ignore_case: bool,
+    },
 }
 
 impl ToolCall {
@@ -39,6 +49,8 @@ impl ToolCall {
             ToolCall::EditFile { .. } => "edit_file",
             ToolCall::SearchWeb { .. } => "search_web",
             ToolCall::FetchWeb { .. } => "fetch_web",
+            ToolCall::Glob { .. } => "glob",
+            ToolCall::Grep { .. } => "grep",
         }
     }
 
@@ -67,6 +79,25 @@ impl ToolCall {
                 num_results,
             } => format!("search_web: {query:?} ({num_results} results)"),
             ToolCall::FetchWeb { url } => format!("fetch_web: {url}"),
+            ToolCall::Glob { pattern, path } => match path {
+                Some(path) => format!("glob: {pattern} (in {path})"),
+                None => format!("glob: {pattern}"),
+            },
+            ToolCall::Grep {
+                pattern,
+                path,
+                glob,
+                ..
+            } => {
+                let mut text = format!("grep: {pattern:?}");
+                if let Some(path) = path {
+                    text.push_str(&format!(" in {path}"));
+                }
+                if let Some(glob) = glob {
+                    text.push_str(&format!(" ({glob})"));
+                }
+                text
+            }
         }
     }
 }
@@ -159,6 +190,19 @@ pub fn parse(text: &str) -> Option<ParsedCall> {
         "fetch_web" | "web_fetch" | "fetch" => ToolCall::FetchWeb {
             url: args.get("url").and_then(Value::as_str)?.to_string(),
         },
+        "glob" | "find_files" => ToolCall::Glob {
+            pattern: args.get("pattern").and_then(Value::as_str)?.to_string(),
+            path: opt_str(&args, "path"),
+        },
+        "grep" | "search_files" => ToolCall::Grep {
+            pattern: args.get("pattern").and_then(Value::as_str)?.to_string(),
+            path: opt_str(&args, "path"),
+            glob: opt_str(&args, "glob"),
+            ignore_case: args
+                .get("ignore_case")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
         _ => return None,
     };
 
@@ -187,7 +231,130 @@ pub fn execute(call: &ToolCall) -> String {
             num_results,
         } => run_search(query, *num_results),
         ToolCall::FetchWeb { url } => run_fetch(url),
+        ToolCall::Glob { pattern, path } => run_glob(pattern, path.as_deref()),
+        ToolCall::Grep {
+            pattern,
+            path,
+            glob,
+            ignore_case,
+        } => run_grep(pattern, path.as_deref(), glob.as_deref(), *ignore_case),
     }
+}
+
+fn opt_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+const MAX_GLOB_RESULTS: usize = 200;
+const MAX_GREP_MATCHES: usize = 200;
+const MAX_GREP_FILE_BYTES: u64 = 2_000_000;
+
+/// Walks `root` honoring `.gitignore`, optionally restricted by a glob.
+fn walker(root: &str, glob: Option<&str>) -> Result<ignore::Walk, String> {
+    let mut builder = ignore::WalkBuilder::new(root);
+    if let Some(glob) = glob {
+        let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+        overrides
+            .add(glob)
+            .map_err(|err| format!("Invalid glob {glob:?}: {err}"))?;
+        builder.overrides(
+            overrides
+                .build()
+                .map_err(|err| format!("Invalid glob {glob:?}: {err}"))?,
+        );
+    }
+    Ok(builder.build())
+}
+
+fn run_glob(pattern: &str, path: Option<&str>) -> String {
+    let root = path.unwrap_or(".");
+    let walk = match walker(root, Some(pattern)) {
+        Ok(walk) => walk,
+        Err(err) => return err,
+    };
+
+    let mut files: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in walk.flatten() {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        files.push((modified, entry.path().display().to_string()));
+    }
+
+    if files.is_empty() {
+        return format!("No files match {pattern:?} in {root}");
+    }
+
+    // Most recently modified first.
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total = files.len();
+    let mut lines: Vec<String> = files
+        .into_iter()
+        .take(MAX_GLOB_RESULTS)
+        .map(|(_, path)| path)
+        .collect();
+    if total > MAX_GLOB_RESULTS {
+        lines.push(format!("… ({} more files not shown)", total - MAX_GLOB_RESULTS));
+    }
+    truncate(lines.join("\n"))
+}
+
+fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: bool) -> String {
+    let regex = match regex::RegexBuilder::new(pattern)
+        .case_insensitive(ignore_case)
+        .build()
+    {
+        Ok(regex) => regex,
+        Err(err) => return format!("Invalid regex {pattern:?}: {err}"),
+    };
+
+    let root = path.unwrap_or(".");
+    let walk = match walker(root, glob) {
+        Ok(walk) => walk,
+        Err(err) => return err,
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut matches = 0usize;
+    'files: for entry in walk.flatten() {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        if entry
+            .metadata()
+            .is_ok_and(|meta| meta.len() > MAX_GREP_FILE_BYTES)
+        {
+            continue;
+        }
+        // Non-UTF-8 (binary) files fail to read as strings and are skipped.
+        let Ok(content) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for (index, line) in content.lines().enumerate() {
+            if regex.is_match(line) {
+                if matches == MAX_GREP_MATCHES {
+                    lines.push(format!("… (stopped after {MAX_GREP_MATCHES} matches)"));
+                    break 'files;
+                }
+                matches += 1;
+                let shown: String = line.trim().chars().take(300).collect();
+                lines.push(format!("{}:{}: {shown}", entry.path().display(), index + 1));
+            }
+        }
+    }
+
+    if matches == 0 {
+        return format!("No matches for {pattern:?} in {root}");
+    }
+    truncate(lines.join("\n"))
 }
 
 fn run_bash(command: &str) -> String {
@@ -552,6 +719,53 @@ mod tests {
         let replaced = run_edit(&path_str, "red", "green", true);
         assert!(replaced.contains("Replaced 2"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "green green blue");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_glob_and_grep_calls() {
+        let text = "<tool_call>\n{\"name\":\"glob\",\"arguments\":{\"pattern\":\"**/*.rs\"}}\n</tool_call>";
+        match parse(text).expect("parses").call {
+            ToolCall::Glob { pattern, path } => {
+                assert_eq!(pattern, "**/*.rs");
+                assert!(path.is_none());
+            }
+            _ => panic!("expected glob"),
+        }
+
+        let text = "<tool_call>\n{\"name\":\"grep\",\"arguments\":{\"pattern\":\"fn \\\\w+\",\"glob\":\"*.rs\",\"ignore_case\":true}}\n</tool_call>";
+        match parse(text).expect("parses").call {
+            ToolCall::Grep {
+                glob, ignore_case, ..
+            } => {
+                assert_eq!(glob.as_deref(), Some("*.rs"));
+                assert!(ignore_case);
+            }
+            _ => panic!("expected grep"),
+        }
+    }
+
+    #[test]
+    fn glob_and_grep_find_files_and_lines() {
+        let dir = std::env::temp_dir().join(format!("dani-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.rs"), "fn alpha() {}\nlet x = 1;\n").unwrap();
+        fs::write(dir.join("sub/b.rs"), "fn Beta() {}\n").unwrap();
+        fs::write(dir.join("c.txt"), "fn gamma\n").unwrap();
+        let root = dir.to_string_lossy().to_string();
+
+        let globbed = run_glob("**/*.rs", Some(&root));
+        assert!(globbed.contains("a.rs") && globbed.contains("b.rs"));
+        assert!(!globbed.contains("c.txt"));
+
+        let hits = run_grep("fn beta", Some(&root), Some("*.rs"), true);
+        assert!(hits.contains("b.rs:1:"));
+        assert!(!hits.contains("a.rs"));
+
+        assert!(run_grep("nomatch", Some(&root), None, false).starts_with("No matches"));
+        assert!(run_grep("(", Some(&root), None, false).starts_with("Invalid regex"));
 
         let _ = fs::remove_dir_all(&dir);
     }
