@@ -776,6 +776,7 @@ impl App {
              - read_file: {{\"path\": string}} read a file\n\
              - write_file: {{\"path\": string, \"content\": string}} write a file\n\
              - edit_file: {{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool}} replace text in a file (old_string must be unique unless replace_all is true)\n\
+             - search_web: {{\"query\": string, \"num_results\": number}} search the web with Exa\n\
              After a tool runs you receive a \"Tool result:\" message and should continue.\n\
              Current permission mode is {}. Respect it and keep answers brief.",
             self.path,

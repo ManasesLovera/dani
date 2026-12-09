@@ -1,8 +1,12 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
-use serde_json::Value;
+use reqwest::blocking::Client;
+use serde_json::{Value, json};
+
+use crate::auth;
 
 const MAX_OUTPUT: usize = 20_000;
 
@@ -17,6 +21,10 @@ pub enum ToolCall {
         new_string: String,
         replace_all: bool,
     },
+    SearchWeb {
+        query: String,
+        num_results: usize,
+    },
 }
 
 impl ToolCall {
@@ -26,6 +34,7 @@ impl ToolCall {
             ToolCall::ReadFile { .. } => "read_file",
             ToolCall::WriteFile { .. } => "write_file",
             ToolCall::EditFile { .. } => "edit_file",
+            ToolCall::SearchWeb { .. } => "search_web",
         }
     }
 
@@ -49,6 +58,10 @@ impl ToolCall {
                     brief(new_string)
                 )
             }
+            ToolCall::SearchWeb {
+                query,
+                num_results,
+            } => format!("search_web: {query:?} ({num_results} results)"),
         }
     }
 }
@@ -130,6 +143,14 @@ pub fn parse(text: &str) -> Option<ParsedCall> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         },
+        "search_web" | "web_search" | "search" => ToolCall::SearchWeb {
+            query: args.get("query").and_then(Value::as_str)?.to_string(),
+            num_results: args
+                .get("num_results")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .clamp(1, 10) as usize,
+        },
         _ => return None,
     };
 
@@ -153,6 +174,10 @@ pub fn execute(call: &ToolCall) -> String {
             new_string,
             replace_all,
         } => run_edit(path, old_string, new_string, *replace_all),
+        ToolCall::SearchWeb {
+            query,
+            num_results,
+        } => run_search(query, *num_results),
     }
 }
 
@@ -253,6 +278,94 @@ fn run_edit(path: &str, old_string: &str, new_string: &str, replace_all: bool) -
     }
 }
 
+fn run_search(query: &str, num_results: usize) -> String {
+    let Some(key) = auth::exa_key() else {
+        return "Error: Exa API key not found. Set EXA_API_KEY or write the key to ~/.config/dani/exa.key."
+            .to_string();
+    };
+
+    let client = match Client::builder().timeout(Duration::from_secs(30)).build() {
+        Ok(client) => client,
+        Err(err) => return format!("Error building HTTP client: {err}"),
+    };
+
+    let body = json!({
+        "query": query,
+        "numResults": num_results,
+        "type": "auto",
+        "contents": { "text": { "maxCharacters": 1200 } }
+    });
+
+    let response = match client
+        .post("https://api.exa.ai/search")
+        .header("x-api-key", &key)
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+    {
+        Ok(response) => response,
+        Err(err) => return format!("Exa request failed: {err}"),
+    };
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response.text().unwrap_or_default();
+        return format!("Exa returned HTTP {status}: {}", snippet_text(&detail));
+    }
+
+    let value: Value = match response.json() {
+        Ok(value) => value,
+        Err(err) => return format!("Invalid Exa response: {err}"),
+    };
+
+    let Some(results) = value.get("results").and_then(Value::as_array) else {
+        return "Exa returned no results.".to_string();
+    };
+    if results.is_empty() {
+        return format!("No results for {query:?}.");
+    }
+
+    let mut out = format!("Results for {query:?}:\n");
+    for (index, result) in results.iter().take(num_results).enumerate() {
+        let title = result
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("(untitled)");
+        let url = result.get("url").and_then(Value::as_str).unwrap_or("");
+        out.push_str(&format!("\n{}. {title}\n   {url}\n", index + 1));
+        if let Some(snippet) = result_snippet(result) {
+            out.push_str("   ");
+            out.push_str(&snippet);
+            out.push('\n');
+        }
+    }
+
+    truncate(out)
+}
+
+fn result_snippet(value: &Value) -> Option<String> {
+    let raw = value
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("summary").and_then(Value::as_str))
+        .or_else(|| value.get("snippet").and_then(Value::as_str))
+        .or_else(|| {
+            value
+                .get("highlights")
+                .and_then(Value::as_array)
+                .and_then(|highlights| highlights.first())
+                .and_then(Value::as_str)
+        })?;
+
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(collapsed.chars().take(600).collect())
+}
+
+fn snippet_text(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(200).collect()
+}
+
 fn truncate(mut text: String) -> String {
     if text.len() > MAX_OUTPUT {
         text.truncate(MAX_OUTPUT);
@@ -306,6 +419,22 @@ mod tests {
         assert_eq!(decision("manual", &write), ToolDecision::Confirm);
         assert_eq!(decision("acceptEdits", &write), ToolDecision::Allow);
         assert_eq!(decision("auto", &write), ToolDecision::Allow);
+    }
+
+    #[test]
+    fn parses_search_call() {
+        let text = "<tool_call>\n{\"name\":\"search_web\",\"arguments\":{\"query\":\"rust async\",\"num_results\":3}}\n</tool_call>";
+        let parsed = parse(text).expect("parses");
+        match parsed.call {
+            ToolCall::SearchWeb {
+                query,
+                num_results,
+            } => {
+                assert_eq!(query, "rust async");
+                assert_eq!(num_results, 3);
+            }
+            _ => panic!("expected search_web"),
+        }
     }
 
     #[test]

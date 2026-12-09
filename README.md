@@ -104,11 +104,11 @@ re-authenticate the Antigravity CLI.
 
 ## Tools
 
-dani exposes four local tools to the model: `bash` (run a shell command),
-`read_file`, `write_file`, and `edit_file` (replace text in a file; the
-`old_string` must be unique unless `replace_all` is true). The model calls them
-by emitting a `<tool_call>` block; dani executes the call, returns the result,
-and continues the turn.
+dani exposes five tools to the model: `bash` (run a shell command),
+`read_file`, `write_file`, `edit_file` (replace text in a file; the
+`old_string` must be unique unless `replace_all` is true), and `search_web`
+(Exa web search). The model calls them by emitting a `<tool_call>` block; dani
+executes the call, returns the result, and continues the turn.
 
 Which tools run without asking depends on the current permission mode:
 
@@ -118,6 +118,9 @@ Which tools run without asking depends on the current permission mode:
 | `manual` | auto | ask | ask |
 | `acceptEdits` | auto | auto | ask |
 | `plan` | auto | blocked | blocked |
+
+`search_web` is read-only and runs in every mode. It needs an Exa API key,
+read from `EXA_API_KEY` or `~/.config/dani/exa.key`.
 
 When a call needs approval, a "Permission required" panel appears; press
 `y`/`Enter` to approve or `n`/`Esc` to deny. Denials are returned to the model so

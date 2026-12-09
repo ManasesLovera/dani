@@ -129,6 +129,20 @@ fn antigravity_status() -> AuthStatus {
     }
 }
 
+pub fn exa_key() -> Option<String> {
+    if let Ok(key) = std::env::var("EXA_API_KEY")
+        && !key.is_empty()
+    {
+        return Some(key);
+    }
+
+    config_home()
+        .map(|home| home.join("dani").join("exa.key"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+}
+
 pub fn opencode_go_key() -> Option<String> {
     data_home()
         .map(|home| home.join("opencode").join("auth.json"))
