@@ -140,7 +140,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(5),
+        Constraint::Length(3),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
