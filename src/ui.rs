@@ -140,7 +140,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(3),
+        Constraint::Length(4),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -156,8 +156,9 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(block, chunks[1]);
 
     let inner_chunks = Layout::vertical([
-        Constraint::Min(0),
         Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
         Constraint::Length(1),
     ])
     .split(inner);
@@ -189,7 +190,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
             Style::default().fg(mode_color),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(status_spans)), inner_chunks[2]);
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), inner_chunks[3]);
 
     let path = Paragraph::new(Line::from(Span::styled(
         app.path.clone(),
