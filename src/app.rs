@@ -176,7 +176,7 @@ impl App {
             }
         };
 
-        self.select_model(selected, false);
+        self.select_model(selected, false, true);
         Ok(())
     }
 
@@ -396,11 +396,11 @@ impl App {
 
         let models = catalog::search_models(self.provider, &picker.query);
         if let Some(model) = models.get(picker.selected).copied() {
-            self.select_model(model, !session_only);
+            self.select_model(model, !session_only, true);
         }
     }
 
-    fn select_model(&mut self, model: &'static ModelInfo, persist: bool) {
+    fn select_model(&mut self, model: &'static ModelInfo, persist: bool, announce: bool) {
         self.provider = model.provider;
         self.model = model.id;
         self.last_models[model.provider.index()] = model.id;
@@ -419,7 +419,9 @@ impl App {
             }
         }
 
-        self.system(text);
+        if announce {
+            self.system(text);
+        }
     }
 
     fn switch_provider(&mut self) {
@@ -430,7 +432,7 @@ impl App {
 
         self.picker = None;
         self.commands = None;
-        self.select_model(model, true);
+        self.select_model(model, true, false);
     }
 
     fn cycle_mode(&mut self) {
@@ -646,7 +648,7 @@ impl App {
         };
 
         match result {
-            Ok(model) => self.select_model(model, true),
+            Ok(model) => self.select_model(model, true, true),
             Err(err) => self.system(err),
         }
     }
@@ -675,7 +677,7 @@ impl App {
         };
 
         match ProviderId::from_slug(slug) {
-            Some(provider) => self.select_model(catalog::default_model(provider), true),
+            Some(provider) => self.select_model(catalog::default_model(provider), true, true),
             None => self.system(format!("Unknown provider '{slug}'.")),
         }
     }
