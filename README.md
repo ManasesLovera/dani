@@ -59,6 +59,7 @@ Press any key to leave the splash. Type to test the input, and press `Esc` or
 | `/provider id` | Select a provider's default model |
 | `/mode` | Cycle the provider agent mode |
 | `/effort` | Cycle effort through low, medium, high and xhigh |
+| `/theme` | Open the Claude theme picker |
 | `/commands` | Open the command palette |
 | `/help` | Show commands |
 | `Esc` / `Ctrl-C` | Quit |
@@ -136,7 +137,11 @@ Example:
 ```toml
 provider = "claude"
 model = "claude-sonnet-5-5"
+theme = "dark"
 ```
+
+Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
+`light-colorblind`, `dark-ansi` and `light-ansi`, chosen with `/theme`.
 
 CLI flags override the config for that run. The picker writes the new selection
 back to the config.

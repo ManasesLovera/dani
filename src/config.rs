@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub theme: Option<String>,
 }
 
 pub fn config_path() -> Option<PathBuf> {

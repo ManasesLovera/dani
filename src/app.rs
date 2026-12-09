@@ -7,6 +7,7 @@ use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
 use crate::llm::{self, ChatRequest, ChatTurn, LlmEvent, TurnRole};
+use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -35,7 +36,11 @@ pub struct CommandPalette {
     pub selected: usize,
 }
 
-pub const COMMANDS: [(&str, &str); 6] = [
+pub struct ThemePicker {
+    pub selected: usize,
+}
+
+pub const COMMANDS: [(&str, &str); 7] = [
     ("Model picker", "Choose a model for the current provider"),
     (
         "Switch provider",
@@ -43,6 +48,7 @@ pub const COMMANDS: [(&str, &str); 6] = [
     ),
     ("Cycle mode", "Change the provider agent mode"),
     ("Cycle effort", "low, medium, high, xhigh"),
+    ("Theme", "Choose the text style that looks best with your terminal"),
     ("Help", "Show commands and shortcuts"),
     ("Quit", "Exit dani"),
 ];
@@ -63,6 +69,8 @@ pub struct App {
     pub agents: u8,
     pub picker: Option<Picker>,
     pub commands: Option<CommandPalette>,
+    pub theme_picker: Option<ThemePicker>,
+    pub theme_choice: usize,
     pub auth_status: [AuthStatus; 3],
     pub streaming: bool,
     pub stream_rx: Option<Receiver<LlmEvent>>,
@@ -89,6 +97,12 @@ impl App {
 
         let mut last_models = ProviderId::ALL.map(|provider| catalog::default_model(provider).id);
         last_models[provider.index()] = model;
+
+        let theme_choice = saved
+            .theme
+            .as_deref()
+            .and_then(|slug| theme::CLAUDE_THEMES.iter().position(|(id, _)| *id == slug))
+            .unwrap_or(1);
 
         let mut messages = vec![
             ChatMessage {
@@ -132,6 +146,8 @@ impl App {
             agents: 0,
             picker: None,
             commands: None,
+            theme_picker: None,
+            theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
             streaming: false,
             stream_rx: None,
@@ -204,6 +220,11 @@ impl App {
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+
+        if self.theme_picker.is_some() {
+            self.handle_theme_key(key);
             return;
         }
 
@@ -301,8 +322,9 @@ impl App {
             1 => self.switch_provider(),
             2 => self.cycle_mode(),
             3 => self.cycle_effort(1),
-            4 => self.show_help(),
-            5 => self.should_quit = true,
+            4 => self.open_theme_picker(),
+            5 => self.show_help(),
+            6 => self.should_quit = true,
             _ => {}
         }
     }
@@ -406,6 +428,53 @@ impl App {
         });
     }
 
+    fn open_theme_picker(&mut self) {
+        self.picker = None;
+        self.commands = None;
+        self.theme_picker = Some(ThemePicker {
+            selected: self.theme_choice,
+        });
+    }
+
+    fn handle_theme_key(&mut self, key: KeyEvent) {
+        let len = theme::CLAUDE_THEMES.len();
+
+        match key.code {
+            KeyCode::Esc => self.theme_picker = None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(picker) = &mut self.theme_picker {
+                    picker.selected = (picker.selected + len - 1) % len;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(picker) = &mut self.theme_picker {
+                    picker.selected = (picker.selected + 1) % len;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(picker) = self.theme_picker.take() {
+                    self.theme_choice = picker.selected.min(len - 1);
+                    self.save_preferences();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn theme_slug(&self) -> &'static str {
+        theme::CLAUDE_THEMES[self.theme_choice.min(theme::CLAUDE_THEMES.len() - 1)].0
+    }
+
+    fn save_preferences(&self) {
+        let config = Config {
+            provider: Some(self.provider.slug().to_string()),
+            model: Some(self.model.to_string()),
+            theme: Some(self.theme_slug().to_string()),
+        };
+
+        let _ = config::save(&config);
+    }
+
     fn accept_picker(&mut self, session_only: bool) {
         let Some(picker) = self.picker.take() else {
             return;
@@ -428,6 +497,7 @@ impl App {
             let config = Config {
                 provider: Some(model.provider.slug().to_string()),
                 model: Some(model.id.to_string()),
+                theme: Some(self.theme_slug().to_string()),
             };
 
             match config::save(&config) {
@@ -639,6 +709,7 @@ impl App {
             "/provider" => self.command_provider(argument),
             "/mode" => self.cycle_mode(),
             "/effort" => self.command_effort(argument),
+            "/theme" | "/themes" => self.open_theme_picker(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
             "/quit" | "/exit" => self.should_quit = true,
@@ -710,7 +781,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /model, /provider, /mode, /effort, /commands, /help, /quit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
+            "Commands: /model, /provider, /mode, /effort, /theme, /commands, /help, /quit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
                 .to_string(),
         );
     }

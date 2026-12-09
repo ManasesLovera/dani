@@ -67,10 +67,112 @@ const ANTIGRAVITY: Theme = Theme {
     prompt: "✦",
 };
 
-pub fn for_provider(provider: ProviderId) -> Theme {
+const LIGHT: Theme = Theme {
+    bg: Color::Rgb(250, 249, 246),
+    panel: Color::Rgb(240, 238, 233),
+    fg: Color::Rgb(40, 38, 34),
+    muted: Color::Rgb(118, 114, 106),
+    border: Color::Rgb(198, 194, 186),
+    accent: Color::Rgb(193, 95, 60),
+    accent2: Color::Rgb(150, 80, 45),
+    path: Color::Rgb(30, 90, 200),
+    effort: Color::Rgb(180, 40, 120),
+    quota: Color::Rgb(30, 90, 200),
+    ok: Color::Rgb(30, 130, 60),
+    warn: Color::Rgb(190, 50, 50),
+    prompt: ">",
+};
+
+const DARK_COLORBLIND: Theme = Theme {
+    bg: Color::Rgb(20, 20, 19),
+    panel: Color::Rgb(32, 31, 29),
+    fg: Color::Rgb(232, 228, 220),
+    muted: Color::Rgb(150, 146, 138),
+    border: Color::Rgb(70, 66, 60),
+    accent: Color::Rgb(86, 156, 214),
+    accent2: Color::Rgb(230, 159, 0),
+    path: Color::Rgb(120, 170, 255),
+    effort: Color::Rgb(255, 150, 200),
+    quota: Color::Rgb(110, 170, 255),
+    ok: Color::Rgb(140, 210, 150),
+    warn: Color::Rgb(230, 160, 60),
+    prompt: ">",
+};
+
+const LIGHT_COLORBLIND: Theme = Theme {
+    bg: Color::Rgb(250, 249, 246),
+    panel: Color::Rgb(240, 238, 233),
+    fg: Color::Rgb(40, 38, 34),
+    muted: Color::Rgb(118, 114, 106),
+    border: Color::Rgb(198, 194, 186),
+    accent: Color::Rgb(40, 110, 190),
+    accent2: Color::Rgb(200, 120, 20),
+    path: Color::Rgb(30, 90, 200),
+    effort: Color::Rgb(160, 60, 160),
+    quota: Color::Rgb(30, 90, 200),
+    ok: Color::Rgb(30, 130, 60),
+    warn: Color::Rgb(190, 120, 20),
+    prompt: ">",
+};
+
+const DARK_ANSI: Theme = Theme {
+    bg: Color::Black,
+    panel: Color::Black,
+    fg: Color::White,
+    muted: Color::Gray,
+    border: Color::DarkGray,
+    accent: Color::Yellow,
+    accent2: Color::Cyan,
+    path: Color::Cyan,
+    effort: Color::Magenta,
+    quota: Color::Blue,
+    ok: Color::Green,
+    warn: Color::Red,
+    prompt: ">",
+};
+
+const LIGHT_ANSI: Theme = Theme {
+    bg: Color::White,
+    panel: Color::White,
+    fg: Color::Black,
+    muted: Color::DarkGray,
+    border: Color::Gray,
+    accent: Color::Blue,
+    accent2: Color::Magenta,
+    path: Color::Blue,
+    effort: Color::Magenta,
+    quota: Color::Blue,
+    ok: Color::Green,
+    warn: Color::Red,
+    prompt: ">",
+};
+
+pub const CLAUDE_THEMES: [(&str, &str); 8] = [
+    ("auto", "Auto (match terminal)"),
+    ("dark", "Dark mode"),
+    ("light", "Light mode"),
+    ("dark-colorblind", "Dark mode (colorblind-friendly)"),
+    ("light-colorblind", "Light mode (colorblind-friendly)"),
+    ("dark-ansi", "Dark mode (ANSI colors only)"),
+    ("light-ansi", "Light mode (ANSI colors only)"),
+    ("custom", "New custom theme…"),
+];
+
+pub fn claude_theme(index: usize) -> Theme {
+    match index {
+        2 => LIGHT,
+        3 => DARK_COLORBLIND,
+        4 => LIGHT_COLORBLIND,
+        5 => DARK_ANSI,
+        6 => LIGHT_ANSI,
+        _ => CLAUDE,
+    }
+}
+
+pub fn active(provider: ProviderId, choice: usize) -> Theme {
     match provider {
+        ProviderId::Claude => claude_theme(choice),
         ProviderId::OpencodeGo => OPENCODE,
-        ProviderId::Claude => CLAUDE,
         ProviderId::Antigravity => ANTIGRAVITY,
     }
 }

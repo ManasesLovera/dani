@@ -6,7 +6,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 
-use crate::app::{App, COMMANDS, CommandPalette, Picker, Role, Screen};
+use crate::app::{App, COMMANDS, CommandPalette, Picker, Role, Screen, ThemePicker};
 use crate::catalog::{self, ProviderId};
 use crate::logo;
 use crate::theme::{self, Theme};
@@ -15,7 +15,7 @@ const LOGO_BG: Color = Color::Rgb(7, 4, 14);
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let theme = theme::for_provider(app.provider);
+    let theme = theme::active(app.provider, app.theme_choice);
     let background = if app.screen == Screen::Splash {
         LOGO_BG
     } else {
@@ -36,7 +36,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         },
     }
 
-    if let Some(picker) = &app.picker {
+    if let Some(theme_picker) = &app.theme_picker {
+        draw_theme_picker(frame, app, theme_picker, theme);
+    } else if let Some(picker) = &app.picker {
         draw_picker(frame, app, picker, theme);
     } else if let Some(commands) = &app.commands {
         draw_command_palette(frame, app, commands, theme);
@@ -429,6 +431,131 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     if !rate.is_empty() {
         spans.push(separator());
         spans.push(Span::styled(rate, bold(Color::LightBlue)));
+    }
+
+    Line::from(spans)
+}
+
+fn draw_theme_picker(frame: &mut Frame, app: &App, picker: &ThemePicker, theme: Theme) {
+    let area = frame.area();
+    let height = (area.height as u32 * 60 / 100)
+        .max(20)
+        .min(area.height as u32) as u16;
+    let sheet = Rect::new(
+        area.x,
+        area.y + area.height.saturating_sub(height),
+        area.width,
+        height,
+    );
+    frame.render_widget(Clear, sheet);
+    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), sheet);
+
+    let rule = "─".repeat(sheet.width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            rule,
+            Style::default().fg(theme.border),
+        ))),
+        Rect::new(sheet.x, sheet.y, sheet.width, 1),
+    );
+
+    let inner = Rect::new(
+        sheet.x + 2,
+        sheet.y + 1,
+        sheet.width.saturating_sub(4),
+        sheet.height.saturating_sub(2),
+    );
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Theme",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Choose the text style that looks best with your terminal",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(""),
+    ];
+
+    for (index, (_, name)) in theme::CLAUDE_THEMES.iter().enumerate() {
+        let selected = index == picker.selected;
+        let current = index == app.theme_choice;
+        let cursor = if selected { "› " } else { "  " };
+        let check = if current { "✓ " } else { "  " };
+        let name_style = if selected {
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(cursor, Style::default().fg(theme.accent)),
+            Span::styled(check, Style::default().fg(theme.ok)),
+            Span::styled((*name).to_string(), name_style),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(diff_line("1", "function greet() {", None, theme, inner.width));
+    lines.push(diff_line(
+        "2",
+        "  console.log(\"Hello, World!\");",
+        Some(false),
+        theme,
+        inner.width,
+    ));
+    lines.push(diff_line(
+        "2",
+        "  console.log(\"Hello, Claude!\");",
+        Some(true),
+        theme,
+        inner.width,
+    ));
+    lines.push(diff_line("3", "}", None, theme, inner.width));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Syntax theme: Monokai Extended (ctrl+t to disable)",
+        Style::default().fg(theme.muted),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("↑/↓", Style::default().fg(theme.fg)),
+        Span::styled(" to navigate", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("Enter", Style::default().fg(theme.accent)),
+        Span::styled(" to select", Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.border)),
+        Span::styled("Esc", Style::default().fg(theme.accent)),
+        Span::styled(" to cancel", Style::default().fg(theme.muted)),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn diff_line(
+    num: &str,
+    text: &str,
+    kind: Option<bool>,
+    theme: Theme,
+    width: u16,
+) -> Line<'static> {
+    let (bg, marker) = match kind {
+        Some(false) => (Color::Rgb(90, 30, 30), "-"),
+        Some(true) => (Color::Rgb(26, 74, 40), "+"),
+        None => (theme.bg, " "),
+    };
+
+    let prefix = format!("{num} {marker} ");
+    let used = prefix.chars().count() + text.chars().count();
+    let pad = (width as usize).saturating_sub(used);
+
+    let mut spans = vec![
+        Span::styled(prefix, Style::default().fg(theme.muted).bg(bg)),
+        Span::styled(text.to_string(), Style::default().fg(theme.fg).bg(bg)),
+    ];
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
     }
 
     Line::from(spans)
