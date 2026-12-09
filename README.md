@@ -49,6 +49,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | --- | --- |
 | Any key on splash | Enter the chat shell |
 | `Enter` | Send the current input |
+| `Shift+Enter` or `Ctrl+J` | Insert a newline (`Shift+Enter` needs a terminal with kitty keyboard protocol support) |
 | `Ctrl+O` | Switch provider |
 | `PageUp` / `PageDown` | Scroll the transcript by a page |
 | `Up` / `Down` | Scroll the transcript by one line |

@@ -83,7 +83,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(input_height(app)),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -100,7 +100,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     .alignment(Alignment::Right);
     frame.render_widget(hint, chunks[1]);
 
-    let input = input_line(app, theme, "fix typecheck errors");
+    let input = input_lines(app, theme, "fix typecheck errors");
     frame.render_widget(Paragraph::new(input), chunks[2]);
 
     frame.render_widget(
@@ -140,7 +140,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(4),
+        Constraint::Length(3 + input_height(app)),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -157,14 +157,14 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     let inner_chunks = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(input_height(app)),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .split(inner);
 
     frame.render_widget(
-        Paragraph::new(input_line(app, theme, "fix typecheck errors")),
+        Paragraph::new(input_lines(app, theme, "fix typecheck errors")),
         inner_chunks[1],
     );
 
@@ -223,7 +223,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(input_height(app)),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -241,7 +241,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(hint, chunks[1]);
 
     frame.render_widget(
-        Paragraph::new(input_line(app, theme, "Ask anything")),
+        Paragraph::new(input_lines(app, theme, "Ask anything")),
         chunks[2],
     );
 
@@ -443,17 +443,26 @@ fn user_message_line(
     Line::from(spans)
 }
 
-fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'static> {
+const MAX_INPUT_LINES: usize = 8;
+
+fn input_height(app: &App) -> u16 {
+    (app.input.split('\n').count()).clamp(1, MAX_INPUT_LINES) as u16
+}
+
+fn input_lines(app: &App, theme: Theme, placeholder: &'static str) -> Vec<Line<'static>> {
     let cursor = if app.cursor_visible() { "▌" } else { " " };
+    let prompt = || {
+        Span::styled(
+            format!("{} ", theme.prompt),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
 
     if app.input.is_empty() {
-        Line::from(vec![
-            Span::styled(
-                format!("{} ", theme.prompt),
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
+        return vec![Line::from(vec![
+            prompt(),
             Span::styled(format!("{cursor} "), Style::default().fg(theme.accent)),
             Span::styled(
                 format!("\"{placeholder}\""),
@@ -461,19 +470,31 @@ fn input_line(app: &App, theme: Theme, placeholder: &'static str) -> Line<'stati
                     .fg(theme.muted)
                     .add_modifier(Modifier::ITALIC),
             ),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(
-                format!("{} ", theme.prompt),
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(app.input.clone()),
-            Span::styled(cursor, Style::default().fg(theme.accent)),
-        ])
+        ])];
     }
+
+    let all: Vec<&str> = app.input.split('\n').collect();
+    // Show the tail when the input is taller than the box.
+    let skip = all.len().saturating_sub(MAX_INPUT_LINES);
+    let last = all.len() - 1;
+    let indent = " ".repeat(theme.prompt.chars().count() + 1);
+
+    all.iter()
+        .enumerate()
+        .skip(skip)
+        .map(|(index, text)| {
+            let mut spans = vec![if index == 0 {
+                prompt()
+            } else {
+                Span::raw(indent.clone())
+            }];
+            spans.push(Span::raw(text.to_string()));
+            if index == last {
+                spans.push(Span::styled(cursor, Style::default().fg(theme.accent)));
+            }
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn status_line(app: &App, _theme: Theme) -> Line<'static> {

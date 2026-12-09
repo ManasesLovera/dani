@@ -107,8 +107,15 @@ fn parse_buffer(buffer: &mut Vec<u8>, tx: &Sender<KeyEvent>) {
                 }
                 buffer.remove(0);
             }
-            0x0d | 0x0a => {
+            0x0d => {
                 if !emit(tx, KeyCode::Enter, KeyModifiers::NONE) {
+                    return;
+                }
+                buffer.remove(0);
+            }
+            // Ctrl+J arrives as a bare line feed; keep it distinct from Enter.
+            0x0a => {
+                if !emit(tx, KeyCode::Char('j'), KeyModifiers::CONTROL) {
                     return;
                 }
                 buffer.remove(0);
@@ -264,4 +271,32 @@ fn utf8_len(first: u8) -> Option<usize> {
 
 fn emit(tx: &Sender<KeyEvent>, code: KeyCode, modifiers: KeyModifiers) -> bool {
     tx.send(KeyEvent::new(code, modifiers)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(bytes: &[u8]) -> Vec<KeyEvent> {
+        let (tx, rx) = mpsc::channel();
+        let mut buffer = bytes.to_vec();
+        parse_buffer(&mut buffer, &tx);
+        drop(tx);
+        rx.iter().collect()
+    }
+
+    #[test]
+    fn ctrl_j_and_shift_enter_are_not_plain_enter() {
+        let ctrl_j = keys(b"\n");
+        assert_eq!(ctrl_j[0].code, KeyCode::Char('j'));
+        assert!(ctrl_j[0].modifiers.contains(KeyModifiers::CONTROL));
+
+        let shift_enter = keys(b"\x1b[13;2u");
+        assert_eq!(shift_enter[0].code, KeyCode::Enter);
+        assert!(shift_enter[0].modifiers.contains(KeyModifiers::SHIFT));
+
+        let enter = keys(b"\r");
+        assert_eq!(enter[0].code, KeyCode::Enter);
+        assert!(enter[0].modifiers.is_empty());
+    }
 }

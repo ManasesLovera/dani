@@ -290,6 +290,12 @@ impl App {
                         self.input.clear();
                     }
                 }
+                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    self.input.push('\n');
+                }
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.input.push('\n');
+                }
                 KeyCode::Enter => self.submit(),
                 KeyCode::PageUp => self.scroll_up(10),
                 KeyCode::PageDown => self.scroll_down(10),
