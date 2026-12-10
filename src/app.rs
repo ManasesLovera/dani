@@ -64,7 +64,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 8] = [
+pub const SLASH_COMMANDS: [SlashCommand; 9] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
@@ -73,6 +73,7 @@ pub const SLASH_COMMANDS: [SlashCommand; 8] = [
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
     SlashCommand { name: "/help", arg: None, description: "Show commands and shortcuts" },
     SlashCommand { name: "/quit", arg: None, description: "Exit dani" },
+    SlashCommand { name: "/exit", arg: None, description: "Exit dani" },
 ];
 
 /// Commands matching a typed `/query`: prefix matches first, then substring matches.
@@ -1106,7 +1107,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /model, /mode, /effort, /theme, /clear, /commands, /help, /quit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /theme, /clear, /commands, /help, /quit, /exit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -1143,7 +1144,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 8);
+        assert_eq!(names("/").len(), 9);
     }
 
     #[test]
