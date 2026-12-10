@@ -65,6 +65,8 @@ fn main() -> io::Result<()> {
     // report Shift+Enter; terminals without support ignore it.
     let _ = out.write_all(b"\x1b[>1u");
     let _ = out.flush();
+    // Report mouse wheel events (SGR encoding) so the transcript can scroll.
+    let _ = out.write_all(b"\x1b[?1000h\x1b[?1006h");
 
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
@@ -73,7 +75,9 @@ fn main() -> io::Result<()> {
     let keys = input::spawn_key_reader();
     let result = run(&mut terminal, &mut app, &keys);
 
-    let _ = terminal.backend_mut().write_all(b"\x1b[<u");
+    let _ = terminal
+        .backend_mut()
+        .write_all(b"\x1b[?1006l\x1b[?1000l\x1b[<u");
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, Show)?;
     terminal.show_cursor()?;
@@ -121,7 +125,7 @@ fn run(
 fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = stdout().write_all(b"\x1b[<u");
+        let _ = stdout().write_all(b"\x1b[?1006l\x1b[?1000l\x1b[<u");
         let _ = disable_raw_mode();
         let _ = execute!(stdout(), LeaveAlternateScreen, Show);
         original(info);

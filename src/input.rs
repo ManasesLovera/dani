@@ -96,6 +96,16 @@ fn parse_buffer(buffer: &mut Vec<u8>, tx: &Sender<KeyEvent>) {
                 continue;
             }
 
+            // Alt+W / Alt+S arrive as ESC followed by the letter.
+            if matches!(buffer[1], b'w' | b'W' | b's' | b'S') {
+                let value = buffer[1].to_ascii_lowercase() as char;
+                if !emit(tx, KeyCode::Char(value), KeyModifiers::ALT) {
+                    return;
+                }
+                buffer.drain(..2);
+                continue;
+            }
+
             if !emit(tx, KeyCode::Esc, KeyModifiers::NONE) {
                 return;
             }
@@ -173,6 +183,25 @@ fn parse_buffer(buffer: &mut Vec<u8>, tx: &Sender<KeyEvent>) {
 fn parse_csi(sequence: &[u8]) -> Option<KeyEvent> {
     let final_byte = *sequence.last()?;
     let body = &sequence[2..sequence.len() - 1];
+
+    // SGR mouse report: ESC [ < button ; x ; y M. The wheel is mapped onto
+    // Alt+W (up) / Alt+S (down) so it shares the keyboard scroll path.
+    if body.first() == Some(&b'<') {
+        if final_byte != b'M' {
+            return None;
+        }
+        let button = std::str::from_utf8(&body[1..])
+            .ok()?
+            .split(';')
+            .next()?
+            .parse::<u16>()
+            .ok()?;
+        return match button & !0b11100 {
+            64 => Some(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT)),
+            65 => Some(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)),
+            _ => None,
+        };
+    }
     let modifiers = parse_modifiers(body);
 
     let code = match final_byte {
@@ -312,5 +341,25 @@ mod tests {
         let enter = keys(b"\r");
         assert_eq!(enter[0].code, KeyCode::Enter);
         assert!(enter[0].modifiers.is_empty());
+    }
+
+    #[test]
+    fn alt_w_s_and_mouse_wheel_map_to_scroll_keys() {
+        let up = keys(b"\x1bw");
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].code, KeyCode::Char('w'));
+        assert!(up[0].modifiers.contains(KeyModifiers::ALT));
+
+        let down = keys(b"\x1bs");
+        assert_eq!(down[0].code, KeyCode::Char('s'));
+
+        let wheel_up = keys(b"\x1b[<64;10;5M");
+        assert_eq!(wheel_up[0].code, KeyCode::Char('w'));
+        let wheel_down = keys(b"\x1b[<65;10;5M");
+        assert_eq!(wheel_down[0].code, KeyCode::Char('s'));
+
+        // Clicks and releases are ignored.
+        assert!(keys(b"\x1b[<0;10;5M").is_empty());
+        assert!(keys(b"\x1b[<0;10;5m").is_empty());
     }
 }

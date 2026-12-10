@@ -57,6 +57,8 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `Shift+Tab` | Switch agent mode for the current provider |
 | `Ctrl+P` | Open the command palette |
 | `/model` | Open the current provider's model picker |
+| `Alt+W` / `Alt+S` | Scroll the transcript up / down (3 lines) |
+| Mouse wheel | Scroll the transcript (hold `Shift` to select text) |
 | `/model p/m` | Select a provider/model directly |
 | `/provider id` | Select a provider's default model |
 | `/mode` | Cycle the provider agent mode |

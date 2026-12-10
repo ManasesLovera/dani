@@ -365,6 +365,12 @@ impl App {
                     self.input.push('\n');
                 }
                 KeyCode::Enter => self.submit(),
+                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.scroll_up(3)
+                }
+                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.scroll_down(3)
+                }
                 KeyCode::PageUp => self.scroll_up(10),
                 KeyCode::PageDown => self.scroll_down(10),
                 KeyCode::Up => self.scroll_up(1),
