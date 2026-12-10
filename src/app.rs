@@ -145,6 +145,8 @@ pub struct App {
     pub five_hour_resets_at: Option<u64>,
     pub seven_day_used_pct: Option<f32>,
     pub claude_session: Option<ClaudeSession>,
+    /// Sent to OpenCode Go with every request of this chat.
+    opencode_session: String,
     claude_inflight: bool,
     claude_failed: bool,
 }
@@ -235,6 +237,7 @@ impl App {
             five_hour_resets_at: None,
             seven_day_used_pct: None,
             claude_session: None,
+            opencode_session: new_opencode_session(),
             claude_inflight: false,
             claude_failed: false,
         }
@@ -751,6 +754,7 @@ impl App {
             effort: self.effort.to_string(),
             system: self.system_prompt(),
             messages,
+            session: self.opencode_session.clone(),
             claude,
         };
 
@@ -1189,6 +1193,7 @@ impl App {
         self.tool_round = 0;
         self.claude_inflight = false;
         self.claude_session = None;
+        self.opencode_session = new_opencode_session();
         self.messages.clear();
         self.queue.clear();
         self.scroll = 0;
@@ -1210,6 +1215,10 @@ impl App {
             text,
         });
     }
+}
+
+fn new_opencode_session() -> String {
+    format!("dani-{}", llm::new_session_id())
 }
 
 fn is_provider_switch(key: &KeyEvent) -> bool {

@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
@@ -46,6 +46,8 @@ pub struct ChatRequest {
     pub effort: String,
     pub system: String,
     pub messages: Vec<ChatTurn>,
+    /// Stable for the whole chat so OpenCode Go can reuse its prompt cache.
+    pub session: String,
     /// Claude Code session to reuse so Anthropic's prompt cache keeps working.
     pub claude: Option<ClaudeResume>,
 }
@@ -119,13 +121,14 @@ pub fn run(request: ChatRequest, tx: Sender<LlmEvent>, cancel: Arc<AtomicBool>) 
     let _ = tx.send(LlmEvent::Done);
 }
 
-fn client() -> Result<Client, String> {
+/// Shared so connections (and their TLS handshakes) are reused between turns.
+static CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     Client::builder()
         .timeout(Duration::from_secs(180))
         .connect_timeout(Duration::from_secs(30))
         .build()
         .map_err(|err| format!("could not build HTTP client: {err}"))
-}
+});
 
 fn opencode_go(
     request: &ChatRequest,
@@ -135,8 +138,7 @@ fn opencode_go(
     let key = auth::opencode_go_key().ok_or_else(|| {
         "OpenCode Go API key not found in ~/.local/share/opencode/auth.json".to_string()
     })?;
-    let client = client()?;
-    let session = format!("dani-{}-{}", std::process::id(), now_ms());
+    let client = CLIENT.as_ref().map_err(Clone::clone)?;
 
     let mut messages = vec![json!({"role": "system", "content": request.system})];
     for turn in &request.messages {
@@ -164,7 +166,7 @@ fn opencode_go(
             .post(url)
             .bearer_auth(&key)
             .header("User-Agent", format!("dani/{}", env!("CARGO_PKG_VERSION")))
-            .header("x-opencode-session", &session)
+            .header("x-opencode-session", &request.session)
             .json(&body)
             .send()
             .map_err(|err| format!("OpenCode Go request failed: {err}"))?;
@@ -286,11 +288,12 @@ fn read_openai_sse(
     tx: &Sender<LlmEvent>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let reader = BufReader::new(response);
+    let mut reader = BufReader::new(response);
+    let mut done = false;
     let mut calls: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
     let mut usage: Option<Value> = None;
 
-    for line in reader.lines() {
+    for line in (&mut reader).lines() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -304,6 +307,7 @@ fn read_openai_sse(
             continue;
         }
         if data == "[DONE]" {
+            done = true;
             break;
         }
 
@@ -347,6 +351,11 @@ fn read_openai_sse(
         {
             return Ok(());
         }
+    }
+
+    // The connection only returns to the pool once the body is fully read.
+    if done {
+        thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
     }
 
     if let Some(reported) = usage
