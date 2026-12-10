@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use regex::Regex;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
@@ -125,10 +127,53 @@ pub fn decision(mode: &str, call: &ToolCall) -> ToolDecision {
 
 pub struct ParsedCall {
     pub call: ToolCall,
+    /// Assistant text with the tool-call block removed.
     pub text: String,
+    /// Arguments exactly as the model supplied them.
+    pub args: Value,
+}
+
+const SEP: &str = r"[|｜\s]*";
+
+static DSML_OPEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"<{SEP}DSML{SEP}[a-z_]*calls\s*>")).unwrap());
+static DSML_CLOSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"</{SEP}DSML{SEP}[a-z_]*calls\s*>")).unwrap());
+static DSML_INVOKE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"<{SEP}DSML{SEP}invoke\s+name="([^"]+)"\s*>"#)).unwrap()
+});
+static DSML_INVOKE_CLOSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"</{SEP}DSML{SEP}invoke\s*>")).unwrap());
+static DSML_PARAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?s)<{SEP}DSML{SEP}parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?)</{SEP}DSML{SEP}parameter\s*>"#
+    ))
+    .unwrap()
+});
+
+/// Byte offset where a tool-call block starts, complete or still streaming.
+pub fn call_marker(text: &str) -> Option<usize> {
+    let tagged = text.find("<tool_call>");
+    let dsml = DSML_OPEN.find(text).map(|found| found.start());
+    match (tagged, dsml) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Canonical text form of a call, as stored in the assistant message.
+pub fn canonical_block(name: &str, args: &Value) -> String {
+    format!(
+        "<tool_call>\n{}\n</tool_call>",
+        json!({"name": name, "arguments": args})
+    )
 }
 
 pub fn parse(text: &str) -> Option<ParsedCall> {
+    parse_tagged(text).or_else(|| parse_dsml(text))
+}
+
+fn parse_tagged(text: &str) -> Option<ParsedCall> {
     const OPEN: &str = "<tool_call>";
     const CLOSE: &str = "</tool_call>";
 
@@ -146,6 +191,53 @@ pub fn parse(text: &str) -> Option<ParsedCall> {
         .cloned()
         .unwrap_or(Value::Null);
 
+    finish(text, start, block_end, name, args)
+}
+
+/// DeepSeek's native tool-call markup, which it sometimes emits as plain
+/// content instead of structured `tool_calls`.
+fn parse_dsml(text: &str) -> Option<ParsedCall> {
+    let open = DSML_OPEN.find(text)?;
+    let invoke = DSML_INVOKE.captures_at(text, open.end())?;
+    let invoke_all = invoke.get(0)?;
+    let name = invoke.get(1)?.as_str();
+
+    let invoke_close = DSML_INVOKE_CLOSE.find_at(text, invoke_all.end())?;
+    let block_end = match DSML_CLOSE.find_at(text, invoke_close.end()) {
+        Some(close) => close.end(),
+        None => invoke_close.end(),
+    };
+
+    let mut args = serde_json::Map::new();
+    for param in DSML_PARAM.captures_iter(&text[invoke_all.end()..invoke_close.start()]) {
+        let key = param.get(1)?.as_str().to_string();
+        let raw = param.get(3)?.as_str();
+        let is_string = param.get(2).is_none_or(|flag| flag.as_str() == "true");
+        let value = if is_string {
+            Value::String(raw.to_string())
+        } else {
+            serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string()))
+        };
+        args.insert(key, value);
+    }
+
+    finish(text, open.start(), block_end, name, Value::Object(args))
+}
+
+fn finish(text: &str, start: usize, end: usize, name: &str, args: Value) -> Option<ParsedCall> {
+    let call = build_call(name, &args)?;
+
+    let mut text = text.to_string();
+    text.replace_range(start..end, "");
+
+    Some(ParsedCall {
+        call,
+        text: text.trim_end().to_string(),
+        args,
+    })
+}
+
+fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
     let call = match name {
         "bash" | "shell" => ToolCall::Bash {
             command: args.get("command").and_then(Value::as_str)?.to_string(),
@@ -192,12 +284,12 @@ pub fn parse(text: &str) -> Option<ParsedCall> {
         },
         "glob" | "find_files" => ToolCall::Glob {
             pattern: args.get("pattern").and_then(Value::as_str)?.to_string(),
-            path: opt_str(&args, "path"),
+            path: opt_str(args, "path"),
         },
         "grep" | "search_files" => ToolCall::Grep {
             pattern: args.get("pattern").and_then(Value::as_str)?.to_string(),
-            path: opt_str(&args, "path"),
-            glob: opt_str(&args, "glob"),
+            path: opt_str(args, "path"),
+            glob: opt_str(args, "glob"),
             ignore_case: args
                 .get("ignore_case")
                 .and_then(Value::as_bool)
@@ -205,14 +297,62 @@ pub fn parse(text: &str) -> Option<ParsedCall> {
         },
         _ => return None,
     };
+    Some(call)
+}
 
-    let mut text = text.to_string();
-    text.replace_range(start..block_end, "");
+/// JSON schemas for native (OpenAI-style) function calling.
+pub fn schemas() -> Value {
+    fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                },
+            },
+        })
+    }
 
-    Some(ParsedCall {
-        call,
-        text: text.trim_end().to_string(),
-    })
+    json!([
+        tool("bash", "Run a shell command.",
+            json!({"command": {"type": "string"}}), &["command"]),
+        tool("read_file", "Read a file.",
+            json!({"path": {"type": "string"}}), &["path"]),
+        tool("write_file", "Create or overwrite a file.",
+            json!({"path": {"type": "string"}, "content": {"type": "string"}}),
+            &["path", "content"]),
+        tool("edit_file",
+            "Replace text in a file. old_string must be unique unless replace_all is true.",
+            json!({
+                "path": {"type": "string"},
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+            }),
+            &["path", "old_string", "new_string"]),
+        tool("search_web", "Search the web with Exa.",
+            json!({"query": {"type": "string"}, "num_results": {"type": "integer"}}),
+            &["query"]),
+        tool("fetch_web", "Fetch a web page and return it as markdown.",
+            json!({"url": {"type": "string"}}), &["url"]),
+        tool("glob",
+            "List files matching a glob like **/*.rs, newest first (respects .gitignore).",
+            json!({"pattern": {"type": "string"}, "path": {"type": "string"}}),
+            &["pattern"]),
+        tool("grep",
+            "Regex search of file contents, returns path:line: text (respects .gitignore).",
+            json!({
+                "pattern": {"type": "string"},
+                "path": {"type": "string"},
+                "glob": {"type": "string"},
+                "ignore_case": {"type": "boolean"},
+            }),
+            &["pattern"]),
+    ])
 }
 
 pub fn execute(call: &ToolCall) -> String {
@@ -634,6 +774,39 @@ mod tests {
             ToolCall::Bash { command } => assert_eq!(command, "ls -la"),
             _ => panic!("expected bash"),
         }
+    }
+
+    #[test]
+    fn parses_dsml_call_from_screenshot() {
+        let text = "Let me look.\n<| DSML|  calls>\n<| DSML|  invoke name=\"bash\">\n<| DSML|  parameter name=\"command\" string=\"true\">cd ~/mlovera/dev/dani 2>/dev/null && pwd && ls -la</| DSML|  parameter>\n</| DSML|  invoke>\n</| DSML|  calls>";
+        let parsed = parse(text).expect("parses");
+        assert_eq!(parsed.text, "Let me look.");
+        match parsed.call {
+            ToolCall::Bash { command } => {
+                assert_eq!(command, "cd ~/mlovera/dev/dani 2>/dev/null && pwd && ls -la")
+            }
+            _ => panic!("expected bash"),
+        }
+    }
+
+    #[test]
+    fn parses_fullwidth_dsml_and_typed_params() {
+        let text = "<｜DSML｜function_calls><｜DSML｜invoke name=\"search_web\"><｜DSML｜parameter name=\"query\" string=\"true\">rust</｜DSML｜parameter><｜DSML｜parameter name=\"num_results\" string=\"false\">3</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+        let parsed = parse(text).expect("parses");
+        match parsed.call {
+            ToolCall::SearchWeb { query, num_results } => {
+                assert_eq!(query, "rust");
+                assert_eq!(num_results, 3);
+            }
+            _ => panic!("expected search"),
+        }
+    }
+
+    #[test]
+    fn partial_dsml_has_marker_but_does_not_parse() {
+        let text = "Hi\n<| DSML|  calls>\n<| DSML|  invoke name=\"bash\">";
+        assert!(parse(text).is_none());
+        assert_eq!(call_marker(text), Some(3));
     }
 
     #[test]

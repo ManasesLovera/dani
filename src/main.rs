@@ -94,7 +94,7 @@ fn run(
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        let timeout = if app.streaming {
+        let timeout = if app.busy() {
             Duration::from_millis(40)
         } else {
             Duration::from_millis(100)
@@ -107,6 +107,7 @@ fn run(
         }
 
         app.poll_llm();
+        app.poll_tool();
         app.tick = app.tick.wrapping_add(1);
 
         if app.should_quit {

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::auth;
 use crate::catalog::ProviderId;
+use crate::tools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnRole {
@@ -18,10 +19,24 @@ pub enum TurnRole {
     Assistant,
 }
 
+/// A tool call the assistant made, for providers with native function calling.
+#[derive(Debug, Clone)]
+pub struct NativeCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+    /// Assistant prose with the call block removed.
+    pub prose: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatTurn {
     pub role: TurnRole,
     pub text: String,
+    /// Set on assistant turns that ended in a tool call.
+    pub native: Option<NativeCall>,
+    /// Set on tool-result turns: the id of the call being answered.
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +60,7 @@ pub struct UsageUpdate {
 pub enum LlmEvent {
     Delta(String),
     Usage(UsageUpdate),
+    ToolCall { name: String, arguments: String },
     Error(String),
     Done,
 }
@@ -83,18 +99,14 @@ fn opencode_go(
 
     let mut messages = vec![json!({"role": "system", "content": request.system})];
     for turn in &request.messages {
-        messages.push(json!({
-            "role": match turn.role {
-                TurnRole::User => "user",
-                TurnRole::Assistant => "assistant",
-            },
-            "content": turn.text,
-        }));
+        messages.push(openai_message(turn));
     }
 
     let body = json!({
         "model": request.model,
         "messages": messages,
+        "tools": tools::schemas(),
+        "parallel_tool_calls": false,
         "max_tokens": 8192,
         "stream": true,
     });
@@ -131,12 +143,47 @@ fn opencode_go(
     Err(last_error)
 }
 
+fn openai_message(turn: &ChatTurn) -> Value {
+    if let Some(id) = &turn.tool_call_id {
+        let content = turn.text.strip_prefix("Tool result:\n").unwrap_or(&turn.text);
+        return json!({"role": "tool", "tool_call_id": id, "content": content});
+    }
+
+    if let Some(call) = &turn.native {
+        return json!({
+            "role": "assistant",
+            "content": call.prose,
+            "tool_calls": [{
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }],
+        });
+    }
+
+    json!({
+        "role": match turn.role {
+            TurnRole::User => "user",
+            TurnRole::Assistant => "assistant",
+        },
+        "content": turn.text,
+    })
+}
+
+/// Streamed `delta.tool_calls` fragments, keyed by call index.
+#[derive(Default)]
+struct ToolCallAcc {
+    name: String,
+    arguments: String,
+}
+
 fn read_openai_sse(
     response: Response,
     tx: &Sender<LlmEvent>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let reader = BufReader::new(response);
+    let mut calls: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
 
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
@@ -162,6 +209,25 @@ fn read_openai_sse(
             return Err(error_message(error));
         }
 
+        if let Some(fragments) = value
+            .pointer("/choices/0/delta/tool_calls")
+            .and_then(Value::as_array)
+        {
+            for fragment in fragments {
+                let index = fragment.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let call = calls.entry(index).or_default();
+                if let Some(name) = fragment.pointer("/function/name").and_then(Value::as_str) {
+                    call.name.push_str(name);
+                }
+                if let Some(arguments) = fragment
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                {
+                    call.arguments.push_str(arguments);
+                }
+            }
+        }
+
         if let Some(text) = value
             .pointer("/choices/0/delta/content")
             .and_then(Value::as_str)
@@ -170,6 +236,14 @@ fn read_openai_sse(
         {
             return Ok(());
         }
+    }
+
+    // One call per turn: the app runs it, then asks the model to continue.
+    if let Some(call) = calls.into_values().find(|call| !call.name.is_empty()) {
+        let _ = tx.send(LlmEvent::ToolCall {
+            name: call.name,
+            arguments: call.arguments,
+        });
     }
 
     Ok(())
@@ -483,4 +557,39 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_call_and_result_map_to_openai_messages() {
+        let call = ChatTurn {
+            role: TurnRole::Assistant,
+            text: "ignored".to_string(),
+            native: Some(NativeCall {
+                id: "call_3".to_string(),
+                name: "bash".to_string(),
+                arguments: "{\"command\":\"ls\"}".to_string(),
+                prose: "Looking.".to_string(),
+            }),
+            tool_call_id: None,
+        };
+        let value = openai_message(&call);
+        assert_eq!(value["tool_calls"][0]["id"], "call_3");
+        assert_eq!(value["tool_calls"][0]["function"]["name"], "bash");
+        assert_eq!(value["content"], "Looking.");
+
+        let result = ChatTurn {
+            role: TurnRole::User,
+            text: "Tool result:\nexit 0".to_string(),
+            native: None,
+            tool_call_id: Some("call_3".to_string()),
+        };
+        let value = openai_message(&result);
+        assert_eq!(value["role"], "tool");
+        assert_eq!(value["tool_call_id"], "call_3");
+        assert_eq!(value["content"], "exit 0");
+    }
 }

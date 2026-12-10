@@ -4,11 +4,12 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 
 use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
-use crate::llm::{self, ChatRequest, ChatTurn, LlmEvent, TurnRole};
+use crate::llm::{self, ChatRequest, ChatTurn, LlmEvent, NativeCall, TurnRole};
 use crate::theme;
 use crate::tools::{self, ToolCall};
 
@@ -57,12 +58,48 @@ pub const COMMANDS: [(&str, &str); 7] = [
     ("Quit", "Exit dani"),
 ];
 
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub arg: Option<&'static str>,
+    pub description: &'static str,
+}
+
+pub const SLASH_COMMANDS: [SlashCommand; 8] = [
+    SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
+    SlashCommand { name: "/provider", arg: Some("[name]"), description: "Switch provider" },
+    SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
+    SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
+    SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
+    SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
+    SlashCommand { name: "/help", arg: None, description: "Show commands and shortcuts" },
+    SlashCommand { name: "/quit", arg: None, description: "Exit dani" },
+];
+
+/// Commands matching a typed `/query`: prefix matches first, then substring matches.
+pub fn filter_slash(input: &str) -> Vec<&'static SlashCommand> {
+    let Some(query) = input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    if query.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let query = query.to_lowercase();
+    let name = |command: &SlashCommand| command.name[1..].to_string();
+    let prefix = SLASH_COMMANDS.iter().filter(|c| name(c).starts_with(&query));
+    let inner = SLASH_COMMANDS
+        .iter()
+        .filter(|c| !name(c).starts_with(&query) && name(c).contains(&query));
+    prefix.chain(inner).collect()
+}
+
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub struct App {
     pub screen: Screen,
     pub should_quit: bool,
     pub input: String,
+    pub input_area: Rect,
+    pub slash_selected: usize,
     pub messages: Vec<ChatMessage>,
     pub provider: ProviderId,
     pub model: &'static str,
@@ -80,6 +117,8 @@ pub struct App {
     pub stream_rx: Option<Receiver<LlmEvent>>,
     pub stream_cancel: Option<Arc<AtomicBool>>,
     pub pending_tool: Option<ToolCall>,
+    pub running_tool: Option<ToolCall>,
+    pub tool_rx: Option<Receiver<String>>,
     pub tool_round: u32,
     pub scroll: u16,
     pub tick: u64,
@@ -143,6 +182,8 @@ impl App {
             screen: Screen::Splash,
             should_quit: false,
             input: String::new(),
+            input_area: Rect::default(),
+            slash_selected: 0,
             messages,
             provider,
             model,
@@ -160,6 +201,8 @@ impl App {
             stream_rx: None,
             stream_cancel: None,
             pending_tool: None,
+            running_tool: None,
+            tool_rx: None,
             tool_round: 0,
             scroll: 0,
             tick: 0,
@@ -229,7 +272,7 @@ impl App {
         self.last_key_tick = self.tick;
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if self.streaming {
+            if self.busy() {
                 self.interrupt();
             }
             return;
@@ -278,13 +321,17 @@ impl App {
             return;
         }
 
+        if self.screen == Screen::Chat && self.handle_slash_key(&key) {
+            return;
+        }
+
         match self.screen {
             Screen::Splash => {
                 self.screen = Screen::Chat;
             }
             Screen::Chat => match key.code {
                 KeyCode::Esc => {
-                    if self.streaming {
+                    if self.busy() {
                         self.interrupt();
                     } else {
                         self.input.clear();
@@ -309,6 +356,7 @@ impl App {
                 KeyCode::End => self.scroll = 0,
                 KeyCode::Backspace => {
                     self.input.pop();
+                    self.slash_selected = 0;
                 }
                 KeyCode::Char(c)
                     if !key
@@ -316,10 +364,53 @@ impl App {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     self.input.push(c);
+                    self.slash_selected = 0;
                 }
                 _ => {}
             },
         }
+    }
+
+    /// Slash commands currently suggested for the input, if the popup is open.
+    pub fn slash_matches(&self) -> Vec<&'static SlashCommand> {
+        if self.screen != Screen::Chat {
+            return Vec::new();
+        }
+        filter_slash(&self.input)
+    }
+
+    /// Handles keys while the slash popup is open. Returns true if consumed.
+    fn handle_slash_key(&mut self, key: &KeyEvent) -> bool {
+        let matches = self.slash_matches();
+        if matches.is_empty() || key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        let selected = self.slash_selected.min(matches.len() - 1);
+        let len = matches.len() as isize;
+        match key.code {
+            KeyCode::Up => {
+                self.slash_selected = (selected as isize - 1).rem_euclid(len) as usize;
+            }
+            KeyCode::Down => {
+                self.slash_selected = (selected as isize + 1).rem_euclid(len) as usize;
+            }
+            KeyCode::Tab => {
+                let command = matches[selected];
+                self.input = if command.arg.is_some() {
+                    format!("{} ", command.name)
+                } else {
+                    command.name.to_string()
+                };
+                self.slash_selected = 0;
+            }
+            KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                self.input = matches[selected].name.to_string();
+                self.slash_selected = 0;
+                self.submit();
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn handle_command_key(&mut self, key: KeyEvent) {
@@ -578,8 +669,8 @@ impl App {
             return;
         }
 
-        if self.streaming {
-            self.system("A response is already streaming. Wait for it to finish.".to_string());
+        if self.busy() {
+            self.system("dani is still working. Wait for it to finish or press esc.".to_string());
             return;
         }
 
@@ -616,7 +707,29 @@ impl App {
         thread::spawn(move || llm::run(request, tx, worker_cancel));
     }
 
+    /// True while a response is streaming or a tool is executing.
+    pub fn busy(&self) -> bool {
+        self.streaming || self.running_tool.is_some()
+    }
+
+    pub fn activity_label(&self) -> Option<&'static str> {
+        if self.running_tool.is_some() {
+            Some("running tool…")
+        } else if self.streaming {
+            Some("generating…")
+        } else {
+            None
+        }
+    }
+
     fn interrupt(&mut self) {
+        if self.running_tool.take().is_some() {
+            // The worker thread finishes on its own; its result is dropped.
+            self.tool_rx = None;
+            self.push_tool_result("Interrupted.".to_string());
+            return;
+        }
+
         if let Some(cancel) = self.stream_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -655,7 +768,30 @@ impl App {
     }
 
     fn run_tool(&mut self, call: ToolCall) {
-        let result = tools::execute(&call);
+        let (tx, rx) = channel();
+        let worker_call = call.clone();
+        self.running_tool = Some(call);
+        self.tool_rx = Some(rx);
+        self.scroll = 0;
+
+        thread::spawn(move || {
+            let _ = tx.send(tools::execute(&worker_call));
+        });
+    }
+
+    pub fn poll_tool(&mut self) {
+        let Some(rx) = &self.tool_rx else {
+            return;
+        };
+
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => "Tool stopped unexpectedly.".to_string(),
+        };
+
+        self.tool_rx = None;
+        self.running_tool = None;
         self.push_tool_result(result);
         self.continue_after_tool();
     }
@@ -691,6 +827,12 @@ impl App {
 
         let text = self.messages[index].text.clone();
         let Some(parsed) = tools::parse(&text) else {
+            if tools::call_marker(&text).is_some() {
+                self.push_tool_result(
+                    "Could not read that tool call (bad name or arguments). Try again.".to_string(),
+                );
+                self.continue_after_tool();
+            }
             return;
         };
 
@@ -714,6 +856,12 @@ impl App {
         loop {
             match rx.try_recv() {
                 Ok(LlmEvent::Delta(text)) => self.append_assistant(&text),
+                Ok(LlmEvent::ToolCall { name, arguments }) => {
+                    let args = serde_json::from_str(&arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let block = tools::canonical_block(&name, &args);
+                    self.append_assistant(&format!("\n{block}"));
+                }
                 Ok(LlmEvent::Usage(usage)) => {
                     if let Some(value) = usage.context_used_pct {
                         self.context_used_pct = Some(value);
@@ -751,32 +899,73 @@ impl App {
     }
 
     fn chat_history(&self) -> Vec<ChatTurn> {
-        self.messages
-            .iter()
-            .filter_map(|message| match message.role {
-                Role::User => Some(ChatTurn {
-                    role: TurnRole::User,
-                    text: message.text.clone(),
-                }),
-                Role::Assistant if !message.text.is_empty() => Some(ChatTurn {
-                    role: TurnRole::Assistant,
-                    text: message.text.clone(),
-                }),
-                Role::Tool => Some(ChatTurn {
+        let mut turns = Vec::new();
+        let mut open_call: Option<String> = None;
+
+        for (index, message) in self.messages.iter().enumerate() {
+            match message.role {
+                Role::User => {
+                    open_call = None;
+                    turns.push(ChatTurn {
+                        role: TurnRole::User,
+                        text: message.text.clone(),
+                        native: None,
+                        tool_call_id: None,
+                    });
+                }
+                Role::Assistant if !message.text.is_empty() => {
+                    let native = tools::parse(&message.text).map(|parsed| NativeCall {
+                        id: format!("call_{index}"),
+                        name: parsed.call.name().to_string(),
+                        arguments: parsed.args.to_string(),
+                        prose: parsed.text,
+                    });
+                    open_call = native.as_ref().map(|call| call.id.clone());
+                    turns.push(ChatTurn {
+                        role: TurnRole::Assistant,
+                        text: message.text.clone(),
+                        native,
+                        tool_call_id: None,
+                    });
+                }
+                Role::Tool => turns.push(ChatTurn {
                     role: TurnRole::User,
                     text: format!("Tool result:\n{}", message.text),
+                    native: None,
+                    tool_call_id: open_call.take(),
                 }),
-                _ => None,
-            })
-            .collect()
+                _ => {}
+            }
+        }
+
+        turns
     }
 
     fn system_prompt(&self) -> String {
-        format!(
+        let intro = format!(
             "You are dani, a concise coding assistant running in a terminal.\n\
              Working directory: {}\n\
              Provider: {} ({})\n\
-             You can use tools to inspect and modify this computer.\n\
+             You can use tools to inspect and modify this computer.\n",
+            self.path,
+            self.provider.label(),
+            self.model,
+        );
+        let outro = format!(
+            "Current permission mode is {}. Respect it and keep answers brief.",
+            self.mode()
+        );
+
+        // OpenCode Go gets native function calling (see llm::opencode_go), so
+        // the model needs no home-made protocol. The CLI providers do.
+        if self.provider == ProviderId::OpencodeGo {
+            return format!(
+                "{intro}Call one tool at a time and continue once you see its result.\n{outro}"
+            );
+        }
+
+        format!(
+            "{intro}\
              To call a tool, reply with exactly one block and nothing after it:\n\
              <tool_call>\n\
              {{\"name\": \"bash\", \"arguments\": {{\"command\": \"ls -la\"}}}}\n\
@@ -790,12 +979,7 @@ impl App {
              - fetch_web: {{\"url\": string}} fetch a web page and return it as markdown\n\
              - glob: {{\"pattern\": string, \"path\": string?}} list files matching a glob like **/*.rs, newest first (respects .gitignore)\n\
              - grep: {{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?}} regex search of file contents, returns path:line: text (respects .gitignore)\n\
-             After a tool runs you receive a \"Tool result:\" message and should continue.\n\
-             Current permission mode is {}. Respect it and keep answers brief.",
-            self.path,
-            self.provider.label(),
-            self.model,
-            self.mode()
+             After a tool runs you receive a \"Tool result:\" message and should continue.\n{outro}"
         )
     }
 
@@ -944,4 +1128,32 @@ fn is_mode_switch(key: &KeyEvent) -> bool {
 
     key.code == KeyCode::BackTab
         || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+}
+
+#[cfg(test)]
+mod slash_tests {
+    use super::filter_slash;
+
+    fn names(input: &str) -> Vec<&'static str> {
+        filter_slash(input).iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn slash_alone_lists_everything() {
+        assert_eq!(names("/").len(), 8);
+    }
+
+    #[test]
+    fn filters_by_prefix_then_substring() {
+        assert_eq!(names("/mo"), vec!["/model", "/mode"]);
+        assert_eq!(names("/e")[0], "/effort");
+        assert_eq!(names("/lp"), vec!["/help"]);
+    }
+
+    #[test]
+    fn closes_with_argument_or_plain_text() {
+        assert!(names("/model gpt").is_empty());
+        assert!(names("hello").is_empty());
+        assert!(names("/zzz").is_empty());
+    }
 }

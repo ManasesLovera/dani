@@ -37,6 +37,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         },
     }
 
+    draw_slash_popup(frame, app, theme);
+
     if let Some(call) = &app.pending_tool {
         draw_tool_prompt(frame, app, call, theme);
     } else if let Some(theme_picker) = &app.theme_picker {
@@ -100,6 +102,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     .alignment(Alignment::Right);
     frame.render_widget(hint, chunks[1]);
 
+    app.input_area = chunks[2];
     let input = input_lines(app, theme, "fix typecheck errors");
     frame.render_widget(Paragraph::new(input), chunks[2]);
 
@@ -128,9 +131,9 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled(" · ", Style::default().fg(theme.border)),
         Span::styled("ctrl+o provider", Style::default().fg(theme.muted)),
     ];
-    if app.streaming {
+    if let Some(label) = app.activity_label() {
         mode_spans.push(Span::styled(
-            format!(" · {} generating…", app.spinner()),
+            format!(" · {} {label}", app.spinner()),
             Style::default().fg(mode_color),
         ));
     }
@@ -163,6 +166,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     ])
     .split(inner);
 
+    app.input_area = inner_chunks[1];
     frame.render_widget(
         Paragraph::new(input_lines(app, theme, "fix typecheck errors")),
         inner_chunks[1],
@@ -184,9 +188,9 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled(" · ", Style::default().fg(theme.muted)),
         Span::styled(app.effort, Style::default().fg(theme.effort)),
     ];
-    if app.streaming {
+    if let Some(label) = app.activity_label() {
         status_spans.push(Span::styled(
-            format!(" · {} generating…", app.spinner()),
+            format!(" · {} {label}", app.spinner()),
             Style::default().fg(mode_color),
         ));
     }
@@ -240,6 +244,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     .alignment(Alignment::Right);
     frame.render_widget(hint, chunks[1]);
 
+    app.input_area = chunks[2];
     frame.render_widget(
         Paragraph::new(input_lines(app, theme, "Ask anything")),
         chunks[2],
@@ -269,9 +274,9 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         ),
     ];
-    if app.streaming {
+    if let Some(label) = app.activity_label() {
         status_spans.push(Span::styled(
-            format!(" · {} generating…", app.spinner()),
+            format!(" · {} {label}", app.spinner()),
             Style::default().fg(mode_color),
         ));
     }
@@ -300,8 +305,24 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
     frame.render_widget(transcript, area);
 }
 
+const TOOL_PREVIEW_LINES: usize = 3;
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
 fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    let last_assistant = app
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant);
 
     for message in &app.messages {
         match message.role {
@@ -314,15 +335,13 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
                 }
             }
             Role::Assistant => {
-                let (prose, call) = match tools::parse(&message.text) {
-                    Some(parsed) => (parsed.text, Some(parsed.call)),
-                    None => {
-                        let prose = match message.text.find("<tool_call>") {
-                            Some(index) => message.text[..index].trim_end().to_string(),
-                            None => message.text.clone(),
-                        };
-                        (prose, None)
-                    }
+                let is_last = last_assistant.is_some_and(|last| std::ptr::eq(message, last));
+                let (prose, call, partial) = match tools::parse(&message.text) {
+                    Some(parsed) => (parsed.text, Some(parsed.call), false),
+                    None => match tools::call_marker(&message.text) {
+                        Some(index) => (message.text[..index].trim_end().to_string(), None, true),
+                        None => (message.text.clone(), None, false),
+                    },
                 };
 
                 let mut first = true;
@@ -351,8 +370,14 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
                 }
 
                 if let Some(call) = call {
+                    let running = is_last && app.running_tool.is_some();
+                    let (marker, marker_color) = if running {
+                        (app.spinner(), theme.quota)
+                    } else {
+                        ("⏺", theme.accent)
+                    };
                     lines.push(Line::from(vec![
-                        Span::styled("  ⏺ ", Style::default().fg(theme.accent)),
+                        Span::styled(format!("  {marker} "), Style::default().fg(marker_color)),
                         Span::styled(
                             call.summary(),
                             Style::default()
@@ -360,23 +385,37 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
                                 .add_modifier(Modifier::BOLD),
                         ),
                     ]));
+                } else if partial {
+                    // A tool call that is still streaming (or malformed): never
+                    // show the raw markup, only that something is happening.
+                    let (marker, label) = if is_last && app.streaming {
+                        (app.spinner(), "preparing tool call…")
+                    } else {
+                        ("⚠", "unreadable tool call")
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {marker} "), Style::default().fg(theme.quota)),
+                        Span::styled(label, Style::default().fg(theme.muted)),
+                    ]));
                 }
             }
             Role::Tool => {
-                let mut first = true;
-                for text_line in message.text.lines() {
-                    if first {
-                        lines.push(Line::from(vec![
-                            Span::styled("  ⎿ ", Style::default().fg(theme.muted)),
-                            Span::styled(text_line.to_string(), Style::default().fg(theme.muted)),
-                        ]));
-                        first = false;
-                    } else {
-                        lines.push(Line::from(vec![
-                            Span::raw("    "),
-                            Span::styled(text_line.to_string(), Style::default().fg(theme.muted)),
-                        ]));
-                    }
+                let total = message.text.lines().count();
+                for (index, text_line) in message.text.lines().take(TOOL_PREVIEW_LINES).enumerate() {
+                    let prefix = if index == 0 { "  ⎿ " } else { "    " };
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(theme.muted)),
+                        Span::styled(
+                            clip(text_line, width.saturating_sub(6) as usize),
+                            Style::default().fg(theme.muted),
+                        ),
+                    ]));
+                }
+                if total > TOOL_PREVIEW_LINES {
+                    lines.push(Line::from(Span::styled(
+                        format!("    … +{} lines", total - TOOL_PREVIEW_LINES),
+                        Style::default().fg(theme.border),
+                    )));
                 }
             }
             Role::System => {
@@ -1194,4 +1233,63 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     .split(vertical[1]);
 
     horizontal[1]
+}
+
+fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
+    if app.pending_tool.is_some()
+        || app.picker.is_some()
+        || app.commands.is_some()
+        || app.theme_picker.is_some()
+    {
+        return;
+    }
+    let matches = app.slash_matches();
+    if matches.is_empty() {
+        return;
+    }
+
+    let screen = frame.area();
+    let height = (matches.len().min(8) as u16 + 2).min(app.input_area.y.max(3));
+    let width = screen.width.min(72);
+    let area = Rect::new(
+        app.input_area.x,
+        app.input_area.y.saturating_sub(height),
+        width.min(screen.width.saturating_sub(app.input_area.x)),
+        height,
+    );
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.panel));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let items: Vec<ListItem> = matches
+        .iter()
+        .map(|command| {
+            let label = match command.arg {
+                Some(arg) => format!("{} {arg}", command.name),
+                None => command.name.to_string(),
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{label:<22}"), Style::default().fg(theme.fg)),
+                Span::styled(command.description, Style::default().fg(theme.muted)),
+            ]))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .bg(theme.accent)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default();
+    state.select(Some(app.slash_selected.min(matches.len() - 1)));
+    frame.render_stateful_widget(list, inner, &mut state);
 }
