@@ -46,6 +46,43 @@ pub struct ChatRequest {
     pub effort: String,
     pub system: String,
     pub messages: Vec<ChatTurn>,
+    /// Claude Code session to reuse so Anthropic's prompt cache keeps working.
+    pub claude: Option<ClaudeResume>,
+}
+
+/// How a request maps onto a Claude Code session.
+#[derive(Debug, Clone)]
+pub struct ClaudeResume {
+    pub id: String,
+    /// False for the first call (`--session-id`), true afterwards (`--resume`).
+    pub resume: bool,
+    /// Number of leading turns the session already holds.
+    pub skip: usize,
+}
+
+/// A random v4 UUID, as `claude --session-id` requires.
+pub fn new_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let seed = now_ms() ^ ((std::process::id() as u64) << 32);
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (seed.rotate_left(i as u32 * 7) >> (i % 8 * 8)) as u8 ^ (i as u8).wrapping_mul(131);
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex[0..4].concat(),
+        hex[4..6].concat(),
+        hex[6..8].concat(),
+        hex[8..10].concat(),
+        hex[10..16].concat()
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -254,8 +291,17 @@ fn claude(
     tx: &Sender<LlmEvent>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let prompt = build_prompt(request);
     let mut command = Command::new("claude");
+
+    let prompt = match &request.claude {
+        Some(session) => {
+            command
+                .arg(if session.resume { "--resume" } else { "--session-id" })
+                .arg(&session.id);
+            build_claude_prompt(&request.messages, session)
+        }
+        None => build_prompt(request),
+    };
 
     command
         .arg("-p")
@@ -478,6 +524,40 @@ fn run_json_stream(
     }
 
     Ok(())
+}
+
+/// Prompt for a Claude Code session. A resumed session already holds the
+/// earlier turns (and Anthropic's cache of them), so only new turns are sent.
+fn build_claude_prompt(turns: &[ChatTurn], session: &ClaudeResume) -> String {
+    let skip = if session.resume { session.skip.min(turns.len()) } else { 0 };
+    let new = &turns[skip..];
+
+    if let [only] = new
+        && only.role == TurnRole::User
+    {
+        return only.text.clone();
+    }
+
+    let mut prompt = String::new();
+    if session.resume {
+        prompt.push_str(
+            "Messages since your last reply (assistant lines may come from another model):\n",
+        );
+    } else {
+        prompt.push_str("Conversation:\n");
+    }
+    for turn in new {
+        prompt.push_str(match turn.role {
+            TurnRole::User => "User: ",
+            TurnRole::Assistant => "Assistant: ",
+        });
+        prompt.push_str(&turn.text);
+        prompt.push('\n');
+    }
+    if !session.resume {
+        prompt.push_str("Assistant:");
+    }
+    prompt
 }
 
 fn build_prompt(request: &ChatRequest) -> String {

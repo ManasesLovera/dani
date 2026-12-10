@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
-use crate::llm::{self, ChatRequest, ChatTurn, LlmEvent, NativeCall, TurnRole};
+use crate::llm::{self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, TurnRole};
 use crate::theme;
 use crate::tools::{self, ToolCall};
 
@@ -93,6 +93,16 @@ pub fn filter_slash(input: &str) -> Vec<&'static SlashCommand> {
     prefix.chain(inner).collect()
 }
 
+/// The Claude Code session backing this chat, kept across provider switches.
+#[derive(Debug, Clone)]
+pub struct ClaudeSession {
+    pub id: String,
+    /// True once a call succeeded, so later calls use `--resume`.
+    pub started: bool,
+    /// Number of `chat_history` turns the session already holds.
+    pub synced: usize,
+}
+
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub struct App {
@@ -128,6 +138,9 @@ pub struct App {
     pub five_hour_used_pct: Option<f32>,
     pub five_hour_resets_at: Option<u64>,
     pub seven_day_used_pct: Option<f32>,
+    pub claude_session: Option<ClaudeSession>,
+    claude_inflight: bool,
+    claude_failed: bool,
 }
 
 impl App {
@@ -212,6 +225,9 @@ impl App {
             five_hour_used_pct: None,
             five_hour_resets_at: None,
             seven_day_used_pct: None,
+            claude_session: None,
+            claude_inflight: false,
+            claude_failed: false,
         }
     }
 
@@ -686,12 +702,30 @@ impl App {
     }
 
     fn send_request(&mut self) {
+        let messages = self.chat_history();
+        let claude = if self.provider == ProviderId::Claude {
+            let session = self.claude_session.get_or_insert_with(|| ClaudeSession {
+                id: llm::new_session_id(),
+                started: false,
+                synced: 0,
+            });
+            self.claude_inflight = true;
+            self.claude_failed = false;
+            Some(ClaudeResume {
+                id: session.id.clone(),
+                resume: session.started,
+                skip: session.synced.min(messages.len()),
+            })
+        } else {
+            None
+        };
         let request = ChatRequest {
             provider: self.provider,
             model: self.model.to_string(),
             effort: self.effort.to_string(),
             system: self.system_prompt(),
-            messages: self.chat_history(),
+            messages,
+            claude,
         };
 
         let (tx, rx) = channel();
@@ -736,6 +770,9 @@ impl App {
         }
         self.stream_rx = None;
         self.streaming = false;
+        if std::mem::take(&mut self.claude_inflight) {
+            self.claude_session = None;
+        }
 
         if let Some(message) = self
             .messages
@@ -877,7 +914,10 @@ impl App {
                         self.seven_day_used_pct = Some(value);
                     }
                 }
-                Ok(LlmEvent::Error(err)) => self.set_assistant_error(&err),
+                Ok(LlmEvent::Error(err)) => {
+                    self.claude_failed = true;
+                    self.set_assistant_error(&err);
+                }
                 Ok(LlmEvent::Done) => {
                     keep = false;
                     break;
@@ -895,7 +935,26 @@ impl App {
         } else {
             self.streaming = false;
             self.stream_cancel = None;
+            self.settle_claude_session();
             self.finish_response();
+        }
+    }
+
+    /// Records what the Claude session now holds after a Claude request ends.
+    /// A failed call may leave the session half-written, so it is dropped and
+    /// the next Claude call starts a fresh one from the full history.
+    fn settle_claude_session(&mut self) {
+        if !std::mem::take(&mut self.claude_inflight) {
+            return;
+        }
+        if self.claude_failed {
+            self.claude_session = None;
+            return;
+        }
+        let synced = self.chat_history().len();
+        if let Some(session) = &mut self.claude_session {
+            session.started = true;
+            session.synced = synced;
         }
     }
 
@@ -1101,6 +1160,8 @@ impl App {
         self.running_tool = None;
         self.pending_tool = None;
         self.tool_round = 0;
+        self.claude_inflight = false;
+        self.claude_session = None;
         self.messages.clear();
         self.scroll = 0;
     }
