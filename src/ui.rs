@@ -1267,16 +1267,23 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let selected = app.slash_selected.min(matches.len() - 1);
     let items: Vec<ListItem> = matches
         .iter()
-        .map(|command| {
+        .enumerate()
+        .map(|(index, command)| {
+            let (name_color, desc_color) = if index == selected {
+                (theme.accent, theme.accent)
+            } else {
+                (theme.fg, theme.muted)
+            };
             let label = match command.arg {
                 Some(arg) => format!("{} {arg}", command.name),
                 None => command.name.to_string(),
             };
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{label:<22}"), Style::default().fg(theme.fg)),
-                Span::styled(command.description, Style::default().fg(theme.muted)),
+                Span::styled(format!("{label:<22}"), Style::default().fg(name_color)),
+                Span::styled(command.description, Style::default().fg(desc_color)),
             ]))
         })
         .collect();
@@ -1284,12 +1291,11 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
     let list = List::new(items)
         .highlight_style(
             Style::default()
-                .bg(theme.accent)
-                .fg(Color::Black)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("> ");
     let mut state = ListState::default();
-    state.select(Some(app.slash_selected.min(matches.len() - 1)));
+    state.select(Some(selected));
     frame.render_stateful_widget(list, inner, &mut state);
 }
