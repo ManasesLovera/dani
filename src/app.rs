@@ -64,12 +64,13 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 8] = [
+pub const SLASH_COMMANDS: [SlashCommand; 9] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/provider", arg: Some("[name]"), description: "Switch provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
+    SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
     SlashCommand { name: "/help", arg: None, description: "Show commands and shortcuts" },
     SlashCommand { name: "/quit", arg: None, description: "Exit dani" },
@@ -1032,6 +1033,7 @@ impl App {
             "/mode" => self.cycle_mode(),
             "/effort" => self.command_effort(argument),
             "/theme" | "/themes" => self.open_theme_picker(),
+            "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
             "/quit" | "/exit" => self.should_quit = true,
@@ -1101,9 +1103,24 @@ impl App {
         }
     }
 
+    /// Drops every message in the current session, stopping any work in flight.
+    fn clear_session(&mut self) {
+        if let Some(cancel) = self.stream_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.stream_rx = None;
+        self.streaming = false;
+        self.tool_rx = None;
+        self.running_tool = None;
+        self.pending_tool = None;
+        self.tool_round = 0;
+        self.messages.clear();
+        self.scroll = 0;
+    }
+
     fn show_help(&mut self) {
         self.system(
-            "Commands: /model, /provider, /mode, /effort, /theme, /commands, /help, /quit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
+            "Commands: /model, /provider, /mode, /effort, /theme, /clear, /commands, /help, /quit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -1140,7 +1157,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 8);
+        assert_eq!(names("/").len(), 9);
     }
 
     #[test]
