@@ -9,6 +9,7 @@ use ratatui::widgets::{
 use crate::app::{App, COMMANDS, CommandPalette, Picker, Role, Screen, ThemePicker};
 use crate::catalog::{self, ProviderId};
 use crate::logo;
+use crate::markdown::{self, LinkRegion};
 use crate::theme::{self, Theme};
 use crate::tools::{self, ToolCall};
 
@@ -143,6 +144,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chunks = Layout::vertical([
         Constraint::Min(0),
+        Constraint::Length(1),
         Constraint::Length(3 + input_height(app)),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -155,8 +157,8 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         .borders(Borders::LEFT)
         .border_style(Style::default().fg(theme.accent))
         .style(Style::default().bg(theme.panel));
-    let inner = block.inner(chunks[1]);
-    frame.render_widget(block, chunks[1]);
+    let inner = block.inner(chunks[2]);
+    frame.render_widget(block, chunks[2]);
 
     let inner_chunks = Layout::vertical([
         Constraint::Length(1),
@@ -201,10 +203,10 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Style::default().fg(theme.path),
     )))
     .alignment(Alignment::Right);
-    frame.render_widget(path, chunks[2]);
+    frame.render_widget(path, chunks[3]);
 
     let bottom = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chunks[3]);
+        .split(chunks[4]);
 
     let left = Paragraph::new(Line::from(vec![
         Span::styled("....... ", Style::default().fg(theme.accent)),
@@ -212,14 +214,21 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     ]));
     frame.render_widget(left, bottom[0]);
 
-    let right = Paragraph::new(Line::from(vec![
-        Span::styled("-- (--%) · $--   ", Style::default().fg(theme.muted)),
+    // Mirrors the OpenCode footer: "1.2K (12%) · $0.0031" then the shortcuts.
+    let mut right_spans = Vec::new();
+    if let Some(usage) = usage_summary(app) {
+        right_spans.push(Span::styled(
+            format!("{usage}   "),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    right_spans.extend([
         Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
         Span::styled("commands   ", Style::default().fg(theme.muted)),
         Span::styled("● ", Style::default().fg(theme.ok)),
         Span::styled("OpenCode Go", Style::default().fg(theme.ok)),
-    ]))
-    .alignment(Alignment::Right);
+    ]);
+    let right = Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right);
     frame.render_widget(right, bottom[1]);
 }
 
@@ -294,7 +303,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 }
 
 fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
-    let lines = transcript_lines(app, theme, area.width);
+    let (lines, links) = transcript_lines(app, theme, area.width);
     let max_scroll = lines.len().saturating_sub(area.height as usize) as u16;
     app.scroll = app.scroll.min(max_scroll);
     let scroll = max_scroll - app.scroll;
@@ -303,6 +312,16 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     frame.render_widget(transcript, area);
+
+    let visible: Vec<(u16, u16, u16, &str)> = links
+        .iter()
+        .filter_map(|link| {
+            let row = link.line.checked_sub(scroll as usize)?;
+            (row < area.height as usize)
+                .then(|| (area.y + row as u16, link.start, link.end, link.url.as_str()))
+        })
+        .collect();
+    markdown::apply_links(frame.buffer_mut(), area, &visible);
 }
 
 const TOOL_PREVIEW_LINES: usize = 3;
@@ -316,8 +335,9 @@ fn clip(text: &str, max: usize) -> String {
     clipped
 }
 
-fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
+fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
     let mut lines = Vec::new();
+    let mut links: Vec<LinkRegion> = Vec::new();
     let last_assistant = app
         .messages
         .iter()
@@ -344,29 +364,39 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
                     },
                 };
 
+                // "Interrupted." is appended by dani, not written by the model.
+                let trimmed = prose.trim_end();
+                let (body, interrupted) = match trimmed.strip_suffix("Interrupted.") {
+                    Some(rest) if rest.is_empty() || rest.ends_with('\n') => (rest, true),
+                    _ => (trimmed, false),
+                };
+
+                let rendered = markdown::render(body, theme, width.saturating_sub(2) as usize);
+                let base = lines.len();
                 let mut first = true;
-                for text_line in prose.lines() {
-                    let interrupted = text_line == "Interrupted.";
-                    let text_style = if interrupted {
-                        Style::default()
-                            .fg(theme.warn)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    };
-                    let bullet_color = if interrupted { theme.warn } else { theme.muted };
-                    if first {
-                        lines.push(Line::from(vec![
-                            Span::styled("● ", Style::default().fg(bullet_color)),
-                            Span::styled(text_line.to_string(), text_style),
-                        ]));
-                        first = false;
-                    } else {
-                        lines.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled(text_line.to_string(), text_style),
-                        ]));
-                    }
+                for mut line in rendered.lines {
+                    let prefix = if first { "● " } else { "  " };
+                    line.spans
+                        .insert(0, Span::styled(prefix, Style::default().fg(theme.muted)));
+                    lines.push(line);
+                    first = false;
+                }
+                links.extend(rendered.links.into_iter().map(|link| LinkRegion {
+                    line: base + link.line,
+                    start: link.start + 2,
+                    end: link.end + 2,
+                    url: link.url,
+                }));
+
+                if interrupted {
+                    let prefix = if first { "● " } else { "  " };
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(theme.warn)),
+                        Span::styled(
+                            "Interrupted.",
+                            Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
                 }
 
                 if let Some(call) = call {
@@ -449,7 +479,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
         ]));
     }
 
-    lines
+    (lines, links)
 }
 
 fn user_message_line(
@@ -1199,6 +1229,52 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
+/// The OpenCode footer's usage segment: context tokens, share of the window
+/// and money spent this session, e.g. `1.2K (12%) · $0.0031`.
+fn usage_summary(app: &App) -> Option<String> {
+    let mut parts = Vec::new();
+
+    if let Some(tokens) = app.context_tokens {
+        let mut usage = format_number(tokens);
+        if let Some(pct) = app.context_used_pct {
+            usage.push_str(&format!(" ({pct:.0}%)"));
+        }
+        parts.push(usage);
+    } else if let Some(pct) = app.context_used_pct {
+        parts.push(format!("{pct:.0}%"));
+    }
+
+    if app.session_cost_usd > 0.0 {
+        parts.push(format_money(app.session_cost_usd));
+    }
+
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// Compact token counts, matching OpenCode's `Locale.number`.
+fn format_number(value: u64) -> String {
+    if value >= 999_950 {
+        format!("{:.1}M", value as f64 / 1_000_000.0)
+    } else if value >= 1_000 {
+        format!("{:.1}K", value as f64 / 1_000.0)
+    } else {
+        value.to_string()
+    }
+}
+
+/// Sub-cent costs need more decimals, so widen the precision as they shrink.
+fn format_money(value: f64) -> String {
+    if value < 0.0001 {
+        format!("${value:.6}")
+    } else if value < 0.01 {
+        format!("${value:.4}")
+    } else if value < 1.0 {
+        format!("${value:.3}")
+    } else {
+        format!("${value:.2}")
+    }
+}
+
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -1298,4 +1374,21 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
     let mut state = ListState::default();
     state.select(Some(selected));
     frame.render_stateful_widget(list, inner, &mut state);
+}
+
+#[cfg(test)]
+mod footer_tests {
+    use super::*;
+
+    #[test]
+    fn usage_segment_matches_opencode_format() {
+        assert_eq!(format_number(48), "48");
+        assert_eq!(format_number(1_200), "1.2K");
+        assert_eq!(format_number(1_000_000), "1.0M");
+        assert_eq!(format_number(999_950), "1.0M");
+        assert_eq!(format_money(0.0000144), "$0.000014");
+        assert_eq!(format_money(0.0031), "$0.0031");
+        assert_eq!(format_money(0.25), "$0.250");
+        assert_eq!(format_money(1.5), "$1.50");
+    }
 }

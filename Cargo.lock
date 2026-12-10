@@ -437,11 +437,13 @@ dependencies = [
  "html2md",
  "ignore",
  "ratatui",
+ "ratatui-markdown",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
  "toml",
+ "unicode-width",
 ]
 
 [[package]]
@@ -1989,6 +1991,16 @@ checksum = "ed7dc68daa7498a43e4d68e0eb078427e10c38fbcfbb1e42d955f1fa2140d814"
 dependencies = [
  "ratatui-core",
  "ratatui-widgets",
+]
+
+[[package]]
+name = "ratatui-markdown"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "840ff1b8624e557805373dc2f0977d095c74f64dcef4f0f9f145f644d5040569"
+dependencies = [
+ "ratatui",
+ "unicode-width",
 ]
 
 [[package]]

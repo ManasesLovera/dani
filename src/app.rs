@@ -135,6 +135,9 @@ pub struct App {
     pub tick: u64,
     pub last_key_tick: u64,
     pub context_used_pct: Option<f32>,
+    pub context_tokens: Option<u64>,
+    /// USD spent in this session, accumulated across turns.
+    pub session_cost_usd: f64,
     pub five_hour_used_pct: Option<f32>,
     pub five_hour_resets_at: Option<u64>,
     pub seven_day_used_pct: Option<f32>,
@@ -222,6 +225,8 @@ impl App {
             tick: 0,
             last_key_tick: 0,
             context_used_pct: None,
+            context_tokens: None,
+            session_cost_usd: 0.0,
             five_hour_used_pct: None,
             five_hour_resets_at: None,
             seven_day_used_pct: None,
@@ -910,6 +915,12 @@ impl App {
                     if let Some(value) = usage.context_used_pct {
                         self.context_used_pct = Some(value);
                     }
+                    if let Some(value) = usage.context_tokens {
+                        self.context_tokens = Some(value);
+                    }
+                    if let Some(value) = usage.cost_usd {
+                        self.session_cost_usd += value;
+                    }
                     if let Some(value) = usage.five_hour_used_pct {
                         self.five_hour_used_pct = Some(value);
                     }
@@ -1018,7 +1029,10 @@ impl App {
             self.model,
         );
         let outro = format!(
-            "Current permission mode is {}. Respect it and keep answers brief.",
+            "Stay strictly within the user's request: do exactly what was asked and \
+             nothing more. Do not run builds, tests or commands, or reformat code, \
+             unless asked to.\n\
+             Current permission mode is {}. Respect it and keep answers brief.",
             self.mode()
         );
 
@@ -1170,6 +1184,9 @@ impl App {
         self.claude_session = None;
         self.messages.clear();
         self.scroll = 0;
+        self.context_used_pct = None;
+        self.context_tokens = None;
+        self.session_cost_usd = 0.0;
     }
 
     fn show_help(&mut self) {

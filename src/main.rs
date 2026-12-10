@@ -5,6 +5,7 @@ mod config;
 mod input;
 mod llm;
 mod logo;
+mod markdown;
 mod theme;
 mod tools;
 mod ui;
@@ -36,6 +37,9 @@ struct Cli {
     #[arg(short, long)]
     model: Option<String>,
 
+    /// Folder to work in; `.` means the current folder.
+    path: Option<std::path::PathBuf>,
+
     /// List providers and models, then exit.
     #[arg(long)]
     list_models: bool,
@@ -50,6 +54,17 @@ fn main() -> io::Result<()> {
     }
 
     let mut app = App::new();
+    if let Some(dir) = &cli.path {
+        match std::fs::canonicalize(dir)
+            .and_then(|abs| std::env::set_current_dir(&abs).map(|_| abs))
+        {
+            Ok(abs) => app.path = display_path(&abs),
+            Err(err) => {
+                eprintln!("dani: cannot use {}: {err}", dir.display());
+                std::process::exit(2);
+            }
+        }
+    }
     if let Err(err) = app.apply_cli(cli.provider.as_deref(), cli.model.as_deref()) {
         eprintln!("dani: {err}");
         eprintln!("Try `dani --list-models`.");
@@ -64,9 +79,9 @@ fn main() -> io::Result<()> {
     // Ask for the kitty keyboard protocol (disambiguate only) so terminals can
     // report Shift+Enter; terminals without support ignore it.
     let _ = out.write_all(b"\x1b[>1u");
-    let _ = out.flush();
     // Report mouse wheel events (SGR encoding) so the transcript can scroll.
     let _ = out.write_all(b"\x1b[?1000h\x1b[?1006h");
+    let _ = out.flush();
 
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
@@ -88,6 +103,20 @@ fn main() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Shortens the home directory prefix to `~` for display.
+fn display_path(abs: &std::path::Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        if let Ok(rest) = abs.strip_prefix(&home) {
+            return if rest.as_os_str().is_empty() {
+                "~/".to_string()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
+    }
+    abs.display().to_string()
 }
 
 fn run(

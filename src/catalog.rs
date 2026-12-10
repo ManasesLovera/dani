@@ -234,6 +234,87 @@ pub const MODELS: &[ModelInfo] = &[
     },
 ];
 
+/// Price and context window for a model, mirroring the OpenCode model catalog.
+#[derive(Debug, Clone, Copy)]
+pub struct Pricing {
+    /// Total context window in tokens.
+    pub context: u64,
+    /// USD per million input tokens.
+    pub input: f64,
+    /// USD per million output tokens.
+    pub output: f64,
+    /// USD per million cached input tokens.
+    pub cache_read: f64,
+}
+
+pub const PRICING: &[(&str, Pricing)] = &[
+    (
+        "deepseek-v4.1-flash",
+        Pricing { context: 1_000_000, input: 0.15, output: 0.6, cache_read: 0.003 },
+    ),
+    (
+        "glm-5.3",
+        Pricing { context: 1_000_000, input: 1.4, output: 4.4, cache_read: 0.26 },
+    ),
+    (
+        "glm-5.4",
+        Pricing { context: 1_000_000, input: 1.4, output: 4.4, cache_read: 0.26 },
+    ),
+    (
+        "grok-4.7",
+        Pricing { context: 500_000, input: 2.0, output: 6.0, cache_read: 0.5 },
+    ),
+    (
+        "kimi-k3",
+        Pricing { context: 1_048_576, input: 3.0, output: 15.0, cache_read: 0.3 },
+    ),
+    (
+        "kimi-k3.1-pro",
+        Pricing { context: 1_048_576, input: 2.0, output: 10.0, cache_read: 0.2 },
+    ),
+    (
+        "gemini-4-argon",
+        Pricing { context: 1_048_576, input: 4.0, output: 20.0, cache_read: 0.2 },
+    ),
+    (
+        "gpt-5.6-luna",
+        Pricing { context: 1_050_000, input: 0.2, output: 1.2, cache_read: 0.02 },
+    ),
+    (
+        "gpt-6-luna",
+        Pricing { context: 1_050_000, input: 0.1, output: 0.5, cache_read: 0.01 },
+    ),
+    (
+        "minimax-m3",
+        Pricing { context: 1_000_000, input: 0.3, output: 1.2, cache_read: 0.06 },
+    ),
+    (
+        "qwen3.8-max",
+        Pricing { context: 1_000_000, input: 2.0, output: 6.0, cache_read: 0.25 },
+    ),
+    (
+        "qwen4-max",
+        Pricing { context: 1_000_000, input: 1.5, output: 4.5, cache_read: 0.075 },
+    ),
+    (
+        "step-5",
+        Pricing { context: 1_000_000, input: 1.0, output: 2.7, cache_read: 0.1 },
+    ),
+    (
+        "longcat-2.5",
+        Pricing { context: 1_000_000, input: 0.3, output: 1.2, cache_read: 0.006 },
+    ),
+];
+
+/// Pricing for a model, when dani knows what it costs.
+pub fn pricing(provider: ProviderId, id: &str) -> Option<Pricing> {
+    PRICING
+        .iter()
+        .find(|(model, _)| *model == id)
+        .map(|(_, pricing)| *pricing)
+        .filter(|_| provider == ProviderId::OpencodeGo)
+}
+
 pub fn models_for(provider: ProviderId) -> impl Iterator<Item = &'static ModelInfo> {
     MODELS
         .iter()

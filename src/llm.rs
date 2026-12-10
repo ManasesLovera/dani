@@ -10,7 +10,7 @@ use reqwest::blocking::{Client, Response};
 use serde_json::{Value, json};
 
 use crate::auth;
-use crate::catalog::ProviderId;
+use crate::catalog::{self, ProviderId};
 use crate::tools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,9 +85,13 @@ pub fn new_session_id() -> String {
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UsageUpdate {
     pub context_used_pct: Option<f32>,
+    /// Tokens the last reply occupied in the context window.
+    pub context_tokens: Option<u64>,
+    /// USD spent on the turn (and by extension the session).
+    pub cost_usd: Option<f64>,
     pub five_hour_used_pct: Option<f32>,
     pub five_hour_resets_at: Option<u64>,
     pub seven_day_used_pct: Option<f32>,
@@ -146,6 +150,7 @@ fn opencode_go(
         "parallel_tool_calls": false,
         "max_tokens": 8192,
         "stream": true,
+        "stream_options": {"include_usage": true},
     });
 
     let urls = [
@@ -165,7 +170,7 @@ fn opencode_go(
             .map_err(|err| format!("OpenCode Go request failed: {err}"))?;
 
         if response.status().is_success() {
-            return read_openai_sse(response, tx, cancel);
+            return read_openai_sse(response, &request.model, tx, cancel);
         }
 
         let status = response.status();
@@ -178,6 +183,67 @@ fn opencode_go(
     }
 
     Err(last_error)
+}
+
+/// Maps an OpenAI `usage` object onto a context share and a dollar cost.
+fn openai_usage(usage: &Value, model: &str) -> Option<UsageUpdate> {
+    // Paths resolve either as plain keys or nested JSON pointers.
+    let field = |path: &str| {
+        usage
+            .pointer(&format!("/{path}"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let cents = |path: &str| usage.pointer(&format!("/{path}")).and_then(Value::as_f64);
+
+    // Servers differ: OpenAI reports `prompt_tokens`, others add cache buckets,
+    // and OpenCode Go adds its own billing block.
+    let input = field("opencode/tokens/input")
+        .max(field("prompt_tokens"))
+        .max(field("input_tokens"));
+    let output = field("opencode/tokens/output")
+        .max(field("completion_tokens"))
+        .max(field("output_tokens"));
+    let cached = field("opencode/tokens/cache_read")
+        .max(field("cache_read_input_tokens"))
+        .max(field("cached_tokens"))
+        .max(field("prompt_tokens_details/cached_tokens"));
+
+    let total = field("total_tokens").max(input + output);
+    if total == 0 {
+        return None;
+    }
+
+    let pricing = catalog::pricing(ProviderId::OpencodeGo, model);
+    let context_used_pct = pricing
+        .filter(|pricing| pricing.context > 0)
+        .map(|pricing| (total as f64 / pricing.context as f64 * 100.0).clamp(0.0, 100.0) as f32);
+
+    // A Go subscription bills `cost: 0` and reports the equivalent list price
+    // separately; show that, so the figure still tracks usage.
+    let cost_usd = cents("cost")
+        .filter(|cost| *cost > 0.0)
+        .or_else(|| cents("total_cost").filter(|cost| *cost > 0.0))
+        .or_else(|| cents("opencode/list_cost"))
+        .or_else(|| {
+            let pricing = pricing?;
+            // `prompt_tokens` already includes the cached span; bill it at the
+            // cheaper cache rate and only the remainder at the input rate.
+            let billed_input = input.saturating_sub(cached);
+            Some(
+                (billed_input as f64 * pricing.input
+                    + cached as f64 * pricing.cache_read
+                    + output as f64 * pricing.output)
+                    / 1_000_000.0,
+            )
+        });
+
+    Some(UsageUpdate {
+        context_used_pct,
+        context_tokens: Some(total),
+        cost_usd,
+        ..Default::default()
+    })
 }
 
 fn openai_message(turn: &ChatTurn) -> Value {
@@ -216,11 +282,13 @@ struct ToolCallAcc {
 
 fn read_openai_sse(
     response: Response,
+    model: &str,
     tx: &Sender<LlmEvent>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let reader = BufReader::new(response);
     let mut calls: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
+    let mut usage: Option<Value> = None;
 
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
@@ -244,6 +312,12 @@ fn read_openai_sse(
 
         if let Some(error) = value.get("error") {
             return Err(error_message(error));
+        }
+
+        // OpenAI-compatible servers send the running totals under `usage`,
+        // either on every chunk or on the last one before `[DONE]`.
+        if let Some(reported) = value.get("usage").filter(|usage| !usage.is_null()) {
+            usage = Some(reported.clone());
         }
 
         if let Some(fragments) = value
@@ -273,6 +347,12 @@ fn read_openai_sse(
         {
             return Ok(());
         }
+    }
+
+    if let Some(reported) = usage
+        && let Some(update) = openai_usage(&reported, model)
+    {
+        let _ = tx.send(LlmEvent::Usage(update));
     }
 
     // One call per turn: the app runs it, then asks the model to continue.
@@ -347,7 +427,6 @@ fn parse_claude_event(
             let seven_day = windows.and_then(|windows| windows.get("seven_day"));
 
             let _ = tx.send(LlmEvent::Usage(UsageUpdate {
-                context_used_pct: None,
                 five_hour_used_pct: five_hour
                     .and_then(|window| window.get("utilization"))
                     .and_then(Value::as_f64)
@@ -359,6 +438,7 @@ fn parse_claude_event(
                     .and_then(|window| window.get("utilization"))
                     .and_then(Value::as_f64)
                     .map(|value| (value * 100.0) as f32),
+                ..Default::default()
             }));
         }
         Some("result") => {
@@ -375,9 +455,9 @@ fn parse_claude_event(
             if let Some(context_used_pct) = claude_context_used(value) {
                 let _ = tx.send(LlmEvent::Usage(UsageUpdate {
                     context_used_pct: Some(context_used_pct),
-                    five_hour_used_pct: None,
-                    five_hour_resets_at: None,
-                    seven_day_used_pct: None,
+                    context_tokens: claude_tokens(value).map(|(tokens, _)| tokens),
+                    cost_usd: value.get("total_cost_usd").and_then(Value::as_f64),
+                    ..Default::default()
                 }));
             }
 
@@ -598,14 +678,21 @@ fn build_prompt_with_history(request: &ChatRequest) -> String {
 }
 
 fn claude_context_used(value: &Value) -> Option<f32> {
-    let usage = value.get("modelUsage")?.as_object()?;
-    let entry = usage.values().next()?;
-
-    let window = entry.get("contextWindow").and_then(Value::as_u64)? as f32;
-    if window <= 0.0 {
+    let (tokens, window) = claude_tokens(value)?;
+    if window == 0 {
         return None;
     }
 
+    Some((tokens as f32 / window as f32 * 100.0).clamp(0.0, 100.0))
+}
+
+/// Tokens the reply occupied and the model's context window, from a
+/// Claude Code `result` event.
+fn claude_tokens(value: &Value) -> Option<(u64, u64)> {
+    let usage = value.get("modelUsage")?.as_object()?;
+    let entry = usage.values().next()?;
+
+    let window = entry.get("contextWindow").and_then(Value::as_u64)?;
     let tokens = [
         "inputTokens",
         "cacheReadInputTokens",
@@ -614,9 +701,9 @@ fn claude_context_used(value: &Value) -> Option<f32> {
     ]
     .iter()
     .filter_map(|key| entry.get(*key).and_then(Value::as_u64))
-    .sum::<u64>() as f32;
+    .sum::<u64>();
 
-    Some((tokens / window * 100.0).clamp(0.0, 100.0))
+    Some((tokens, window))
 }
 
 fn error_message(value: &Value) -> String {
@@ -642,6 +729,30 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_usage_maps_tokens_and_list_cost() {
+        let usage = serde_json::json!({
+            "prompt_tokens": 32,
+            "completion_tokens": 16,
+            "total_tokens": 48,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "cost": 0,
+            "opencode": {"list_cost": 0.0000144}
+        });
+
+        let update = openai_usage(&usage, "deepseek-v4.1-flash").unwrap();
+        assert_eq!(update.context_tokens, Some(48));
+        assert_eq!(update.cost_usd, Some(0.0000144));
+        // 48 of a 1M window rounds to zero percent; it is still reported.
+        assert!(update.context_used_pct.is_some());
+
+        // Without OpenCode's billing block the catalog price is used instead.
+        let plain = serde_json::json!({"prompt_tokens": 1_000_000, "completion_tokens": 0});
+        let update = openai_usage(&plain, "deepseek-v4.1-flash").unwrap();
+        assert_eq!(update.context_used_pct, Some(100.0));
+        assert!((update.cost_usd.unwrap() - 0.15).abs() < 1e-9);
+    }
 
     #[test]
     fn native_call_and_result_map_to_openai_messages() {

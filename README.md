@@ -19,6 +19,10 @@ picker:
   effort slider.
 
 Chat streams from the selected provider using the credentials already on disk.
+Assistant replies render as markdown (headings, lists, tables, code blocks) via
+`ratatui-markdown`. Links are underlined and open with Ctrl+click in terminals
+that support OSC 8 hyperlinks.
+
 Local `bash`, `read_file` and `write_file` tools are available, gated by the
 permission mode. Memory and MCP are the next steps.
 
@@ -53,12 +57,12 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `Ctrl+O` | Switch provider |
 | `PageUp` / `PageDown` | Scroll the transcript by a page |
 | `Up` / `Down` | Scroll the transcript by one line |
+| `Alt+W` / `Alt+S` | Scroll the transcript up / down (3 lines) |
+| Mouse wheel | Scroll the transcript (hold `Shift` to select text) |
 | `Home` / `End` | Jump to the top / bottom of the transcript |
 | `Shift+Tab` | Switch agent mode for the current provider |
 | `Ctrl+P` | Open the command palette |
 | `/model` | Open the current provider's model picker |
-| `Alt+W` / `Alt+S` | Scroll the transcript up / down (3 lines) |
-| Mouse wheel | Scroll the transcript (hold `Shift` to select text) |
 | `/model p/m` | Select a provider/model directly |
 | `/provider id` | Select a provider's default model |
 | `/mode` | Cycle the provider agent mode |
@@ -158,6 +162,12 @@ after a Claude response; other providers show the segments they can measure.
 
 The path currently defaults to `~/`; `dani .` will use the current directory
 later.
+
+The OpenCode Go footer mirrors the OpenCode TUI: context tokens and their share
+of the model's window next to the session's cost, e.g. `1.2K (12%) · $0.0031`.
+OpenCode Go runs on a subscription, so it reports `cost: 0` and the equivalent
+list price in `opencode.list_cost`; dani shows that price so the figure still
+tracks usage. Both reset with `/clear`.
 
 ## Config
 
