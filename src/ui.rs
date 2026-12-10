@@ -123,7 +123,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(Paragraph::new(status_line(app, theme)), chunks[4]);
 
     let mode_color = mode_color(app.provider, app.mode());
-    let mut mode_spans = vec![
+    let mode_spans = vec![
         Span::styled(format!("{} ", mode_glyph(app.mode())), Style::default().fg(mode_color)),
         Span::styled(
             mode_text(app),
@@ -138,12 +138,6 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled(" · ", Style::default().fg(theme.border)),
         Span::styled("ctrl+o provider", Style::default().fg(theme.muted)),
     ];
-    if let Some(label) = app.activity_label() {
-        mode_spans.push(Span::styled(
-            format!(" · {} {label}", app.spinner()),
-            Style::default().fg(mode_color),
-        ));
-    }
     frame.render_widget(Paragraph::new(Line::from(mode_spans)), chunks[5]);
 }
 
@@ -187,7 +181,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     let model = model_short(app);
     let mode_color = mode_color(app.provider, app.mode());
-    let mut status_spans = vec![
+    let status_spans = vec![
         Span::styled(
             capitalize(app.mode()),
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
@@ -201,12 +195,6 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled(" · ", Style::default().fg(theme.muted)),
         Span::styled(app.effort, Style::default().fg(theme.effort)),
     ];
-    if let Some(label) = app.activity_label() {
-        status_spans.push(Span::styled(
-            format!(" · {} {label}", app.spinner()),
-            Style::default().fg(mode_color),
-        ));
-    }
     frame.render_widget(Paragraph::new(Line::from(status_spans)), inner_chunks[3]);
 
     let path = Paragraph::new(Line::from(Span::styled(
@@ -285,7 +273,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     let model = model_short(app);
     let mode_color = mode_color(app.provider, app.mode());
-    let mut status_spans = vec![
+    let status_spans = vec![
         Span::styled(app.path.clone(), Style::default().fg(theme.path)),
         Span::styled(" | ", Style::default().fg(theme.border)),
         Span::styled(model, Style::default().fg(theme.accent)),
@@ -300,12 +288,6 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         ),
     ];
-    if let Some(label) = app.activity_label() {
-        status_spans.push(Span::styled(
-            format!(" · {} {label}", app.spinner()),
-            Style::default().fg(mode_color),
-        ));
-    }
     frame.render_widget(Paragraph::new(Line::from(status_spans)), chunks[4]);
 
     let hints = Paragraph::new(Line::from(vec![

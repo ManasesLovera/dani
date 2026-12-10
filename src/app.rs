@@ -773,16 +773,6 @@ impl App {
         self.streaming || self.running_tool.is_some()
     }
 
-    pub fn activity_label(&self) -> Option<&'static str> {
-        if self.running_tool.is_some() {
-            Some("running tool…")
-        } else if self.streaming {
-            Some("generating…")
-        } else {
-            None
-        }
-    }
-
     fn interrupt(&mut self) {
         if self.running_tool.take().is_some() {
             // The worker thread finishes on its own; its result is dropped.
