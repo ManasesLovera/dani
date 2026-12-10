@@ -8,8 +8,6 @@ use regex::Regex;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
-use crate::auth;
-
 const MAX_OUTPUT: usize = 20_000;
 
 #[derive(Debug, Clone)]
@@ -411,7 +409,7 @@ pub fn schemas() -> Value {
                 "replace_all": {"type": "boolean"},
             }),
             &["path", "old_string", "new_string"]),
-        tool("search_web", "Search the web with Exa.",
+        tool("search_web", "Search the web with Exa (no API key required).",
             json!({"query": {"type": "string"}, "num_results": {"type": "integer"}}),
             &["query"]),
         tool("fetch_web", "Fetch a web page and return it as markdown.",
@@ -734,11 +732,14 @@ fn run_fetch(url: &str) -> String {
 }
 
 fn run_search(query: &str, num_results: usize) -> String {
-    let Some(key) = auth::exa_key() else {
-        return "Error: Exa API key not found. Set EXA_API_KEY or write the key to ~/.config/dani/exa.key."
-            .to_string();
-    };
+    match std::env::var("EXA_API_KEY") {
+        Ok(key) if !key.trim().is_empty() => run_search_api(query, num_results, key.trim()),
+        _ => run_search_anonymous(query, num_results),
+    }
+}
 
+/// Search through the paid Exa API, used when `EXA_API_KEY` is set.
+fn run_search_api(query: &str, num_results: usize, key: &str) -> String {
     let client = match Client::builder().timeout(Duration::from_secs(30)).build() {
         Ok(client) => client,
         Err(err) => return format!("Error building HTTP client: {err}"),
@@ -753,7 +754,7 @@ fn run_search(query: &str, num_results: usize) -> String {
 
     let response = match client
         .post("https://api.exa.ai/search")
-        .header("x-api-key", &key)
+        .header("x-api-key", key)
         .header("content-type", "application/json")
         .json(&body)
         .send()
@@ -798,6 +799,81 @@ fn run_search(query: &str, num_results: usize) -> String {
     truncate(out)
 }
 
+/// Search through Exa's anonymous hosted MCP endpoint, used when no key is set.
+fn run_search_anonymous(query: &str, num_results: usize) -> String {
+    let client = match Client::builder().timeout(Duration::from_secs(30)).build() {
+        Ok(client) => client,
+        Err(err) => return format!("Error building HTTP client: {err}"),
+    };
+
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "web_search_exa",
+            "arguments": {
+                "query": query,
+                "numResults": num_results.max(1),
+            }
+        }
+    });
+
+    let response = match client
+        .post("https://mcp.exa.ai/mcp")
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+    {
+        Ok(response) => response,
+        Err(err) => return format!("Exa request failed: {err}"),
+    };
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response.text().unwrap_or_default();
+        return format!("Exa returned HTTP {status}: {}", snippet_text(&detail));
+    }
+
+    let raw = match response.text() {
+        Ok(raw) => raw,
+        Err(err) => return format!("Could not read Exa response: {err}"),
+    };
+
+    let Some(value) = parse_sse_json(&raw) else {
+        return format!("Invalid Exa response: {}", snippet_text(&raw));
+    };
+
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        return format!("Exa error: {message}");
+    }
+
+    let Some(content) = value
+        .get("result")
+        .and_then(|result| result.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return "Exa returned no results.".to_string();
+    };
+
+    let text = content
+        .iter()
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let text = text.trim();
+    if text.is_empty() {
+        return format!("No results for {query:?}.");
+    }
+
+    truncate(text.to_string())
+}
+
 fn result_snippet(value: &Value) -> Option<String> {
     let raw = value
         .get("text")
@@ -814,6 +890,34 @@ fn result_snippet(value: &Value) -> Option<String> {
 
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(collapsed.chars().take(600).collect())
+}
+
+/// Parse an MCP `text/event-stream` body (one or more `data:` lines) into JSON.
+/// Falls back to parsing the body directly when it is plain JSON.
+fn parse_sse_json(raw: &str) -> Option<Value> {
+    let mut joined = String::new();
+    let mut last = None;
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let chunk = rest.trim_start();
+        if chunk.is_empty() || chunk == "[DONE]" {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(chunk);
+        if let Ok(value) = serde_json::from_str::<Value>(chunk) {
+            last = Some(value);
+        }
+    }
+
+    serde_json::from_str(&joined)
+        .ok()
+        .or(last)
+        .or_else(|| serde_json::from_str(raw.trim()).ok())
 }
 
 fn snippet_text(text: &str) -> String {
@@ -1082,5 +1186,16 @@ mod tests {
         assert!(run_grep("(", Some(&root), None, false).starts_with("Invalid regex"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_sse_and_plain_json() {
+        let sse = "event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},\"id\":1}\n";
+        let value = parse_sse_json(sse).unwrap();
+        assert_eq!(value["result"]["content"][0]["text"], "hi");
+
+        let plain = "{\"result\":{\"content\":[]}}";
+        assert!(parse_sse_json(plain).is_some());
+        assert!(parse_sse_json("not json").is_none());
     }
 }

@@ -1100,7 +1100,7 @@ impl App {
              - read_file: {{\"path\": string}} read a file\n\
              - write_file: {{\"path\": string, \"content\": string}} write a file\n\
              - edit_file: {{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool}} replace text in a file (old_string must be unique unless replace_all is true)\n\
-             - search_web: {{\"query\": string, \"num_results\": number}} search the web with Exa\n\
+             - search_web: {{\"query\": string, \"num_results\": number}} search the web with Exa (works without a key)\n\
              - fetch_web: {{\"url\": string}} fetch a web page and return it as markdown\n\
              - glob: {{\"pattern\": string, \"path\": string?}} list files matching a glob like **/*.rs, newest first (respects .gitignore)\n\
              - grep: {{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?}} regex search of file contents, returns path:line: text (respects .gitignore)\n\

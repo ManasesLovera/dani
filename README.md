@@ -132,7 +132,8 @@ Which tools run without asking depends on the current permission mode:
 | `plan` | auto | blocked | blocked |
 
 `glob`, `grep`, `search_web` and `fetch_web` are read-only and run in every
-mode. `search_web` needs an Exa API key, read from `EXA_API_KEY` or `~/.config/dani/exa.key`.
+mode. `search_web` calls the Exa API when `EXA_API_KEY` is set and falls back to
+Exa's anonymous hosted endpoint otherwise.
 
 When a call needs approval, a "Permission required" panel appears; press
 `y`/`Enter` to approve or `n`/`Esc` to deny. Denials are returned to the model so
