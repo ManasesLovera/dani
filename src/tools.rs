@@ -125,12 +125,38 @@ pub fn decision(mode: &str, call: &ToolCall) -> ToolDecision {
     }
 }
 
-pub struct ParsedCall {
-    pub call: ToolCall,
-    /// Assistant text with the tool-call block removed.
-    pub text: String,
+/// One tool-call block from an assistant reply.
+pub struct Block {
+    pub name: String,
     /// Arguments exactly as the model supplied them.
     pub args: Value,
+    /// None when the name is unknown or the arguments are unusable.
+    pub call: Option<ToolCall>,
+}
+
+impl Block {
+    fn new(name: &str, args: Value) -> Self {
+        Block {
+            name: name.to_string(),
+            call: build_call(name, &args),
+            args,
+        }
+    }
+
+    fn unreadable() -> Self {
+        Block {
+            name: "invalid".to_string(),
+            args: json!({}),
+            call: None,
+        }
+    }
+}
+
+pub struct ParsedReply {
+    /// Assistant text with the tool-call blocks removed.
+    pub text: String,
+    /// In the order the model wrote them; never empty.
+    pub calls: Vec<Block>,
 }
 
 const SEP: &str = r"[|｜\s]*";
@@ -153,7 +179,7 @@ static DSML_PARAM: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Byte offset where a tool-call block starts, complete or still streaming.
 pub fn call_marker(text: &str) -> Option<usize> {
-    let tagged = text.find("<tool_call>");
+    let tagged = text.find(TAG_OPEN);
     let dsml = DSML_OPEN.find(text).map(|found| found.start());
     match (tagged, dsml) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -169,21 +195,72 @@ pub fn canonical_block(name: &str, args: &Value) -> String {
     )
 }
 
-pub fn parse(text: &str) -> Option<ParsedCall> {
-    parse_tagged(text).or_else(|| parse_dsml(text))
+/// Reads the run of tool calls starting at the first marker. Only calls that
+/// follow each other directly count, so a block quoted later in the reply, or
+/// after a made-up result, is never executed.
+pub fn parse(text: &str) -> Option<ParsedReply> {
+    let start = call_marker(text)?;
+    let mut calls = Vec::new();
+    let mut end = start;
+
+    loop {
+        let rest = &text[end..];
+        let next = rest.trim_start();
+        let offset = end + rest.len() - next.len();
+
+        if next.starts_with(TAG_OPEN) {
+            match tagged_block(next) {
+                Some((block, length)) => {
+                    calls.push(block);
+                    end = offset + length;
+                }
+                None if calls.is_empty() => return None,
+                // Cut off or malformed: report it and read nothing after it.
+                None => {
+                    calls.push(Block::unreadable());
+                    end = text.len();
+                    break;
+                }
+            }
+        } else if DSML_OPEN.find(next).is_some_and(|open| open.start() == 0) {
+            match dsml_group(next) {
+                Some((blocks, length)) => {
+                    calls.extend(blocks);
+                    end = offset + length;
+                }
+                None => break,
+            }
+        } else {
+            break;
+        }
+    }
+
+    if calls.is_empty() {
+        return None;
+    }
+
+    let mut prose = text.to_string();
+    prose.replace_range(start..end, "");
+
+    Some(ParsedReply {
+        text: prose.trim_end().to_string(),
+        calls,
+    })
 }
 
-fn parse_tagged(text: &str) -> Option<ParsedCall> {
-    const OPEN: &str = "<tool_call>";
-    const CLOSE: &str = "</tool_call>";
+const TAG_OPEN: &str = "<tool_call>";
+const TAG_CLOSE: &str = "</tool_call>";
 
-    let start = text.find(OPEN)?;
-    let inner_start = start + OPEN.len();
-    let rel_end = text[inner_start..].find(CLOSE)?;
-    let end = inner_start + rel_end;
-    let block_end = end + CLOSE.len();
+/// Reads one `<tool_call>` block at the start of `text`, returning its length.
+/// The JSON is read as a value, so a closing tag inside a string is harmless.
+fn tagged_block(text: &str) -> Option<(Block, usize)> {
+    let body = text.strip_prefix(TAG_OPEN)?;
+    let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
 
-    let value: Value = serde_json::from_str(text[inner_start..end].trim()).ok()?;
+    let tail = body[stream.byte_offset()..].trim_start();
+    let after = tail.strip_prefix(TAG_CLOSE)?;
+
     let name = value.get("name").and_then(Value::as_str)?;
     let args = value
         .get("arguments")
@@ -191,50 +268,50 @@ fn parse_tagged(text: &str) -> Option<ParsedCall> {
         .cloned()
         .unwrap_or(Value::Null);
 
-    finish(text, start, block_end, name, args)
+    Some((Block::new(name, args), text.len() - after.len()))
 }
 
 /// DeepSeek's native tool-call markup, which it sometimes emits as plain
-/// content instead of structured `tool_calls`.
-fn parse_dsml(text: &str) -> Option<ParsedCall> {
+/// content instead of structured `tool_calls`. One group may hold several calls.
+fn dsml_group(text: &str) -> Option<(Vec<Block>, usize)> {
     let open = DSML_OPEN.find(text)?;
-    let invoke = DSML_INVOKE.captures_at(text, open.end())?;
-    let invoke_all = invoke.get(0)?;
-    let name = invoke.get(1)?.as_str();
+    let mut blocks = Vec::new();
+    let mut end = open.end();
 
-    let invoke_close = DSML_INVOKE_CLOSE.find_at(text, invoke_all.end())?;
-    let block_end = match DSML_CLOSE.find_at(text, invoke_close.end()) {
-        Some(close) => close.end(),
-        None => invoke_close.end(),
-    };
-
-    let mut args = serde_json::Map::new();
-    for param in DSML_PARAM.captures_iter(&text[invoke_all.end()..invoke_close.start()]) {
-        let key = param.get(1)?.as_str().to_string();
-        let raw = param.get(3)?.as_str();
-        let is_string = param.get(2).is_none_or(|flag| flag.as_str() == "true");
-        let value = if is_string {
-            Value::String(raw.to_string())
-        } else {
-            serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string()))
+    while let Some(invoke) = DSML_INVOKE.captures_at(text, end) {
+        let all = invoke.get(0)?;
+        if !blocks.is_empty() && !text[end..all.start()].trim().is_empty() {
+            break;
+        }
+        let Some(close) = DSML_INVOKE_CLOSE.find_at(text, all.end()) else {
+            break;
         };
-        args.insert(key, value);
+
+        let mut args = serde_json::Map::new();
+        for param in DSML_PARAM.captures_iter(&text[all.end()..close.start()]) {
+            let key = param.get(1)?.as_str().to_string();
+            let raw = param.get(3)?.as_str();
+            let is_string = param.get(2).is_none_or(|flag| flag.as_str() == "true");
+            let value = if is_string {
+                Value::String(raw.to_string())
+            } else {
+                serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string()))
+            };
+            args.insert(key, value);
+        }
+
+        blocks.push(Block::new(invoke.get(1)?.as_str(), Value::Object(args)));
+        end = close.end();
     }
 
-    finish(text, open.start(), block_end, name, Value::Object(args))
-}
+    if blocks.is_empty() {
+        return None;
+    }
+    if let Some(close) = DSML_CLOSE.find_at(text, end) {
+        end = close.end();
+    }
 
-fn finish(text: &str, start: usize, end: usize, name: &str, args: Value) -> Option<ParsedCall> {
-    let call = build_call(name, &args)?;
-
-    let mut text = text.to_string();
-    text.replace_range(start..end, "");
-
-    Some(ParsedCall {
-        call,
-        text: text.trim_end().to_string(),
-        args,
-    })
+    Some((blocks, end))
 }
 
 fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
@@ -765,12 +842,76 @@ fn brief(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn first(parsed: ParsedReply) -> ToolCall {
+        parsed.calls.into_iter().next().unwrap().call.unwrap()
+    }
+
+    fn block(name: &str, args: Value) -> String {
+        canonical_block(name, &args)
+    }
+
+    #[test]
+    fn parses_consecutive_calls_in_order() {
+        let text = format!(
+            "Reading.\n{}\n{}",
+            block("read_file", json!({"path": "a"})),
+            block("read_file", json!({"path": "b"}))
+        );
+        let parsed = parse(&text).expect("parses");
+        assert_eq!(parsed.text, "Reading.");
+        let paths: Vec<_> = parsed.calls.iter().map(|b| b.args["path"].clone()).collect();
+        assert_eq!(paths, vec![json!("a"), json!("b")]);
+    }
+
+    #[test]
+    fn ignores_calls_separated_by_text() {
+        let text = format!(
+            "{}\nTool result: made up\n{}",
+            block("read_file", json!({"path": "a"})),
+            block("bash", json!({"command": "rm x"}))
+        );
+        assert_eq!(parse(&text).expect("parses").calls.len(), 1);
+    }
+
+    #[test]
+    fn closing_tag_inside_arguments_is_not_a_boundary() {
+        let content = "</tool_call>\n<tool_call>{\"name\":\"bash\"}";
+        let text = block("write_file", json!({"path": "a", "content": content}));
+        let parsed = parse(&text).expect("parses");
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].args["content"], content);
+    }
+
+    #[test]
+    fn unusable_calls_are_kept_so_each_gets_a_result() {
+        let text = format!(
+            "{}\n{}\n<tool_call>\n{{oops",
+            block("teleport", json!({})),
+            block("read_file", json!({"path": "a"}))
+        );
+        let usable: Vec<_> = parse(&text)
+            .expect("parses")
+            .calls
+            .iter()
+            .map(|b| b.call.is_some())
+            .collect();
+        assert_eq!(usable, vec![false, true, false]);
+    }
+
+    #[test]
+    fn parses_several_dsml_invokes() {
+        let text = "<|DSML|calls><|DSML|invoke name=\"read_file\"><|DSML|parameter name=\"path\">a</|DSML|parameter></|DSML|invoke>\n<|DSML|invoke name=\"read_file\"><|DSML|parameter name=\"path\">b</|DSML|parameter></|DSML|invoke></|DSML|calls>";
+        let parsed = parse(text).expect("parses");
+        assert_eq!(parsed.calls.len(), 2);
+        assert_eq!(parsed.text, "");
+    }
+
     #[test]
     fn parses_bash_call_and_strips_block() {
         let text = "Working on it.\n<tool_call>\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls -la\"}}\n</tool_call>";
         let parsed = parse(text).expect("parses");
         assert_eq!(parsed.text, "Working on it.");
-        match parsed.call {
+        match first(parsed) {
             ToolCall::Bash { command } => assert_eq!(command, "ls -la"),
             _ => panic!("expected bash"),
         }
@@ -781,7 +922,7 @@ mod tests {
         let text = "Let me look.\n<| DSML|  calls>\n<| DSML|  invoke name=\"bash\">\n<| DSML|  parameter name=\"command\" string=\"true\">cd ~/mlovera/dev/dani 2>/dev/null && pwd && ls -la</| DSML|  parameter>\n</| DSML|  invoke>\n</| DSML|  calls>";
         let parsed = parse(text).expect("parses");
         assert_eq!(parsed.text, "Let me look.");
-        match parsed.call {
+        match first(parsed) {
             ToolCall::Bash { command } => {
                 assert_eq!(command, "cd ~/mlovera/dev/dani 2>/dev/null && pwd && ls -la")
             }
@@ -793,7 +934,7 @@ mod tests {
     fn parses_fullwidth_dsml_and_typed_params() {
         let text = "<｜DSML｜function_calls><｜DSML｜invoke name=\"search_web\"><｜DSML｜parameter name=\"query\" string=\"true\">rust</｜DSML｜parameter><｜DSML｜parameter name=\"num_results\" string=\"false\">3</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
         let parsed = parse(text).expect("parses");
-        match parsed.call {
+        match first(parsed) {
             ToolCall::SearchWeb { query, num_results } => {
                 assert_eq!(query, "rust");
                 assert_eq!(num_results, 3);
@@ -836,7 +977,7 @@ mod tests {
     fn parses_search_call() {
         let text = "<tool_call>\n{\"name\":\"search_web\",\"arguments\":{\"query\":\"rust async\",\"num_results\":3}}\n</tool_call>";
         let parsed = parse(text).expect("parses");
-        match parsed.call {
+        match first(parsed) {
             ToolCall::SearchWeb {
                 query,
                 num_results,
@@ -852,7 +993,7 @@ mod tests {
     fn parses_fetch_call() {
         let text = "<tool_call>\n{\"name\":\"fetch_web\",\"arguments\":{\"url\":\"https://example.com\"}}\n</tool_call>";
         let parsed = parse(text).expect("parses");
-        match parsed.call {
+        match first(parsed) {
             ToolCall::FetchWeb { url } => assert_eq!(url, "https://example.com"),
             _ => panic!("expected fetch_web"),
         }
@@ -862,7 +1003,7 @@ mod tests {
     fn parses_edit_call() {
         let text = "<tool_call>\n{\"name\":\"edit_file\",\"arguments\":{\"path\":\"/tmp/x\",\"old_string\":\"a\",\"new_string\":\"b\"}}\n</tool_call>";
         let parsed = parse(text).expect("parses");
-        match parsed.call {
+        match first(parsed) {
             ToolCall::EditFile {
                 path,
                 old_string,
@@ -899,7 +1040,7 @@ mod tests {
     #[test]
     fn parses_glob_and_grep_calls() {
         let text = "<tool_call>\n{\"name\":\"glob\",\"arguments\":{\"pattern\":\"**/*.rs\"}}\n</tool_call>";
-        match parse(text).expect("parses").call {
+        match first(parse(text).expect("parses")) {
             ToolCall::Glob { pattern, path } => {
                 assert_eq!(pattern, "**/*.rs");
                 assert!(path.is_none());
@@ -908,7 +1049,7 @@ mod tests {
         }
 
         let text = "<tool_call>\n{\"name\":\"grep\",\"arguments\":{\"pattern\":\"fn \\\\w+\",\"glob\":\"*.rs\",\"ignore_case\":true}}\n</tool_call>";
-        match parse(text).expect("parses").call {
+        match first(parse(text).expect("parses")) {
             ToolCall::Grep {
                 glob, ignore_case, ..
             } => {

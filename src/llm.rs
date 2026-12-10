@@ -25,16 +25,22 @@ pub struct NativeCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
-    /// Assistant prose with the call block removed.
+}
+
+/// An assistant reply that ended in tool calls.
+#[derive(Debug, Clone)]
+pub struct NativeReply {
+    /// Assistant prose with the call blocks removed.
     pub prose: String,
+    pub calls: Vec<NativeCall>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ChatTurn {
     pub role: TurnRole,
     pub text: String,
-    /// Set on assistant turns that ended in a tool call.
-    pub native: Option<NativeCall>,
+    /// Set on assistant turns that ended in tool calls.
+    pub native: Option<NativeReply>,
     /// Set on tool-result turns: the id of the call being answered.
     pub tool_call_id: Option<String>,
 }
@@ -149,7 +155,7 @@ fn opencode_go(
         "model": request.model,
         "messages": messages,
         "tools": tools::schemas(),
-        "parallel_tool_calls": false,
+        "parallel_tool_calls": true,
         "max_tokens": 8192,
         "stream": true,
         "stream_options": {"include_usage": true},
@@ -254,16 +260,19 @@ fn openai_message(turn: &ChatTurn) -> Value {
         return json!({"role": "tool", "tool_call_id": id, "content": content});
     }
 
-    if let Some(call) = &turn.native {
-        return json!({
-            "role": "assistant",
-            "content": call.prose,
-            "tool_calls": [{
-                "id": call.id,
-                "type": "function",
-                "function": {"name": call.name, "arguments": call.arguments},
-            }],
-        });
+    if let Some(reply) = &turn.native {
+        let calls: Vec<Value> = reply
+            .calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                })
+            })
+            .collect();
+        return json!({"role": "assistant", "content": reply.prose, "tool_calls": calls});
     }
 
     json!({
@@ -364,8 +373,8 @@ fn read_openai_sse(
         let _ = tx.send(LlmEvent::Usage(update));
     }
 
-    // One call per turn: the app runs it, then asks the model to continue.
-    if let Some(call) = calls.into_values().find(|call| !call.name.is_empty()) {
+    // The app runs these in order, then asks the model to continue.
+    for call in calls.into_values().filter(|call| !call.name.is_empty()) {
         let _ = tx.send(LlmEvent::ToolCall {
             name: call.name,
             arguments: call.arguments,
@@ -768,11 +777,13 @@ mod tests {
         let call = ChatTurn {
             role: TurnRole::Assistant,
             text: "ignored".to_string(),
-            native: Some(NativeCall {
-                id: "call_3".to_string(),
-                name: "bash".to_string(),
-                arguments: "{\"command\":\"ls\"}".to_string(),
+            native: Some(NativeReply {
                 prose: "Looking.".to_string(),
+                calls: vec![NativeCall {
+                    id: "call_3".to_string(),
+                    name: "bash".to_string(),
+                    arguments: "{\"command\":\"ls\"}".to_string(),
+                }],
             }),
             tool_call_id: None,
         };

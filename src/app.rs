@@ -10,7 +10,9 @@ use ratatui::layout::Rect;
 use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
-use crate::llm::{self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, TurnRole};
+use crate::llm::{
+    self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, NativeReply, TurnRole,
+};
 use crate::theme;
 use crate::tools::{self, ToolCall};
 
@@ -131,6 +133,8 @@ pub struct App {
     pub stream_rx: Option<Receiver<LlmEvent>>,
     pub stream_cancel: Option<Arc<AtomicBool>>,
     pub pending_tool: Option<ToolCall>,
+    /// Calls from the current reply still waiting their turn, in order.
+    tool_queue: VecDeque<tools::Block>,
     pub running_tool: Option<ToolCall>,
     pub tool_rx: Option<Receiver<String>>,
     pub tool_round: u32,
@@ -224,6 +228,7 @@ impl App {
             stream_rx: None,
             stream_cancel: None,
             pending_tool: None,
+            tool_queue: VecDeque::new(),
             running_tool: None,
             tool_rx: None,
             tool_round: 0,
@@ -727,6 +732,7 @@ impl App {
 
         self.tool_round = 0;
         self.pending_tool = None;
+        self.tool_queue.clear();
         self.send_request();
     }
 
@@ -781,6 +787,7 @@ impl App {
         if self.running_tool.take().is_some() {
             // The worker thread finishes on its own; its result is dropped.
             self.tool_rx = None;
+            self.tool_queue.clear();
             self.push_tool_result("Interrupted.".to_string());
             return;
         }
@@ -820,7 +827,7 @@ impl App {
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 if let Some(call) = self.pending_tool.take() {
                     self.push_tool_result(format!("User denied {}.", call.name()));
-                    self.continue_after_tool();
+                    self.advance_tools();
                 }
             }
             _ => {}
@@ -853,7 +860,7 @@ impl App {
         self.tool_rx = None;
         self.running_tool = None;
         self.push_tool_result(result);
-        self.continue_after_tool();
+        self.advance_tools();
     }
 
     fn push_tool_result(&mut self, text: String) {
@@ -896,15 +903,33 @@ impl App {
             return;
         };
 
-        match tools::decision(self.mode(), &parsed.call) {
-            tools::ToolDecision::Allow => self.run_tool(parsed.call),
-            tools::ToolDecision::Confirm => self.pending_tool = Some(parsed.call),
-            tools::ToolDecision::Block => {
-                let name = parsed.call.name();
-                self.push_tool_result(format!("Tool {name} blocked by {} mode.", self.mode()));
-                self.continue_after_tool();
+        self.tool_queue = parsed.calls.into();
+        self.advance_tools();
+    }
+
+    /// Works through the queued calls until one has to run or be approved;
+    /// once none are left, the results go back to the model together.
+    fn advance_tools(&mut self) {
+        while let Some(block) = self.tool_queue.pop_front() {
+            let Some(call) = block.call else {
+                self.push_tool_result(
+                    "Could not read that tool call (bad name or arguments). Try again.".to_string(),
+                );
+                continue;
+            };
+            match tools::decision(self.mode(), &call) {
+                tools::ToolDecision::Allow => return self.run_tool(call),
+                tools::ToolDecision::Confirm => {
+                    self.pending_tool = Some(call);
+                    return;
+                }
+                tools::ToolDecision::Block => {
+                    let name = call.name();
+                    self.push_tool_result(format!("Tool {name} blocked by {} mode.", self.mode()));
+                }
             }
         }
+        self.continue_after_tool();
     }
 
     pub fn poll_llm(&mut self) {
@@ -988,12 +1013,13 @@ impl App {
 
     fn chat_history(&self) -> Vec<ChatTurn> {
         let mut turns = Vec::new();
-        let mut open_call: Option<String> = None;
+        // Ids of the latest reply's calls that have no result yet.
+        let mut open = VecDeque::new();
 
         for (index, message) in self.messages.iter().enumerate() {
             match message.role {
                 Role::User => {
-                    open_call = None;
+                    close_calls(&mut turns, &mut open);
                     turns.push(ChatTurn {
                         role: TurnRole::User,
                         text: message.text.clone(),
@@ -1002,13 +1028,23 @@ impl App {
                     });
                 }
                 Role::Assistant if !message.text.is_empty() => {
-                    let native = tools::parse(&message.text).map(|parsed| NativeCall {
-                        id: format!("call_{index}"),
-                        name: parsed.call.name().to_string(),
-                        arguments: parsed.args.to_string(),
+                    close_calls(&mut turns, &mut open);
+                    let native = tools::parse(&message.text).map(|parsed| NativeReply {
                         prose: parsed.text,
+                        calls: parsed
+                            .calls
+                            .into_iter()
+                            .enumerate()
+                            .map(|(nth, block)| NativeCall {
+                                id: format!("call_{index}_{nth}"),
+                                name: block.name,
+                                arguments: block.args.to_string(),
+                            })
+                            .collect(),
                     });
-                    open_call = native.as_ref().map(|call| call.id.clone());
+                    if let Some(reply) = &native {
+                        open.extend(reply.calls.iter().map(|call| call.id.clone()));
+                    }
                     turns.push(ChatTurn {
                         role: TurnRole::Assistant,
                         text: message.text.clone(),
@@ -1016,12 +1052,7 @@ impl App {
                         tool_call_id: None,
                     });
                 }
-                Role::Tool => turns.push(ChatTurn {
-                    role: TurnRole::User,
-                    text: format!("Tool result:\n{}", message.text),
-                    native: None,
-                    tool_call_id: open_call.take(),
-                }),
+                Role::Tool => turns.push(tool_turn(&message.text, open.pop_front())),
                 _ => {}
             }
         }
@@ -1051,13 +1082,16 @@ impl App {
         // the model needs no home-made protocol. The CLI providers do.
         if self.provider == ProviderId::OpencodeGo {
             return format!(
-                "{intro}Call one tool at a time and continue once you see its result.\n{outro}"
+                "{intro}Call independent tools together, such as several file reads. \
+                 Wait for the result when a call depends on it.\n{outro}"
             );
         }
 
         format!(
             "{intro}\
-             To call a tool, reply with exactly one block and nothing after it:\n\
+             To call tools, end your reply with one block per call and nothing after them. \
+             Put independent calls together, such as several file reads, and wait for \
+             the results when a call depends on them. Each block looks like this:\n\
              <tool_call>\n\
              {{\"name\": \"bash\", \"arguments\": {{\"command\": \"ls -la\"}}}}\n\
              </tool_call>\n\
@@ -1070,7 +1104,8 @@ impl App {
              - fetch_web: {{\"url\": string}} fetch a web page and return it as markdown\n\
              - glob: {{\"pattern\": string, \"path\": string?}} list files matching a glob like **/*.rs, newest first (respects .gitignore)\n\
              - grep: {{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?}} regex search of file contents, returns path:line: text (respects .gitignore)\n\
-             After a tool runs you receive a \"Tool result:\" message and should continue.\n{outro}"
+             After your tools run you receive one \"Tool result:\" message per call, \
+             in order, and should continue.\n{outro}"
         )
     }
 
@@ -1190,6 +1225,7 @@ impl App {
         self.tool_rx = None;
         self.running_tool = None;
         self.pending_tool = None;
+        self.tool_queue.clear();
         self.tool_round = 0;
         self.claude_inflight = false;
         self.claude_session = None;
@@ -1214,6 +1250,23 @@ impl App {
             role: Role::System,
             text,
         });
+    }
+}
+
+fn tool_turn(result: &str, id: Option<String>) -> ChatTurn {
+    ChatTurn {
+        role: TurnRole::User,
+        text: format!("Tool result:\n{result}"),
+        native: None,
+        tool_call_id: id,
+    }
+}
+
+/// Native function calling rejects a history with unanswered calls, which an
+/// interrupted reply or batch leaves behind.
+fn close_calls(turns: &mut Vec<ChatTurn>, open: &mut VecDeque<String>) {
+    while let Some(id) = open.pop_front() {
+        turns.push(tool_turn("Not run.", Some(id)));
     }
 }
 
@@ -1260,5 +1313,58 @@ mod slash_tests {
         assert!(names("/model gpt").is_empty());
         assert!(names("hello").is_empty());
         assert!(names("/zzz").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tool_batch_tests {
+    use super::*;
+
+    fn app_with_reply(text: &str) -> App {
+        let mut app = App::new();
+        app.messages.clear();
+        app.provider = ProviderId::Claude;
+        let manual = app.provider.modes().iter().position(|mode| *mode == "manual");
+        app.mode_index[app.provider.index()] = manual.unwrap();
+        app.messages.push(ChatMessage {
+            role: Role::Assistant,
+            text: text.to_string(),
+        });
+        app
+    }
+
+    fn two_commands() -> String {
+        ["one", "two"]
+            .map(|command| tools::canonical_block("bash", &serde_json::json!({"command": command})))
+            .join("\n")
+    }
+
+    #[test]
+    fn each_call_in_a_reply_is_approved_in_turn() {
+        let mut app = app_with_reply(&two_commands());
+        app.finish_response();
+        assert_eq!(app.pending_tool.as_ref().unwrap().summary(), "bash: one");
+
+        app.handle_tool_confirm_key(KeyEvent::from(KeyCode::Char('n')));
+        assert_eq!(app.pending_tool.as_ref().unwrap().summary(), "bash: two");
+        // Nothing goes back to the model until the whole batch is done.
+        assert!(!app.streaming);
+    }
+
+    #[test]
+    fn history_answers_every_call_even_after_an_interrupt() {
+        let mut app = app_with_reply(&two_commands());
+        app.push_tool_result("first".to_string());
+        app.messages.push(ChatMessage {
+            role: Role::User,
+            text: "stop".to_string(),
+        });
+
+        let turns = app.chat_history();
+        let calls = &turns[0].native.as_ref().unwrap().calls;
+        assert_eq!(turns[1].tool_call_id.as_ref(), Some(&calls[0].id));
+        assert_eq!(turns[2].tool_call_id.as_ref(), Some(&calls[1].id));
+        assert!(turns[2].text.ends_with("Not run."));
+        assert_eq!(turns[3].text, "stop");
     }
 }

@@ -382,7 +382,13 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
         .rev()
         .find(|message| message.role == Role::Assistant);
 
-    for message in &app.messages {
+    // Tool results already drawn under the call that produced them.
+    let mut drawn = std::collections::HashSet::new();
+
+    for (index, message) in app.messages.iter().enumerate() {
+        if drawn.contains(&index) {
+            continue;
+        }
         match message.role {
             Role::User => {
                 let mut first = true;
@@ -394,11 +400,11 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
             }
             Role::Assistant => {
                 let is_last = last_assistant.is_some_and(|last| std::ptr::eq(message, last));
-                let (prose, call, partial) = match tools::parse(&message.text) {
-                    Some(parsed) => (parsed.text, Some(parsed.call), false),
+                let (prose, calls, partial) = match tools::parse(&message.text) {
+                    Some(parsed) => (parsed.text, parsed.calls, false),
                     None => match tools::call_marker(&message.text) {
-                        Some(index) => (message.text[..index].trim_end().to_string(), None, true),
-                        None => (message.text.clone(), None, false),
+                        Some(at) => (message.text[..at].trim_end().to_string(), Vec::new(), true),
+                        None => (message.text.clone(), Vec::new(), false),
                     },
                 };
 
@@ -437,55 +443,50 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                     ]));
                 }
 
-                if let Some(call) = call {
-                    let running = is_last && app.running_tool.is_some();
-                    let (marker, marker_color) = if running {
-                        (app.spinner(), theme.quota)
-                    } else {
-                        ("⏺", theme.accent)
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("  {marker} "), Style::default().fg(marker_color)),
-                        Span::styled(
-                            call.summary(),
-                            Style::default()
-                                .fg(theme.fg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-                } else if partial {
-                    // A tool call that is still streaming (or malformed): never
-                    // show the raw markup, only that something is happening.
-                    let (marker, label) = if is_last && app.streaming {
-                        (app.spinner(), "preparing tool call…")
-                    } else {
-                        ("⚠", "unreadable tool call")
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("  {marker} "), Style::default().fg(theme.quota)),
-                        Span::styled(label, Style::default().fg(theme.muted)),
-                    ]));
+                let results: Vec<usize> = app
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .skip(index + 1)
+                    .take_while(|(_, next)| !matches!(next.role, Role::User | Role::Assistant))
+                    .filter(|(_, next)| next.role == Role::Tool)
+                    .map(|(at, _)| at)
+                    .collect();
+
+                for (nth, block) in calls.iter().enumerate() {
+                    match &block.call {
+                        Some(call) => {
+                            let running =
+                                is_last && app.running_tool.is_some() && nth == results.len();
+                            let (marker, marker_color) = if running {
+                                (app.spinner(), theme.quota)
+                            } else {
+                                ("⏺", theme.accent)
+                            };
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("  {marker} "),
+                                    Style::default().fg(marker_color),
+                                ),
+                                Span::styled(
+                                    call.summary(),
+                                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                                ),
+                            ]));
+                        }
+                        None => lines.push(unreadable_call_line(app, is_last, theme)),
+                    }
+                    if let Some(&at) = results.get(nth) {
+                        tool_result_lines(&mut lines, &app.messages[at].text, theme, width);
+                        drawn.insert(at);
+                    }
+                }
+
+                if partial {
+                    lines.push(unreadable_call_line(app, is_last, theme));
                 }
             }
-            Role::Tool => {
-                let total = message.text.lines().count();
-                for (index, text_line) in message.text.lines().take(TOOL_PREVIEW_LINES).enumerate() {
-                    let prefix = if index == 0 { "  ⎿ " } else { "    " };
-                    lines.push(Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(theme.muted)),
-                        Span::styled(
-                            clip(text_line, width.saturating_sub(6) as usize),
-                            Style::default().fg(theme.muted),
-                        ),
-                    ]));
-                }
-                if total > TOOL_PREVIEW_LINES {
-                    lines.push(Line::from(Span::styled(
-                        format!("    … +{} lines", total - TOOL_PREVIEW_LINES),
-                        Style::default().fg(theme.border),
-                    )));
-                }
-            }
+            Role::Tool => tool_result_lines(&mut lines, &message.text, theme, width),
             Role::System => {
                 for text_line in message.text.lines() {
                     lines.push(Line::from(Span::styled(
@@ -518,6 +519,40 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
     }
 
     (lines, links)
+}
+
+/// A tool call that is still streaming (or malformed): never show the raw
+/// markup, only that something is happening.
+fn unreadable_call_line(app: &App, is_last: bool, theme: Theme) -> Line<'static> {
+    let (marker, label) = if is_last && app.streaming {
+        (app.spinner(), "preparing tool call…")
+    } else {
+        ("⚠", "unreadable tool call")
+    };
+    Line::from(vec![
+        Span::styled(format!("  {marker} "), Style::default().fg(theme.quota)),
+        Span::styled(label, Style::default().fg(theme.muted)),
+    ])
+}
+
+fn tool_result_lines(lines: &mut Vec<Line<'static>>, text: &str, theme: Theme, width: u16) {
+    let total = text.lines().count();
+    for (index, text_line) in text.lines().take(TOOL_PREVIEW_LINES).enumerate() {
+        let prefix = if index == 0 { "  ⎿ " } else { "    " };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(theme.muted)),
+            Span::styled(
+                clip(text_line, width.saturating_sub(6) as usize),
+                Style::default().fg(theme.muted),
+            ),
+        ]));
+    }
+    if total > TOOL_PREVIEW_LINES {
+        lines.push(Line::from(Span::styled(
+            format!("    … +{} lines", total - TOOL_PREVIEW_LINES),
+            Style::default().fg(theme.border),
+        )));
+    }
 }
 
 fn user_message_line(
