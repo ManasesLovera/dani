@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -109,6 +110,8 @@ pub struct App {
     pub screen: Screen,
     pub should_quit: bool,
     pub input: String,
+    /// Prompts waiting for the current turn to finish, oldest first.
+    pub queue: VecDeque<String>,
     pub input_area: Rect,
     pub slash_selected: usize,
     pub messages: Vec<ChatMessage>,
@@ -199,6 +202,7 @@ impl App {
             screen: Screen::Splash,
             should_quit: false,
             input: String::new(),
+            queue: VecDeque::new(),
             input_area: Rect::default(),
             slash_selected: 0,
             messages,
@@ -359,11 +363,7 @@ impl App {
                         self.input.clear();
                     }
                 }
-                KeyCode::Enter
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-                {
+                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     self.input.push('\n');
                 }
                 KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -697,14 +697,29 @@ impl App {
             return;
         }
 
-        if self.busy() {
-            self.system("dani is still working. Wait for it to finish or press esc.".to_string());
+        if self.busy() || !self.queue.is_empty() {
+            self.queue.push_back(text);
             return;
         }
 
+        self.send_prompt(text);
+    }
+
+    /// Sends the oldest queued prompt once the current turn is over.
+    pub fn poll_queue(&mut self) {
+        if self.busy() || self.pending_tool.is_some() {
+            return;
+        }
+        if let Some(text) = self.queue.pop_front() {
+            self.scroll = 0;
+            self.send_prompt(text);
+        }
+    }
+
+    fn send_prompt(&mut self, text: String) {
         self.messages.push(ChatMessage {
             role: Role::User,
-            text: text.clone(),
+            text,
         });
 
         self.tool_round = 0;
@@ -801,6 +816,8 @@ impl App {
 
     fn handle_tool_confirm_key(&mut self, key: KeyEvent) {
         match key.code {
+            // Modified Enter means "newline" or "queue", never "approve".
+            KeyCode::Enter if !key.modifiers.is_empty() => {}
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 if let Some(call) = self.pending_tool.take() {
                     self.run_tool(call);
@@ -1183,6 +1200,7 @@ impl App {
         self.claude_inflight = false;
         self.claude_session = None;
         self.messages.clear();
+        self.queue.clear();
         self.scroll = 0;
         self.context_used_pct = None;
         self.context_tokens = None;
@@ -1191,7 +1209,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /model, /mode, /effort, /theme, /clear, /commands, /help, /quit, /exit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /theme, /clear, /commands, /help, /quit, /exit. Keys: Alt+Enter queue, Shift+Enter newline, Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
                 .to_string(),
         );
     }

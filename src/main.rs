@@ -141,6 +141,7 @@ fn run(
 
         app.poll_llm();
         app.poll_tool();
+        app.poll_queue();
         app.tick = app.tick.wrapping_add(1);
 
         if app.should_quit {

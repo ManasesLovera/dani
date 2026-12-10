@@ -83,17 +83,23 @@ fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
 }
 
 fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
-    let chunks = Layout::vertical([
+    let queued = queue_lines(app, theme, frame.area().width);
+    let [transcript, _gap, queue, rest @ ..] = Layout::vertical([
         Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(queued.len() as u16),
         Constraint::Length(1),
         Constraint::Length(input_height(app)),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
-    .split(frame.area());
+    .areas::<8>(frame.area());
+    // Indices below: 1 effort hint, 2 input, 3 rule, 4 and 5 footer.
+    let chunks = [transcript, rest[0], rest[1], rest[2], rest[3], rest[4]];
 
     draw_transcript(frame, app, chunks[0], theme);
+    frame.render_widget(Paragraph::new(queued), queue);
 
     let hint = Paragraph::new(Line::from(vec![
         Span::styled("◐ ", Style::default().fg(theme.effort)),
@@ -142,16 +148,21 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 }
 
 fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
-    let chunks = Layout::vertical([
+    let queued = queue_lines(app, theme, frame.area().width);
+    let [transcript, gap, queue, _queue_gap, panel, path_row, footer] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
+        Constraint::Length(queued.len() as u16),
+        Constraint::Length(u16::from(!queued.is_empty())),
         Constraint::Length(3 + input_height(app)),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
-    .split(frame.area());
+    .areas(frame.area());
+    let chunks = [transcript, gap, panel, path_row, footer];
 
     draw_transcript(frame, app, chunks[0], theme);
+    frame.render_widget(Paragraph::new(queued), queue);
 
     let block = Block::default()
         .borders(Borders::LEFT)
@@ -233,17 +244,23 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 }
 
 fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
-    let chunks = Layout::vertical([
+    let queued = queue_lines(app, theme, frame.area().width);
+    let [transcript, _gap, queue, rest @ ..] = Layout::vertical([
         Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(queued.len() as u16),
         Constraint::Length(1),
         Constraint::Length(input_height(app)),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
-    .split(frame.area());
+    .areas::<8>(frame.area());
+    // Indices below: 1 effort hint, 2 input, 3 rule, 4 and 5 footer.
+    let chunks = [transcript, rest[0], rest[1], rest[2], rest[3], rest[4]];
 
     draw_transcript(frame, app, chunks[0], theme);
+    frame.render_widget(Paragraph::new(queued), queue);
 
     let hint = Paragraph::new(Line::from(vec![
         Span::styled("◐ ", Style::default().fg(theme.effort)),
@@ -304,7 +321,18 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
 fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
     let (lines, links) = transcript_lines(app, theme, area.width);
-    let max_scroll = lines.len().saturating_sub(area.height as usize) as u16;
+    // Scrolling counts screen rows, and a long line wraps into several. Count
+    // them the way the paragraph wraps, or the newest lines end up off screen.
+    let mut row_of = Vec::with_capacity(lines.len());
+    let mut rows = 0usize;
+    for line in &lines {
+        row_of.push(rows);
+        rows += Paragraph::new(line.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(area.width);
+    }
+
+    let max_scroll = rows.saturating_sub(area.height as usize) as u16;
     app.scroll = app.scroll.min(max_scroll);
     let scroll = max_scroll - app.scroll;
 
@@ -316,12 +344,40 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
     let visible: Vec<(u16, u16, u16, &str)> = links
         .iter()
         .filter_map(|link| {
-            let row = link.line.checked_sub(scroll as usize)?;
+            let row = row_of.get(link.line)?.checked_sub(scroll as usize)?;
             (row < area.height as usize)
                 .then(|| (area.y + row as u16, link.start, link.end, link.url.as_str()))
         })
         .collect();
     markdown::apply_links(frame.buffer_mut(), area, &visible);
+}
+
+const MAX_QUEUE_LINES: usize = 5;
+
+/// One row per queued prompt, drawn above the input.
+fn queue_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
+    let room = (width as usize).saturating_sub(11);
+    let mut lines: Vec<Line<'static>> = app
+        .queue
+        .iter()
+        .take(MAX_QUEUE_LINES)
+        .map(|text| {
+            Line::from(vec![
+                Span::styled("  queued ", Style::default().fg(theme.accent)),
+                Span::styled(
+                    clip(&text.replace('\n', " "), room),
+                    Style::default().fg(theme.muted),
+                ),
+            ])
+        })
+        .collect();
+    if app.queue.len() > MAX_QUEUE_LINES {
+        lines.push(Line::from(Span::styled(
+            format!("  … +{} more", app.queue.len() - MAX_QUEUE_LINES),
+            Style::default().fg(theme.muted),
+        )));
+    }
+    lines
 }
 
 const TOOL_PREVIEW_LINES: usize = 3;
@@ -1390,5 +1446,49 @@ mod footer_tests {
         assert_eq!(format_money(0.0031), "$0.0031");
         assert_eq!(format_money(0.25), "$0.250");
         assert_eq!(format_money(1.5), "$1.50");
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::app::ChatMessage;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn screen(app: &mut App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..20)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn newest_prompt_and_queue_are_visible_in_every_layout() {
+        for provider in ProviderId::ALL {
+            let mut app = App::new();
+            app.screen = Screen::Chat;
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            app.messages = vec![
+                ChatMessage {
+                    role: Role::System,
+                    text: "long wrapping text ".repeat(60),
+                },
+                ChatMessage {
+                    role: Role::User,
+                    text: "newest prompt".into(),
+                },
+            ];
+            app.queue.push_back("second\nthing".into());
+
+            let rows = screen(&mut app);
+            let find = |needle: &str| rows.iter().position(|row| row.contains(needle));
+            let prompt = find("newest prompt").expect("prompt visible");
+            let queued = find("queued second thing").expect("queue visible");
+            assert!(queued > prompt + 1, "{rows:#?}");
+        }
     }
 }
