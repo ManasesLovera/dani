@@ -343,11 +343,11 @@ fn queue_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
         .queue
         .iter()
         .take(MAX_QUEUE_LINES)
-        .map(|text| {
+        .map(|prompt| {
             Line::from(vec![
                 Span::styled("  queued ", Style::default().fg(theme.accent)),
                 Span::styled(
-                    clip(&text.replace('\n', " "), room),
+                    clip(&prompt.text.replace('\n', " "), room),
                     Style::default().fg(theme.muted),
                 ),
             ])
@@ -1469,7 +1469,7 @@ mod footer_tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
-    use crate::app::ChatMessage;
+    use crate::app::{ChatMessage, QueuedPrompt};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1493,13 +1493,20 @@ mod layout_tests {
                 ChatMessage {
                     role: Role::System,
                     text: "long wrapping text ".repeat(60),
+                    at: None,
+                    by: None,
                 },
                 ChatMessage {
                     role: Role::User,
                     text: "newest prompt".into(),
+                    at: None,
+                    by: None,
                 },
             ];
-            app.queue.push_back("second\nthing".into());
+            app.queue.push_back(QueuedPrompt {
+                text: "second\nthing".into(),
+                at: "2026-12-10 09:35:12 -03:00".into(),
+            });
 
             let rows = screen(&mut app);
             let find = |needle: &str| rows.iter().position(|row| row.contains(needle));

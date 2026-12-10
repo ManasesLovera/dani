@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use jiff::ZonedDateTime;
 use ratatui::layout::Rect;
 
 use crate::auth::{self, AuthStatus};
@@ -33,6 +34,25 @@ pub enum Role {
 pub struct ChatMessage {
     pub role: Role,
     pub text: String,
+    /// Internal-only: when the human typed this message, or when an assistant
+    /// reply finished generating. Never shown in the transcript.
+    pub at: Option<String>,
+    /// Internal-only: provider/model that authored an assistant turn. Never
+    /// shown in the transcript.
+    pub by: Option<String>,
+}
+
+/// A prompt typed before the current turn finished, with the time it was typed.
+pub struct QueuedPrompt {
+    pub text: String,
+    pub at: String,
+}
+
+/// The local date/time with its UTC offset, used for internal message tags.
+pub fn timestamp() -> String {
+    ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H:%M:%S %:z")
+        .to_string()
 }
 
 pub struct Picker {
@@ -113,7 +133,7 @@ pub struct App {
     pub should_quit: bool,
     pub input: String,
     /// Prompts waiting for the current turn to finish, oldest first.
-    pub queue: VecDeque<String>,
+    pub queue: VecDeque<QueuedPrompt>,
     pub input_area: Rect,
     pub slash_selected: usize,
     pub messages: Vec<ChatMessage>,
@@ -180,11 +200,15 @@ impl App {
             ChatMessage {
                 role: Role::System,
                 text: "Chat is live. Streaming responses come from the selected provider.".into(),
+                at: None,
+                by: None,
             },
             ChatMessage {
                 role: Role::Assistant,
                 text: "Type a message. /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
                     .into(),
+                at: None,
+                by: None,
             },
         ];
 
@@ -192,6 +216,8 @@ impl App {
             messages.push(ChatMessage {
                 role: Role::System,
                 text: "Ignoring unknown provider in config.toml.".into(),
+                at: None,
+                by: None,
             });
         }
 
@@ -201,6 +227,8 @@ impl App {
             messages.push(ChatMessage {
                 role: Role::System,
                 text: "Ignoring unknown model in config.toml.".into(),
+                at: None,
+                by: None,
             });
         }
 
@@ -706,11 +734,14 @@ impl App {
         }
 
         if self.busy() || !self.queue.is_empty() {
-            self.queue.push_back(text);
+            self.queue.push_back(QueuedPrompt {
+                text,
+                at: timestamp(),
+            });
             return;
         }
 
-        self.send_prompt(text);
+        self.send_prompt(text, timestamp());
     }
 
     /// Sends the oldest queued prompt once the current turn is over.
@@ -718,16 +749,18 @@ impl App {
         if self.busy() || self.pending_tool.is_some() {
             return;
         }
-        if let Some(text) = self.queue.pop_front() {
+        if let Some(prompt) = self.queue.pop_front() {
             self.scroll = 0;
-            self.send_prompt(text);
+            self.send_prompt(prompt.text, prompt.at);
         }
     }
 
-    fn send_prompt(&mut self, text: String) {
+    fn send_prompt(&mut self, text: String, at: String) {
         self.messages.push(ChatMessage {
             role: Role::User,
             text,
+            at: Some(at),
+            by: None,
         });
 
         self.tool_round = 0;
@@ -773,6 +806,8 @@ impl App {
         self.messages.push(ChatMessage {
             role: Role::Assistant,
             text: String::new(),
+            at: None,
+            by: Some(format!("{} ({})", self.provider.label(), self.model)),
         });
 
         thread::spawn(move || llm::run(request, tx, worker_cancel));
@@ -812,6 +847,7 @@ impl App {
             } else {
                 message.text.push_str("\n\nInterrupted.");
             }
+            message.at.get_or_insert_with(timestamp);
         }
     }
 
@@ -867,6 +903,8 @@ impl App {
         self.messages.push(ChatMessage {
             role: Role::Tool,
             text,
+            at: Some(timestamp()),
+            by: None,
         });
     }
 
@@ -1013,8 +1051,9 @@ impl App {
 
     fn chat_history(&self) -> Vec<ChatTurn> {
         let mut turns = Vec::new();
-        // Ids of the latest reply's calls that have no result yet.
-        let mut open = VecDeque::new();
+        // Calls of the latest reply that have no result yet, with the model
+        // that made each call.
+        let mut open: VecDeque<(String, Option<String>)> = VecDeque::new();
 
         for (index, message) in self.messages.iter().enumerate() {
             match message.role {
@@ -1025,6 +1064,8 @@ impl App {
                         text: message.text.clone(),
                         native: None,
                         tool_call_id: None,
+                        at: message.at.clone(),
+                        by: None,
                     });
                 }
                 Role::Assistant if !message.text.is_empty() => {
@@ -1043,16 +1084,33 @@ impl App {
                             .collect(),
                     });
                     if let Some(reply) = &native {
-                        open.extend(reply.calls.iter().map(|call| call.id.clone()));
+                        open.extend(
+                            reply
+                                .calls
+                                .iter()
+                                .map(|call| (call.id.clone(), message.by.clone())),
+                        );
                     }
                     turns.push(ChatTurn {
                         role: TurnRole::Assistant,
                         text: message.text.clone(),
                         native,
                         tool_call_id: None,
+                        at: message.at.clone(),
+                        by: message.by.clone(),
                     });
                 }
-                Role::Tool => turns.push(tool_turn(&message.text, open.pop_front())),
+                Role::Tool => {
+                    let (id, by) = open
+                        .pop_front()
+                        .map_or((None, None), |(id, by)| (Some(id), by));
+                    turns.push(tool_turn(
+                        &message.text,
+                        id,
+                        by,
+                        message.at.clone(),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1070,6 +1128,19 @@ impl App {
             self.provider.label(),
             self.model,
         );
+        let context = format!(
+            "This is a multi-provider harness: the conversation can mix replies from \
+             different models and providers (OpenCode Go, Claude, Antigravity), and you \
+             may be answering a conversation another model started or continued.\n\
+             Every message sent to you carries an internal tag in square brackets. User \
+             turns are tagged with the local time the human typed them; assistant turns \
+             with the provider/model that generated them and the time its reply finished; \
+             tool results with the model that requested the call and when it returned. \
+             Use these tags for provenance and timing, but never repeat or mention them \
+             to the user unless the user explicitly asks.\n\
+             Current local time: {}.\n",
+            timestamp()
+        );
         let outro = format!(
             "Stay strictly within the user's request: do exactly what was asked and \
              nothing more. Do not run builds, tests or commands, or reformat code, \
@@ -1082,13 +1153,13 @@ impl App {
         // the model needs no home-made protocol. The CLI providers do.
         if self.provider == ProviderId::OpencodeGo {
             return format!(
-                "{intro}Call independent tools together, such as several file reads. \
+                "{intro}{context}Call independent tools together, such as several file reads. \
                  Wait for the result when a call depends on it.\n{outro}"
             );
         }
 
         format!(
-            "{intro}\
+            "{intro}{context}\
              To call tools, end your reply with one block per call and nothing after them. \
              Put independent calls together, such as several file reads, and wait for \
              the results when a call depends on them. Each block looks like this:\n\
@@ -1141,9 +1212,11 @@ impl App {
             .iter_mut()
             .rev()
             .find(|message| message.role == Role::Assistant)
-            && message.text.is_empty()
         {
-            message.text = "No response text was returned.".to_string();
+            message.at.get_or_insert_with(timestamp);
+            if message.text.is_empty() {
+                message.text = "No response text was returned.".to_string();
+            }
         }
     }
 
@@ -1249,24 +1322,36 @@ impl App {
         self.messages.push(ChatMessage {
             role: Role::System,
             text,
+            at: None,
+            by: None,
         });
     }
 }
 
-fn tool_turn(result: &str, id: Option<String>) -> ChatTurn {
+fn tool_turn(
+    result: &str,
+    id: Option<String>,
+    by: Option<String>,
+    at: Option<String>,
+) -> ChatTurn {
     ChatTurn {
         role: TurnRole::User,
         text: format!("Tool result:\n{result}"),
         native: None,
         tool_call_id: id,
+        at,
+        by,
     }
 }
 
 /// Native function calling rejects a history with unanswered calls, which an
 /// interrupted reply or batch leaves behind.
-fn close_calls(turns: &mut Vec<ChatTurn>, open: &mut VecDeque<String>) {
-    while let Some(id) = open.pop_front() {
-        turns.push(tool_turn("Not run.", Some(id)));
+fn close_calls(
+    turns: &mut Vec<ChatTurn>,
+    open: &mut VecDeque<(String, Option<String>)>,
+) {
+    while let Some((id, by)) = open.pop_front() {
+        turns.push(tool_turn("Not run.", Some(id), by, None));
     }
 }
 
@@ -1329,6 +1414,8 @@ mod tool_batch_tests {
         app.messages.push(ChatMessage {
             role: Role::Assistant,
             text: text.to_string(),
+            at: None,
+            by: Some("Claude (claude-sonnet-5-5)".to_string()),
         });
         app
     }
@@ -1358,6 +1445,8 @@ mod tool_batch_tests {
         app.messages.push(ChatMessage {
             role: Role::User,
             text: "stop".to_string(),
+            at: Some(timestamp()),
+            by: None,
         });
 
         let turns = app.chat_history();

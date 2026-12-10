@@ -43,6 +43,12 @@ pub struct ChatTurn {
     pub native: Option<NativeReply>,
     /// Set on tool-result turns: the id of the call being answered.
     pub tool_call_id: Option<String>,
+    /// Internal-only: when the human typed this message, or when an assistant
+    /// reply finished generating. Never rendered in the transcript.
+    pub at: Option<String>,
+    /// Internal-only: the provider/model that authored this turn. Never
+    /// rendered in the transcript.
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,10 +260,60 @@ fn openai_usage(usage: &Value, model: &str) -> Option<UsageUpdate> {
     })
 }
 
+/// Internal provenance tag prepended to a turn when it is sent to a model.
+/// It records which model authored the turn and when, so a model in this
+/// multi-provider harness can reason about who said what and when. The tag is
+/// never shown to the human.
+fn turn_meta(turn: &ChatTurn) -> String {
+    let at = turn.at.as_deref();
+    match turn.role {
+        TurnRole::User if turn.tool_call_id.is_some() => {
+            match (turn.by.as_deref(), at) {
+                (Some(by), Some(at)) => format!("[{by} tool result · {at}]"),
+                (Some(by), None) => format!("[{by} tool result]"),
+                (None, Some(at)) => format!("[tool result · {at}]"),
+                (None, None) => String::new(),
+            }
+        }
+        TurnRole::User => match at {
+            Some(at) => format!("[user · {at}]"),
+            None => String::new(),
+        },
+        TurnRole::Assistant => {
+            let mut bits = Vec::new();
+            if let Some(by) = &turn.by {
+                bits.push(format!("by {by}"));
+            }
+            if let Some(at) = at {
+                bits.push(format!("at {at}"));
+            }
+            if bits.is_empty() {
+                String::new()
+            } else {
+                format!("[assistant {}]", bits.join(" "))
+            }
+        }
+    }
+}
+
+/// Prefixes `body` with the turn's provenance tag when it has any.
+fn with_meta(turn: &ChatTurn, body: &str) -> String {
+    let meta = turn_meta(turn);
+    if meta.is_empty() {
+        body.to_string()
+    } else {
+        format!("{meta}\n{body}")
+    }
+}
+
 fn openai_message(turn: &ChatTurn) -> Value {
     if let Some(id) = &turn.tool_call_id {
         let content = turn.text.strip_prefix("Tool result:\n").unwrap_or(&turn.text);
-        return json!({"role": "tool", "tool_call_id": id, "content": content});
+        return json!({
+            "role": "tool",
+            "tool_call_id": id,
+            "content": with_meta(turn, content),
+        });
     }
 
     if let Some(reply) = &turn.native {
@@ -272,7 +328,11 @@ fn openai_message(turn: &ChatTurn) -> Value {
                 })
             })
             .collect();
-        return json!({"role": "assistant", "content": reply.prose, "tool_calls": calls});
+        return json!({
+            "role": "assistant",
+            "content": with_meta(turn, &reply.prose),
+            "tool_calls": calls,
+        });
     }
 
     json!({
@@ -280,7 +340,7 @@ fn openai_message(turn: &ChatTurn) -> Value {
             TurnRole::User => "user",
             TurnRole::Assistant => "assistant",
         },
-        "content": turn.text,
+        "content": with_meta(turn, &turn.text),
     })
 }
 
@@ -624,6 +684,27 @@ fn run_json_stream(
     Ok(())
 }
 
+/// Appends one turn to a plain-text prompt, tagging it with its internal
+/// provenance/time metadata when present.
+fn push_turn(prompt: &mut String, turn: &ChatTurn) {
+    prompt.push_str(if turn.tool_call_id.is_some() {
+        "Tool"
+    } else {
+        match turn.role {
+            TurnRole::User => "User",
+            TurnRole::Assistant => "Assistant",
+        }
+    });
+    let meta = turn_meta(turn);
+    if !meta.is_empty() {
+        prompt.push(' ');
+        prompt.push_str(&meta);
+    }
+    prompt.push_str(": ");
+    prompt.push_str(&turn.text);
+    prompt.push('\n');
+}
+
 /// Prompt for a Claude Code session. A resumed session already holds the
 /// earlier turns (and Anthropic's cache of them), so only new turns are sent.
 fn build_claude_prompt(turns: &[ChatTurn], session: &ClaudeResume) -> String {
@@ -633,7 +714,7 @@ fn build_claude_prompt(turns: &[ChatTurn], session: &ClaudeResume) -> String {
     if let [only] = new
         && only.role == TurnRole::User
     {
-        return only.text.clone();
+        return with_meta(only, &only.text);
     }
 
     let mut prompt = String::new();
@@ -645,12 +726,7 @@ fn build_claude_prompt(turns: &[ChatTurn], session: &ClaudeResume) -> String {
         prompt.push_str("Conversation:\n");
     }
     for turn in new {
-        prompt.push_str(match turn.role {
-            TurnRole::User => "User: ",
-            TurnRole::Assistant => "Assistant: ",
-        });
-        prompt.push_str(&turn.text);
-        prompt.push('\n');
+        push_turn(&mut prompt, turn);
     }
     if !session.resume {
         prompt.push_str("Assistant:");
@@ -664,12 +740,7 @@ fn build_prompt(request: &ChatRequest) -> String {
     prompt.push_str("\n\nConversation:\n");
 
     for turn in &request.messages {
-        prompt.push_str(match turn.role {
-            TurnRole::User => "User: ",
-            TurnRole::Assistant => "Assistant: ",
-        });
-        prompt.push_str(&turn.text);
-        prompt.push('\n');
+        push_turn(&mut prompt, turn);
     }
 
     prompt.push_str("Assistant:");
@@ -683,12 +754,7 @@ fn build_prompt_with_history(request: &ChatRequest) -> String {
     prompt.push_str("\n\nConversation:\n");
 
     for turn in &request.messages {
-        prompt.push_str(match turn.role {
-            TurnRole::User => "User: ",
-            TurnRole::Assistant => "Assistant: ",
-        });
-        prompt.push_str(&turn.text);
-        prompt.push('\n');
+        push_turn(&mut prompt, turn);
     }
 
     prompt.push_str("Respond as the assistant:");
@@ -773,6 +839,44 @@ mod tests {
     }
 
     #[test]
+    fn provenance_and_time_tags_are_injected_for_models_only() {
+        let user = ChatTurn {
+            role: TurnRole::User,
+            text: "hi".to_string(),
+            native: None,
+            tool_call_id: None,
+            at: Some("2026-12-10 09:35:12 -03:00".to_string()),
+            by: None,
+        };
+        let value = openai_message(&user);
+        assert_eq!(
+            value["content"],
+            "[user · 2026-12-10 09:35:12 -03:00]\nhi"
+        );
+
+        let assistant = ChatTurn {
+            role: TurnRole::Assistant,
+            text: "hello".to_string(),
+            native: None,
+            tool_call_id: None,
+            at: Some("2026-12-10 09:36:00 -03:00".to_string()),
+            by: Some("Claude (claude-sonnet-5-5)".to_string()),
+        };
+        let value = openai_message(&assistant);
+        assert_eq!(
+            value["content"],
+            "[assistant by Claude (claude-sonnet-5-5) at 2026-12-10 09:36:00 -03:00]\nhello"
+        );
+
+        let mut prompt = String::new();
+        push_turn(&mut prompt, &assistant);
+        assert_eq!(
+            prompt,
+            "Assistant [assistant by Claude (claude-sonnet-5-5) at 2026-12-10 09:36:00 -03:00]: hello\n"
+        );
+    }
+
+    #[test]
     fn native_call_and_result_map_to_openai_messages() {
         let call = ChatTurn {
             role: TurnRole::Assistant,
@@ -786,6 +890,8 @@ mod tests {
                 }],
             }),
             tool_call_id: None,
+            at: None,
+            by: None,
         };
         let value = openai_message(&call);
         assert_eq!(value["tool_calls"][0]["id"], "call_3");
@@ -797,6 +903,8 @@ mod tests {
             text: "Tool result:\nexit 0".to_string(),
             native: None,
             tool_call_id: Some("call_3".to_string()),
+            at: None,
+            by: None,
         };
         let value = openai_message(&result);
         assert_eq!(value["role"], "tool");
