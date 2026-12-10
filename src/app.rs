@@ -64,9 +64,8 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 9] = [
+pub const SLASH_COMMANDS: [SlashCommand; 8] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
-    SlashCommand { name: "/provider", arg: Some("[name]"), description: "Switch provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
@@ -1029,7 +1028,6 @@ impl App {
 
         match command {
             "/model" | "/models" => self.command_model(argument),
-            "/provider" => self.command_provider(argument),
             "/mode" => self.cycle_mode(),
             "/effort" => self.command_effort(argument),
             "/theme" | "/themes" => self.open_theme_picker(),
@@ -1091,18 +1089,6 @@ impl App {
         }
     }
 
-    fn command_provider(&mut self, argument: Option<&str>) {
-        let Some(slug) = argument else {
-            self.open_picker();
-            return;
-        };
-
-        match ProviderId::from_slug(slug) {
-            Some(provider) => self.select_model(catalog::default_model(provider), true),
-            None => self.system(format!("Unknown provider '{slug}'.")),
-        }
-    }
-
     /// Drops every message in the current session, stopping any work in flight.
     fn clear_session(&mut self) {
         if let Some(cancel) = self.stream_cancel.take() {
@@ -1120,7 +1106,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /model, /provider, /mode, /effort, /theme, /clear, /commands, /help, /quit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /theme, /clear, /commands, /help, /quit. Keys: Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -1157,7 +1143,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 9);
+        assert_eq!(names("/").len(), 8);
     }
 
     #[test]
