@@ -34,7 +34,7 @@ struct Cli {
     #[arg(short, long)]
     provider: Option<String>,
 
-    /// Model id, for example claude-sonnet-5-5.
+    /// Model id, for example claude-sonnet-5-6.
     #[arg(short, long)]
     model: Option<String>,
 
@@ -55,7 +55,10 @@ fn main() -> io::Result<()> {
     }
 
     let mut app = App::new();
-    if let Some(dir) = &cli.path {
+    {
+        // No path given: use the current folder, same as passing `.`.
+        let dir = cli.path.clone().unwrap_or_else(|| ".".into());
+        let dir = &dir;
         match std::fs::canonicalize(dir)
             .and_then(|abs| std::env::set_current_dir(&abs).map(|_| abs))
         {

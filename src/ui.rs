@@ -92,7 +92,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
             Constraint::Length(queued.len() as u16),
             Constraint::Length(1),
             Constraint::Length(attached.len() as u16),
-            Constraint::Length(input_height(app)),
+            Constraint::Length(input_height(app, frame.area().width)),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -115,7 +115,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     }
 
     app.input_area = input_row;
-    let input = input_lines(app, theme, "fix typecheck errors");
+    let input = input_lines(app, theme, "fix typecheck errors", frame.area().width);
     frame.render_widget(Paragraph::new(input), input_row);
 
     frame.render_widget(
@@ -154,7 +154,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Constraint::Length(1),
         Constraint::Length(queued.len() as u16),
         Constraint::Length(u16::from(!queued.is_empty())),
-        Constraint::Length(3 + attached.len() as u16 + input_height(app)),
+        Constraint::Length(3 + attached.len() as u16 + input_height(app, frame.area().width.saturating_sub(1))),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -174,7 +174,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let inner_chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(attached.len() as u16),
-        Constraint::Length(input_height(app)),
+        Constraint::Length(input_height(app, frame.area().width.saturating_sub(1))),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
@@ -186,7 +186,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     app.input_area = inner_chunks[2];
     frame.render_widget(
-        Paragraph::new(input_lines(app, theme, "fix typecheck errors")),
+        Paragraph::new(input_lines(app, theme, "fix typecheck errors", inner_chunks[2].width)),
         inner_chunks[2],
     );
 
@@ -252,7 +252,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
             Constraint::Length(queued.len() as u16),
             Constraint::Length(1),
             Constraint::Length(attached.len() as u16),
-            Constraint::Length(input_height(app)),
+            Constraint::Length(input_height(app, frame.area().width)),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -276,7 +276,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     app.input_area = input_row;
     frame.render_widget(
-        Paragraph::new(input_lines(app, theme, "Ask anything")),
+        Paragraph::new(input_lines(app, theme, "Ask anything", frame.area().width)),
         input_row,
     );
 
@@ -740,11 +740,42 @@ fn user_message_line(
 
 const MAX_INPUT_LINES: usize = 8;
 
-fn input_height(app: &App) -> u16 {
-    (app.input.split('\n').count()).clamp(1, MAX_INPUT_LINES) as u16
+/// Width of the prompt prefix (prompt glyph plus a space); continuation rows are indented by it.
+const PROMPT_WIDTH: usize = 2;
+
+/// Splits the input into visual rows that fit `width`, reserving one column for the cursor.
+fn wrap_input(input: &str, width: u16) -> Vec<String> {
+    let avail = (width as usize).saturating_sub(PROMPT_WIDTH + 1).max(1);
+    let mut rows = Vec::new();
+    for line in input.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        for ch in line.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + w > avail && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(ch);
+            used += w;
+        }
+        rows.push(row);
+    }
+    rows
 }
 
-fn input_lines(app: &App, theme: Theme, placeholder: &'static str) -> Vec<Line<'static>> {
+fn input_height(app: &App, width: u16) -> u16 {
+    wrap_input(&app.input, width)
+        .len()
+        .clamp(1, MAX_INPUT_LINES) as u16
+}
+
+fn input_lines(
+    app: &App,
+    theme: Theme,
+    placeholder: &'static str,
+    width: u16,
+) -> Vec<Line<'static>> {
     let cursor = if app.cursor_visible() { "▌" } else { " " };
     let prompt = || {
         Span::styled(
@@ -773,13 +804,13 @@ fn input_lines(app: &App, theme: Theme, placeholder: &'static str) -> Vec<Line<'
         ])];
     }
 
-    let all: Vec<&str> = app.input.split('\n').collect();
+    let all = wrap_input(&app.input, width);
     // Show the tail when the input is taller than the box.
     let skip = all.len().saturating_sub(MAX_INPUT_LINES);
     let last = all.len() - 1;
-    let indent = " ".repeat(theme.prompt.chars().count() + 1);
+    let indent = " ".repeat(PROMPT_WIDTH);
 
-    all.iter()
+    all.into_iter()
         .enumerate()
         .skip(skip)
         .map(|(index, text)| {
@@ -788,7 +819,7 @@ fn input_lines(app: &App, theme: Theme, placeholder: &'static str) -> Vec<Line<'
             } else {
                 Span::raw(indent.clone())
             }];
-            spans.push(Span::raw(text.to_string()));
+            spans.push(Span::raw(text));
             if index == last {
                 spans.push(Span::styled(cursor, Style::default().fg(theme.accent)));
             }

@@ -67,8 +67,8 @@ pub const MODELS: &[ModelInfo] = &[
     ModelInfo {
         provider: ProviderId::OpencodeGo,
         id: "deepseek-v4.1-flash",
-        name: "DeepSeek V4.1 Flash 1017",
-        short: "DeepSeek V4.1 Flash 1017",
+        name: "DeepSeek V4.1 Flash 1214",
+        short: "DeepSeek V4.1 Flash 1214",
         blurb: "Fast and low cost",
     },
     ModelInfo {
@@ -77,6 +77,13 @@ pub const MODELS: &[ModelInfo] = &[
         name: "GLM 5.3",
         short: "GLM 5.3",
         blurb: "Strong open coding model",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "glm-5.3-flash",
+        name: "GLM 5.3 Flash",
+        short: "GLM 5.3 Flash",
+        blurb: "Low-cost multimodal GLM",
     },
     ModelInfo {
         provider: ProviderId::OpencodeGo,
@@ -108,6 +115,13 @@ pub const MODELS: &[ModelInfo] = &[
     },
     ModelInfo {
         provider: ProviderId::OpencodeGo,
+        id: "kimi-k3.2-flash",
+        name: "Kimi K3.2 Flash",
+        short: "Kimi K3.2 Flash",
+        blurb: "Fast, low-cost Kimi",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
         id: "gemini-4-argon",
         name: "Gemini 4 Argon",
         short: "Gemini 4 Argon",
@@ -133,6 +147,62 @@ pub const MODELS: &[ModelInfo] = &[
         name: "MiniMax M3",
         short: "MiniMax M3",
         blurb: "Efficient coding model",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "minimax-m3.1-flash",
+        name: "MiniMax M3.1 Flash",
+        short: "MiniMax M3.1 Flash",
+        blurb: "Fast, low-cost MiniMax",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "minimax-m4",
+        name: "MiniMax M4",
+        short: "MiniMax M4",
+        blurb: "MiniMax flagship",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "mimo-v2.6-flash",
+        name: "MiMo V2.6 Flash",
+        short: "MiMo V2.6 Flash",
+        blurb: "Low-cost Xiaomi model",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "mimo-v2.6-pro",
+        name: "MiMo V2.6 Pro",
+        short: "MiMo V2.6 Pro",
+        blurb: "Xiaomi flagship",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "hy4-flash",
+        name: "Hy4 Flash",
+        short: "Hy4 Flash",
+        blurb: "Low-cost Tencent model",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "hy4",
+        name: "Hy4",
+        short: "Hy4",
+        blurb: "Tencent flagship",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "muse-ember-1.1",
+        name: "Muse Ember 1.1",
+        short: "Muse Ember 1.1",
+        blurb: "Low-cost Meta model",
+    },
+    ModelInfo {
+        provider: ProviderId::OpencodeGo,
+        id: "qwen3.8-flash",
+        name: "Qwen3.8 Flash",
+        short: "Qwen3.8 Flash",
+        blurb: "Low-cost Alibaba model",
     },
     ModelInfo {
         provider: ProviderId::OpencodeGo,
@@ -164,16 +234,16 @@ pub const MODELS: &[ModelInfo] = &[
     },
     ModelInfo {
         provider: ProviderId::Claude,
-        id: "claude-sonnet-5-5",
-        name: "Claude Sonnet 5.5",
-        short: "Sonnet 5.5",
+        id: "claude-sonnet-5-6",
+        name: "Claude Sonnet 5.6",
+        short: "Sonnet 5.6",
         blurb: "Most efficient for simpler tasks",
     },
     ModelInfo {
         provider: ProviderId::Claude,
-        id: "claude-opus-5-5",
-        name: "Claude Opus 5.5",
-        short: "Opus 5.5",
+        id: "claude-opus-5-6",
+        name: "Claude Opus 5.6",
+        short: "Opus 5.6",
         blurb: "For complex work and everyday tasks",
     },
     ModelInfo {
@@ -206,6 +276,13 @@ pub const MODELS: &[ModelInfo] = &[
     },
     ModelInfo {
         provider: ProviderId::Antigravity,
+        id: "gemini-helium",
+        name: "Gemini Helium",
+        short: "Gemini Helium",
+        blurb: "Google Gemini model",
+    },
+    ModelInfo {
+        provider: ProviderId::Antigravity,
         id: "gemini-4-hydrogen",
         name: "Gemini 4 Hydrogen",
         short: "Gemini 4 Hydrogen",
@@ -214,8 +291,15 @@ pub const MODELS: &[ModelInfo] = &[
     ModelInfo {
         provider: ProviderId::Antigravity,
         id: "gemini-pro-orchestrator",
-        name: "Orchestrator",
-        short: "Orchestrator",
+        name: "Orchestrator (Carbon)",
+        short: "Orchestrator (Carbon)",
+        blurb: "Routes work across models",
+    },
+    ModelInfo {
+        provider: ProviderId::Antigravity,
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
+        short: "Orchestrator (Neon)",
         blurb: "Routes work across models",
     },
     ModelInfo {
@@ -257,6 +341,10 @@ pub const PRICING: &[(&str, Pricing)] = &[
         Pricing { context: 1_000_000, input: 1.4, output: 4.4, cache_read: 0.26 },
     ),
     (
+        "glm-5.3-flash",
+        Pricing { context: 1_000_000, input: 0.15, output: 0.5, cache_read: 0.03 },
+    ),
+    (
         "glm-5.4",
         Pricing { context: 1_000_000, input: 1.4, output: 4.4, cache_read: 0.26 },
     ),
@@ -273,6 +361,10 @@ pub const PRICING: &[(&str, Pricing)] = &[
         Pricing { context: 1_048_576, input: 2.0, output: 10.0, cache_read: 0.2 },
     ),
     (
+        "kimi-k3.2-flash",
+        Pricing { context: 1_048_576, input: 0.3, output: 1.2, cache_read: 0.006 },
+    ),
+    (
         "gemini-4-argon",
         Pricing { context: 1_048_576, input: 4.0, output: 20.0, cache_read: 0.2 },
     ),
@@ -287,6 +379,38 @@ pub const PRICING: &[(&str, Pricing)] = &[
     (
         "minimax-m3",
         Pricing { context: 1_000_000, input: 0.3, output: 1.2, cache_read: 0.06 },
+    ),
+    (
+        "minimax-m3.1-flash",
+        Pricing { context: 1_000_000, input: 0.15, output: 0.6, cache_read: 0.015 },
+    ),
+    (
+        "minimax-m4",
+        Pricing { context: 1_000_000, input: 0.8, output: 3.1, cache_read: 0.05 },
+    ),
+    (
+        "mimo-v2.6-flash",
+        Pricing { context: 1_048_576, input: 0.14, output: 0.28, cache_read: 0.0028 },
+    ),
+    (
+        "mimo-v2.6-pro",
+        Pricing { context: 1_048_576, input: 0.435, output: 0.87, cache_read: 0.003625 },
+    ),
+    (
+        "hy4-flash",
+        Pricing { context: 1_048_576, input: 0.07, output: 0.281, cache_read: 0.003 },
+    ),
+    (
+        "hy4",
+        Pricing { context: 1_048_576, input: 0.834, output: 2.501, cache_read: 0.042 },
+    ),
+    (
+        "muse-ember-1.1",
+        Pricing { context: 1_048_576, input: 0.07, output: 0.35, cache_read: 0.002 },
+    ),
+    (
+        "qwen3.8-flash",
+        Pricing { context: 1_000_000, input: 0.15, output: 0.47, cache_read: 0.016 },
     ),
     (
         "qwen3.8-max",
@@ -313,6 +437,23 @@ pub fn pricing(provider: ProviderId, id: &str) -> Option<Pricing> {
         .find(|(model, _)| *model == id)
         .map(|(_, pricing)| *pricing)
         .filter(|_| provider == ProviderId::OpencodeGo)
+}
+
+/// The effort to send for a model: `None` when it takes no effort setting, and
+/// `high` in place of `xhigh` where the provider rejects `xhigh`.
+pub fn supported_effort<'a>(provider: ProviderId, id: &str, effort: &'a str) -> Option<&'a str> {
+    match (provider, id) {
+        (ProviderId::Antigravity, "gemini-pro-orchestrator" | "gemini-pro-orchestrator-neon") => {
+            None
+        }
+        (ProviderId::Antigravity, "gemini-4-carbon" | "claude-opus-5-5" | "claude-sonnet-5-5")
+        | (ProviderId::OpencodeGo, "mimo-v2.6-pro")
+            if effort == "xhigh" =>
+        {
+            Some("high")
+        }
+        _ => Some(effort),
+    }
 }
 
 pub fn models_for(provider: ProviderId) -> impl Iterator<Item = &'static ModelInfo> {
@@ -371,5 +512,33 @@ pub fn print_catalog() {
         }
 
         println!();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_go_models_and_pricing_match() {
+        for model in models_for(ProviderId::OpencodeGo) {
+            assert!(pricing(model.provider, model.id).is_some(), "no pricing: {}", model.id);
+        }
+        for (id, _) in PRICING {
+            assert!(find_model(ProviderId::OpencodeGo, id).is_some(), "no model: {id}");
+        }
+    }
+
+    #[test]
+    fn effort_is_adapted_to_what_the_model_accepts() {
+        let agy = ProviderId::Antigravity;
+        assert_eq!(supported_effort(agy, "gemini-pro-orchestrator", "medium"), None);
+        assert_eq!(supported_effort(agy, "claude-opus-5-5", "xhigh"), Some("high"));
+        assert_eq!(supported_effort(agy, "claude-opus-5-5", "low"), Some("low"));
+        assert_eq!(supported_effort(agy, "gemini-4-neon", "xhigh"), Some("xhigh"));
+        assert_eq!(
+            supported_effort(ProviderId::Claude, "claude-opus-5-6", "xhigh"),
+            Some("xhigh")
+        );
     }
 }

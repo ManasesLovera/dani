@@ -41,7 +41,7 @@ cargo run -- --list-models
 Start with a provider and model directly:
 
 ```bash
-cargo run -- --provider claude --model claude-sonnet-5-5
+cargo run -- --provider claude --model claude-sonnet-5-6
 ```
 
 Press any key to leave the splash. Type to test the input. `Esc` or `Ctrl-C`
@@ -76,7 +76,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `/help` | Show commands |
 | `Esc` / `Ctrl-C` | Interrupt the current response (clears input when idle) |
 
-Example direct selection: `/model claude/claude-sonnet-5-5`.
+Example direct selection: `/model claude/claude-sonnet-5-6`.
 
 > **Ptyxis note:** Ptyxis reserves `Ctrl+Shift+Tab` for "previous tab", so that
 > key never reaches dani. `Ctrl+O` is the supported shortcut. To also free
@@ -187,7 +187,7 @@ Example:
 
 ```toml
 provider = "claude"
-model = "claude-sonnet-5-5"
+model = "claude-sonnet-5-6"
 theme = "dark"
 ```
 

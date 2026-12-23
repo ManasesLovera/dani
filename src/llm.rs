@@ -164,16 +164,20 @@ fn opencode_go(
         messages.push(openai_message(turn));
     }
 
-    let body = json!({
+    let mut body = json!({
         "model": request.model,
         "messages": messages,
         "tools": tools::schemas(),
         "parallel_tool_calls": true,
         "max_tokens": 32768,
-        "reasoning_effort": request.effort,
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    if let Some(effort) =
+        catalog::supported_effort(request.provider, &request.model, &request.effort)
+    {
+        body["reasoning_effort"] = json!(effort);
+    }
 
     let urls = [
         "https://opencode.ai/inference/go/openai/v1/chat/completions",
@@ -759,10 +763,13 @@ fn antigravity(
         .arg(&prompt)
         .arg("--model")
         .arg(&request.model)
-        .arg("--effort")
-        .arg(&request.effort)
         .arg("--output-format")
         .arg("stream-json");
+    if let Some(effort) =
+        catalog::supported_effort(request.provider, &request.model, &request.effort)
+    {
+        command.arg("--effort").arg(effort);
+    }
 
     run_json_stream(&mut command, None, tx, cancel, parse_agy_event)
 }
