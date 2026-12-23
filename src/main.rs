@@ -1,6 +1,7 @@
 mod app;
 mod auth;
 mod catalog;
+mod claude_view;
 mod config;
 mod images;
 mod input;

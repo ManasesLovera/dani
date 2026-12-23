@@ -8,6 +8,7 @@ use ratatui::widgets::{
 
 use crate::app::{App, COMMANDS, CommandPalette, Picker, Role, Screen, ThemePicker};
 use crate::catalog::{self, ProviderId};
+use crate::claude_view;
 use crate::logo;
 use crate::markdown::{self, LinkRegion};
 use crate::theme::{self, Theme};
@@ -40,7 +41,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_slash_popup(frame, app, theme);
 
-    if let Some(call) = &app.pending_tool {
+    if let Some(call) = &app.pending_tool
+        && app.provider == ProviderId::Claude
+    {
+        claude_view::draw_tool_prompt(frame, app, call, theme);
+    } else if let Some(call) = &app.pending_tool {
         draw_tool_prompt(frame, app, call, theme);
     } else if let Some(theme_picker) = &app.theme_picker {
         draw_theme_picker(frame, app, theme_picker, theme);
@@ -83,16 +88,19 @@ fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
 }
 
 fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
-    let queued = queue_lines(app, theme, frame.area().width);
-    let attached = attachment_lines(app, theme, frame.area().width);
-    let [transcript, _gap, queue, hint_row, attach_row, input_row, rule, status, mode_row] =
+    let width = frame.area().width;
+    let spinner = claude_view::spinner_lines(app, theme);
+    let queued = queue_lines(app, theme, width);
+    let attached = attachment_lines(app, theme, width);
+    let [transcript, _gap, spinner_rows, queue, top_rule, attach_row, input_row, rule, status, mode_row] =
         Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(1),
+            Constraint::Length(spinner.len() as u16),
             Constraint::Length(queued.len() as u16),
             Constraint::Length(1),
             Constraint::Length(attached.len() as u16),
-            Constraint::Length(input_height(app, frame.area().width)),
+            Constraint::Length(input_height(app, width)),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -100,49 +108,44 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         .areas(frame.area());
 
     draw_transcript(frame, app, transcript, theme);
+    frame.render_widget(Paragraph::new(spinner), spinner_rows);
     frame.render_widget(Paragraph::new(queued), queue);
-
-    let hint = Paragraph::new(Line::from(vec![
-        Span::styled("◐ ", Style::default().fg(theme.effort)),
-        Span::styled(app.effort, Style::default().fg(theme.effort)),
-        Span::styled(" · /effort", Style::default().fg(theme.muted)),
-    ]))
-    .alignment(Alignment::Right);
-    frame.render_widget(hint, hint_row);
-
-    if !attached.is_empty() {
-        frame.render_widget(Paragraph::new(attached), attach_row);
-    }
+    frame.render_widget(Paragraph::new(attached), attach_row);
 
     app.input_area = input_row;
-    let input = input_lines(app, theme, "fix typecheck errors", frame.area().width);
+    let fresh = !app.messages.iter().any(|message| message.role == Role::User);
+    let placeholder = if fresh { "Try \"fix typecheck errors\"" } else { "" };
+    let input = input_lines(app, theme, placeholder, width);
     frame.render_widget(Paragraph::new(input), input_row);
 
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::TOP)
-            .border_style(Style::default().fg(theme.border)),
-        rule,
-    );
+    for area in [top_rule, rule] {
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(theme.border)),
+            area,
+        );
+    }
 
-    frame.render_widget(Paragraph::new(status_line(app, theme)), status);
+    let muted = Style::default().fg(theme.muted);
+    let mut status_spans = vec![Span::raw("  ")];
+    status_spans.extend(status_line(app, theme).spans);
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), status);
 
     let mode_color = mode_color(app.provider, app.mode());
-    let mode_spans = vec![
-        Span::styled(format!("{} ", mode_glyph(app.mode())), Style::default().fg(mode_color)),
+    let mut mode_spans = vec![
         Span::styled(
-            mode_text(app),
-            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+            format!("  {} {}", mode_glyph(app.mode()), mode_text(app)),
+            Style::default().fg(mode_color),
         ),
-        Span::styled(" (shift+tab to cycle)", Style::default().fg(theme.muted)),
-        Span::styled(" · ", Style::default().fg(theme.border)),
-        Span::styled(
-            format!("↻ {} agents", app.agents),
-            Style::default().fg(theme.quota),
-        ),
-        Span::styled(" · ", Style::default().fg(theme.border)),
-        Span::styled("ctrl+o provider", Style::default().fg(theme.muted)),
+        Span::styled(" (shift+tab to cycle)", muted),
     ];
+    if app.busy() {
+        mode_spans.push(Span::styled(" · esc to interrupt", muted));
+    }
+    if app.agents > 0 {
+        mode_spans.push(Span::styled(format!(" · {} agents", app.agents), muted));
+    }
     frame.render_widget(Paragraph::new(Line::from(mode_spans)), mode_row);
 }
 
@@ -186,7 +189,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     app.input_area = inner_chunks[2];
     frame.render_widget(
-        Paragraph::new(input_lines(app, theme, "fix typecheck errors", inner_chunks[2].width)),
+        Paragraph::new(input_lines(app, theme, "\"fix typecheck errors\"", inner_chunks[2].width)),
         inner_chunks[2],
     );
 
@@ -276,7 +279,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     app.input_area = input_row;
     frame.render_widget(
-        Paragraph::new(input_lines(app, theme, "Ask anything", frame.area().width)),
+        Paragraph::new(input_lines(app, theme, "\"Ask anything\"", frame.area().width)),
         input_row,
     );
 
@@ -318,7 +321,11 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 }
 
 fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
-    let (lines, links) = transcript_lines(app, theme, area.width);
+    let (lines, links) = if app.provider == ProviderId::Claude {
+        claude_view::transcript_lines(app, theme, area.width)
+    } else {
+        transcript_lines(app, theme, area.width)
+    };
     // Scrolling counts screen rows, and a long line wraps into several. Count
     // them the way the paragraph wraps, or the newest lines end up off screen.
     let mut row_of = Vec::with_capacity(lines.len());
@@ -777,18 +784,21 @@ fn input_lines(
     width: u16,
 ) -> Vec<Line<'static>> {
     let cursor = if app.cursor_visible() { "▌" } else { " " };
+    let claude = app.provider == ProviderId::Claude;
     let prompt = || {
-        Span::styled(
-            format!("{} ", theme.prompt),
+        let style = if claude {
+            Style::default().fg(theme.muted)
+        } else {
             Style::default()
                 .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )
+                .add_modifier(Modifier::BOLD)
+        };
+        Span::styled(format!("{} ", theme.prompt), style)
     };
 
     if app.input.is_empty() {
         let hint = if app.attachments.is_empty() {
-            format!("\"{placeholder}\"")
+            placeholder.to_string()
         } else {
             "add a message or press Enter to send".to_string()
         };
@@ -829,11 +839,14 @@ fn input_lines(
 }
 
 fn status_line(app: &App, _theme: Theme) -> Line<'static> {
+    let path = std::env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|_| app.path.clone());
     let bold = |color| Style::default().fg(color).add_modifier(Modifier::BOLD);
     let separator = || Span::styled(" | ", Style::default());
 
     let mut spans = vec![
-        Span::styled(app.path.clone(), bold(Color::LightCyan)),
+        Span::styled(path, bold(Color::LightCyan)),
         separator(),
         Span::styled(model_short(app), bold(Color::LightYellow)),
         separator(),
@@ -1445,7 +1458,7 @@ fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette,
     frame.render_widget(Paragraph::new(hint), chunks[1]);
 }
 
-fn model_short(app: &App) -> String {
+pub fn model_short(app: &App) -> String {
     catalog::find_model(app.provider, app.model)
         .map(|model| model.short.to_string())
         .unwrap_or_else(|| app.model.to_string())
@@ -1714,6 +1727,72 @@ mod layout_tests {
             let queued = find("queued second thing").expect("queue visible");
             assert!(queued > prompt + 1, "{rows:#?}");
         }
+    }
+
+    #[test]
+    fn claude_layout_groups_tool_calls_like_claude_code() {
+        let message = |role, text: String| ChatMessage {
+            role,
+            text,
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+        };
+        let bash = |command: &str| {
+            crate::tools::canonical_block("bash", &serde_json::json!({"command": command}))
+        };
+        let edit = crate::tools::canonical_block(
+            "edit_file",
+            &serde_json::json!({"path": "a.rs", "old_string": "x\ny", "new_string": "x\nz"}),
+        );
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        app.messages = vec![
+            message(Role::Assistant, format!("Looking.\n{}\n{}", bash("ls"), bash("nope"))),
+            message(Role::Tool, "exit 0\na".into()),
+            message(Role::Tool, "exit 127\nnot found".into()),
+            // No prose in between, so this one joins the group above.
+            message(Role::Assistant, bash("pwd")),
+            message(Role::Tool, "exit 0\n/".into()),
+            message(Role::Assistant, edit),
+            message(Role::Tool, "Replaced 1 occurrence(s) in a.rs.".into()),
+            message(Role::Assistant, bash("cargo test")),
+        ];
+        app.running_tool = Some(crate::tools::ToolCall::Bash { command: "cargo test".into() });
+
+        let (lines, _) = claude_view::transcript_lines(&app, theme::claude_theme(1), 40);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| line.to_string().trim_end().to_string())
+            .collect();
+        let start = text.iter().position(|line| line == "● Looking.").unwrap();
+        assert_eq!(
+            text[start..],
+            [
+                "● Looking.",
+                "",
+                "  Ran 3 shell commands · 1 failed",
+                "",
+                "● Update(a.rs)",
+                "  ⎿  Added 1 line, removed 1 line",
+                "       x",
+                "     - y",
+                "     + z",
+                "",
+                "● Running 1 shell command…",
+                "  ⎿  $ cargo test",
+                "",
+            ]
+        );
+
+        let rows = screen(&mut app);
+        assert!(rows.iter().any(|row| row.contains("tokens)")), "{rows:#?}");
     }
 
     #[test]

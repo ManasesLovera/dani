@@ -111,8 +111,12 @@ pub struct UsageUpdate {
     pub context_used_pct: Option<f32>,
     /// Tokens the last reply occupied in the context window.
     pub context_tokens: Option<u64>,
+    /// Tokens one finished model message generated.
+    pub output_tokens: Option<u64>,
     /// USD spent on the turn (and by extension the session).
     pub cost_usd: Option<f64>,
+    /// USD spent by the Claude Code session so far, all its calls included.
+    pub claude_total_usd: Option<f64>,
     pub five_hour_used_pct: Option<f32>,
     pub five_hour_resets_at: Option<u64>,
     pub seven_day_used_pct: Option<f32>,
@@ -618,8 +622,13 @@ fn claude(
         .arg(&request.model)
         .arg("--effort")
         .arg(&request.effort)
+        // dani runs the tools itself, so the CLI must offer none. `--tools ""`
+        // only drops the built-in ones: without the strict flag the user's MCP
+        // servers still load, and the model calls those (or a made-up native
+        // `bash`) inside the CLI instead of writing `<tool_call>` blocks.
         .arg("--tools")
         .arg("")
+        .arg("--strict-mcp-config")
         .arg("--system-prompt")
         .arg(&request.system);
 
@@ -682,6 +691,15 @@ fn parse_claude_event(
                 *saw_text = true;
                 let _ = tx.send(LlmEvent::Delta(text.to_string()));
             }
+
+            if event.get("type").and_then(Value::as_str) == Some("message_delta")
+                && let Some(tokens) = event.pointer("/usage/output_tokens").and_then(Value::as_u64)
+            {
+                let _ = tx.send(LlmEvent::Usage(UsageUpdate {
+                    output_tokens: Some(tokens),
+                    ..Default::default()
+                }));
+            }
         }
         Some("rate_limit_event") => {
             let info = value.get("rate_limit_info").unwrap_or(value);
@@ -720,7 +738,7 @@ fn parse_claude_event(
                 let _ = tx.send(LlmEvent::Usage(UsageUpdate {
                     context_used_pct: Some(context_used_pct),
                     context_tokens: claude_tokens(value).map(|(tokens, _)| tokens),
-                    cost_usd: value.get("total_cost_usd").and_then(Value::as_f64),
+                    claude_total_usd: value.get("total_cost_usd").and_then(Value::as_f64),
                     ..Default::default()
                 }));
             }
@@ -1017,20 +1035,28 @@ fn claude_context_used(value: &Value) -> Option<f32> {
 }
 
 /// Tokens the reply occupied and the model's context window, from a
-/// Claude Code `result` event.
+/// Claude Code `result` event. `modelUsage` adds up every call of a resumed
+/// session, so it only supplies the window; the tokens come from the last call.
 fn claude_tokens(value: &Value) -> Option<(u64, u64)> {
-    let usage = value.get("modelUsage")?.as_object()?;
-    let entry = usage.values().next()?;
+    let models = value.get("modelUsage")?.as_object()?;
+    let window = models
+        .values()
+        .find_map(|entry| entry.get("contextWindow").and_then(Value::as_u64))?;
 
-    let window = entry.get("contextWindow").and_then(Value::as_u64)?;
+    let usage = value.get("usage")?;
+    let last = usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .and_then(|calls| calls.last())
+        .unwrap_or(usage);
     let tokens = [
-        "inputTokens",
-        "cacheReadInputTokens",
-        "cacheCreationInputTokens",
-        "outputTokens",
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
     ]
     .iter()
-    .filter_map(|key| entry.get(*key).and_then(Value::as_u64))
+    .filter_map(|key| last.get(*key).and_then(Value::as_u64))
     .sum::<u64>();
 
     Some((tokens, window))
@@ -1180,6 +1206,25 @@ mod tests {
         push_turn(&mut agy_prompt, &turn, true);
         assert!(agy_prompt.contains("/tmp/shot.png"));
         assert!(agy_prompt.contains("read_file"));
+    }
+
+    #[test]
+    fn claude_context_counts_the_last_call_not_the_whole_session() {
+        let result = json!({
+            "usage": {
+                "input_tokens": 4, "cache_read_input_tokens": 300_000,
+                "cache_creation_input_tokens": 0, "output_tokens": 200,
+                "iterations": [
+                    {"input_tokens": 2, "cache_read_input_tokens": 100_000, "output_tokens": 100},
+                    {"input_tokens": 2, "cache_read_input_tokens": 199_898, "output_tokens": 100},
+                ],
+            },
+            "modelUsage": {"claude-sonnet-5-6": {
+                "inputTokens": 20, "cacheReadInputTokens": 5_000_000, "contextWindow": 1_000_000,
+            }},
+        });
+        assert_eq!(claude_tokens(&result), Some((200_000, 1_000_000)));
+        assert_eq!(claude_context_used(&result), Some(20.0));
     }
 
     #[test]

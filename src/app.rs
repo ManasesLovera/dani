@@ -162,7 +162,14 @@ pub struct ClaudeSession {
     pub started: bool,
     /// Number of `chat_history` turns the session already holds.
     pub synced: usize,
+    /// USD the CLI last reported for the whole session.
+    pub cost_usd: f64,
 }
+
+/// Opening messages; the Claude view shows its own header instead.
+pub const INTRO_STATUS: &str =
+    "Chat is live. Streaming responses come from the selected provider.";
+pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands.";
 
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
@@ -196,6 +203,14 @@ pub struct App {
     pub stream_rx: Option<Receiver<LlmEvent>>,
     pub stream_cancel: Option<Arc<AtomicBool>>,
     pub pending_tool: Option<ToolCall>,
+    /// The Claude approval sheet has "No" highlighted instead of "Yes".
+    pub deny_selected: bool,
+    /// When the current turn's prompt was sent.
+    pub turn_started: Option<Instant>,
+    /// Tokens generated this turn, as reported by the provider.
+    turn_tokens: u64,
+    /// The provider already reported the tokens of the current reply.
+    reply_counted: bool,
     /// Calls from the current reply still waiting their turn, in order.
     tool_queue: VecDeque<tools::Block>,
     pub running_tool: Option<ToolCall>,
@@ -243,7 +258,7 @@ impl App {
         let mut messages = vec![
             ChatMessage {
                 role: Role::System,
-                text: "Chat is live. Streaming responses come from the selected provider.".into(),
+                text: INTRO_STATUS.into(),
                 images: Vec::new(),
                 reasoning: String::new(),
                 calls: Vec::new(),
@@ -254,8 +269,7 @@ impl App {
             },
             ChatMessage {
                 role: Role::Assistant,
-                text: "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
-                    .into(),
+                text: INTRO_HELP.into(),
                 images: Vec::new(),
                 reasoning: String::new(),
                 calls: Vec::new(),
@@ -323,6 +337,10 @@ impl App {
             stream_rx: None,
             stream_cancel: None,
             pending_tool: None,
+            deny_selected: false,
+            turn_started: None,
+            turn_tokens: 0,
+            reply_counted: false,
             tool_queue: VecDeque::new(),
             running_tool: None,
             tool_rx: None,
@@ -386,6 +404,16 @@ impl App {
     pub fn spinner(&self) -> &'static str {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         FRAMES[(self.tick as usize / 2) % FRAMES.len()]
+    }
+
+    /// Tokens generated this turn; the reply still streaming is estimated.
+    pub fn output_tokens(&self) -> u64 {
+        let live = self
+            .messages
+            .last()
+            .filter(|_| self.streaming && !self.reply_counted)
+            .map_or(0, |message| message.text.len() as u64 / 4);
+        self.turn_tokens + live
     }
 
     pub fn cursor_visible(&self) -> bool {
@@ -966,6 +994,8 @@ impl App {
 
         self.pending_tool = None;
         self.tool_queue.clear();
+        self.turn_started = Some(Instant::now());
+        self.turn_tokens = 0;
         self.send_request();
     }
 
@@ -976,6 +1006,7 @@ impl App {
                 id: llm::new_session_id(),
                 started: false,
                 synced: 0,
+                cost_usd: 0.0,
             });
             self.claude_inflight = true;
             self.claude_failed = false;
@@ -1003,6 +1034,7 @@ impl App {
         self.stream_rx = Some(rx);
         self.stream_cancel = Some(cancel);
         self.streaming = true;
+        self.reply_counted = false;
         self.messages.push(ChatMessage {
             role: Role::Assistant,
             text: String::new(),
@@ -1057,9 +1089,22 @@ impl App {
     }
 
     fn handle_tool_confirm_key(&mut self, key: KeyEvent) {
-        match key.code {
+        // Only the Claude sheet draws numbered options with a highlight.
+        let numbered = self.provider == ProviderId::Claude;
+        let code = match key.code {
             // Modified Enter means "newline" or "queue", never "approve".
-            KeyCode::Enter if !key.modifiers.is_empty() => {}
+            KeyCode::Enter if !key.modifiers.is_empty() => return,
+            KeyCode::Up | KeyCode::Down if numbered => {
+                self.deny_selected = !self.deny_selected;
+                return;
+            }
+            KeyCode::Enter if numbered && self.deny_selected => KeyCode::Char('n'),
+            KeyCode::Char('1') if numbered => KeyCode::Char('y'),
+            KeyCode::Char('2') if numbered => KeyCode::Char('n'),
+            code => code,
+        };
+
+        match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 if let Some(call) = self.pending_tool.take() {
                     self.run_tool(call);
@@ -1161,6 +1206,7 @@ impl App {
             match tools::decision(self.mode(), &call) {
                 tools::ToolDecision::Allow => return self.run_tool(call),
                 tools::ToolDecision::Confirm => {
+                    self.deny_selected = false;
                     self.pending_tool = Some(call);
                     return;
                 }
@@ -1224,8 +1270,19 @@ impl App {
         if let Some(value) = usage.context_tokens {
             self.context_tokens = Some(value);
         }
+        if let Some(value) = usage.output_tokens {
+            self.turn_tokens += value;
+            self.reply_counted = true;
+        }
         if let Some(value) = usage.cost_usd {
             self.session_cost_usd += value;
+        }
+        if let Some(total) = usage.claude_total_usd {
+            let before = self
+                .claude_session
+                .as_mut()
+                .map_or(0.0, |session| std::mem::replace(&mut session.cost_usd, total));
+            self.session_cost_usd += (total - before).max(0.0);
         }
         if let Some(value) = usage.five_hour_used_pct {
             self.five_hour_used_pct = Some(value);
@@ -1804,6 +1861,37 @@ mod tool_batch_tests {
         assert_eq!(app.pending_tool.as_ref().unwrap().summary(), "bash: two");
         // Nothing goes back to the model until the whole batch is done.
         assert!(!app.streaming);
+    }
+
+    #[test]
+    fn enter_follows_the_highlighted_approval_option() {
+        let mut app = app_with_reply(&two_commands());
+        app.finish_response();
+        app.handle_tool_confirm_key(KeyEvent::from(KeyCode::Down));
+        app.handle_tool_confirm_key(KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(app.messages.last().unwrap().text, "User denied bash.");
+        assert_eq!(app.pending_tool.as_ref().unwrap().summary(), "bash: two");
+        // The next question starts on "Yes" again.
+        assert!(!app.deny_selected);
+    }
+
+    #[test]
+    fn claude_cost_adds_only_what_the_session_spent_since() {
+        let mut app = app_with_reply("");
+        app.claude_session = Some(ClaudeSession {
+            id: String::new(),
+            started: true,
+            synced: 0,
+            cost_usd: 0.0,
+        });
+        for total in [0.5, 0.75] {
+            app.apply_usage_update(llm::UsageUpdate {
+                claude_total_usd: Some(total),
+                ..Default::default()
+            });
+        }
+        assert_eq!(app.session_cost_usd, 0.75);
     }
 
     #[test]

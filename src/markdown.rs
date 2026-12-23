@@ -25,6 +25,9 @@ const OPEN: char = '\u{2060}';
 const CLOSE: char = '\u{2062}';
 const BIT0: char = '\u{200B}';
 const BIT1: char = '\u{200C}';
+/// Set around inline code, where the renderer pads with a space of its own.
+const PAD_AFTER: char = '\u{2063}';
+const PAD_BEFORE: char = '\u{2064}';
 const ID_BITS: u32 = 16;
 /// Stand-ins for characters the inline parser would treat as emphasis.
 const UNDERSCORE: char = '\u{E000}';
@@ -56,6 +59,7 @@ pub fn render(text: &str, theme: Theme, width: usize) -> Rendered {
         .with_primary_color(theme.accent)
         .with_secondary_color(theme.accent2)
         .with_info_color(theme.path)
+        .with_accent_yellow(theme.code)
         .with_border_color(theme.border)
         .with_focused_border_color(theme.accent);
     let renderer = MarkdownRenderer::new(width.max(10));
@@ -112,7 +116,24 @@ fn mark_line(line: &str, urls: &mut Vec<String>, out: &mut String) {
         let ch = chars[i];
 
         if ch == '`' {
+            // Emphasis and table syntax next to the backtick must stay intact.
+            let touches_text = |at: Option<&char>| {
+                at.is_some_and(|ch| !ch.is_whitespace() && !"`*_~[]|".contains(*ch))
+            };
+            if in_code {
+                out.push('`');
+                if touches_text(chars.get(i + 1)) {
+                    out.push(PAD_BEFORE);
+                }
+            } else {
+                if i > 0 && touches_text(chars.get(i - 1)) && chars[i + 1..].contains(&'`') {
+                    out.push(PAD_AFTER);
+                }
+                out.push('`');
+            }
             in_code = !in_code;
+            i += 1;
+            continue;
         } else if !in_code && urls.len() < (1 << ID_BITS) - 1 {
             if ch == '['
                 && !(i > 0 && chars[i - 1] == '!')
@@ -239,6 +260,7 @@ fn extract(lines: Vec<Line<'static>>, urls: &mut Vec<String>, theme: Theme) -> R
 
     for (line_index, line) in lines.into_iter().enumerate() {
         let mut cells: Vec<Cell> = Vec::new();
+        let mut skip_space = false;
 
         for span in &line.spans {
             for ch in span.content.chars() {
@@ -252,7 +274,14 @@ fn extract(lines: Vec<Line<'static>>, urls: &mut Vec<String>, theme: Theme) -> R
                     }
                     continue;
                 }
+                if std::mem::take(&mut skip_space) && ch == ' ' {
+                    continue;
+                }
                 match ch {
+                    PAD_AFTER => skip_space = true,
+                    PAD_BEFORE => {
+                        cells.pop_if(|cell| cell.ch == ' ');
+                    }
                     OPEN => reading = Some((0, 0)),
                     CLOSE => current = None,
                     BIT0 | BIT1 => {}
@@ -424,6 +453,14 @@ mod tests {
         let out = render("```\n[x](https://a.io)\n```", theme(), 60);
         let text = plain(&out.lines).join("\n");
         assert!(text.contains("[x](https://a.io)"), "{text}");
+    }
+
+    #[test]
+    fn inline_code_is_not_padded() {
+        let src = "Edit (`a.rs`), `b`/`c`; then `e` too.";
+        let out = render(src, theme(), 60);
+        let text = plain(&out.lines).join("\n");
+        assert_eq!(text, "Edit (a.rs), b/c; then e too.");
     }
 
     #[test]

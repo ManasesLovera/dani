@@ -103,6 +103,10 @@ Type a message and press `Enter`. The prompt sits at the bottom in every
 provider view, responses stream into the transcript in chunks, and an animated
 spinner shows while the model is generating.
 
+The Claude view follows Claude Code: it uses the terminal's own background, folds
+tool calls into lines such as `Ran 3 shell commands · 1 failed`, shows edits as
+diffs, and keeps a spinner with the elapsed time and tokens above the input.
+
 | Provider | Credential source |
 | --- | --- |
 | OpenCode Go | `~/.local/share/opencode/auth.json` → `opencode-go.key` |
@@ -125,6 +129,8 @@ continued with `offset` and `limit` (in lines). `glob` and `grep` respect `.giti
 model can ask for several calls in one reply (OpenCode Go through native
 function calling, the others through consecutive `<tool_call>` blocks). dani
 runs them in order, returns all the results together, and continues the turn.
+The `claude` CLI is started without its own tools or your MCP servers, so these
+are the only tools Claude sees.
 
 Which tools run without asking depends on the current permission mode:
 
@@ -140,7 +146,8 @@ mode. `search_web` calls the Exa API when `EXA_API_KEY` is set and falls back to
 Exa's anonymous hosted endpoint otherwise.
 
 When a call needs approval, a "Permission required" panel appears; press
-`y`/`Enter` to approve or `n`/`Esc` to deny. Denials are returned to the model so
+`y`/`Enter` to approve or `n`/`Esc` to deny. The Claude panel lists the options
+instead: pick one with `Up`/`Down` and `Enter`, or press `1` or `2`. Denials are returned to the model so
 it can adjust. There is no limit on tool rounds; interrupt a turn to stop it.
 
 > [!caution]
@@ -206,6 +213,7 @@ back to the config.
 | `src/app.rs` | App state, key handling, commands, provider/mode switching |
 | `src/ui.rs` | Provider-specific chat views, pickers and command palette |
 | `src/llm.rs` | Streaming clients for OpenCode Go, Claude and Antigravity |
+| `src/claude_view.rs` | Claude Code-style transcript, spinner and approval sheet |
 | `src/tools.rs` | Local bash/read/write tools and permission-mode gating |
 | `src/theme.rs` | Claude, OpenCode and Antigravity colour themes |
 | `src/input.rs` | Raw key and bracketed-paste parser |
