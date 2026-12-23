@@ -53,6 +53,9 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | --- | --- |
 | Any key on splash | Enter the chat shell |
 | `Enter` | Send the current input |
+| `Ctrl+V` / `Alt+V` | Paste an image (or text) from the system clipboard |
+| Drag and drop | Drop image files (PNG, JPEG, GIF, WebP) into the terminal to attach them |
+| `/attach <path>` | Attach an image file by path |
 | `Shift+Enter` or `Ctrl+J` | Insert a newline (`Shift+Enter` needs a terminal with kitty keyboard protocol support) |
 | `Alt+Enter`, `Ctrl+Enter` (or `Enter` while dani is working) | Queue the message; it is sent when the current turn ends, or right away if dani is idle (`Ctrl+Enter` needs kitty keyboard protocol support) |
 | `Ctrl+O` | Switch provider |
@@ -204,7 +207,8 @@ back to the config.
 | `src/llm.rs` | Streaming clients for OpenCode Go, Claude and Antigravity |
 | `src/tools.rs` | Local bash/read/write tools and permission-mode gating |
 | `src/theme.rs` | Claude, OpenCode and Antigravity colour themes |
-| `src/input.rs` | Raw key parser for modified Tab shortcuts |
+| `src/input.rs` | Raw key and bracketed-paste parser |
+| `src/images.rs` | Image attachment loader, clipboard reader, and base64 encoder |
 | `src/logo.rs` | Half-block renderer for the pixel logo |
 | `src/catalog.rs` | Providers and model catalog |
 | `src/auth.rs` | Existing on-disk auth detection |

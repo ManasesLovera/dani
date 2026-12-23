@@ -84,21 +84,22 @@ fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
 
 fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let queued = queue_lines(app, theme, frame.area().width);
-    let [transcript, _gap, queue, rest @ ..] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(queued.len() as u16),
-        Constraint::Length(1),
-        Constraint::Length(input_height(app)),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas::<8>(frame.area());
-    // Indices below: 1 effort hint, 2 input, 3 rule, 4 and 5 footer.
-    let chunks = [transcript, rest[0], rest[1], rest[2], rest[3], rest[4]];
+    let attached = attachment_lines(app, theme, frame.area().width);
+    let [transcript, _gap, queue, hint_row, attach_row, input_row, rule, status, mode_row] =
+        Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(queued.len() as u16),
+            Constraint::Length(1),
+            Constraint::Length(attached.len() as u16),
+            Constraint::Length(input_height(app)),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
 
-    draw_transcript(frame, app, chunks[0], theme);
+    draw_transcript(frame, app, transcript, theme);
     frame.render_widget(Paragraph::new(queued), queue);
 
     let hint = Paragraph::new(Line::from(vec![
@@ -107,20 +108,24 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled(" · /effort", Style::default().fg(theme.muted)),
     ]))
     .alignment(Alignment::Right);
-    frame.render_widget(hint, chunks[1]);
+    frame.render_widget(hint, hint_row);
 
-    app.input_area = chunks[2];
+    if !attached.is_empty() {
+        frame.render_widget(Paragraph::new(attached), attach_row);
+    }
+
+    app.input_area = input_row;
     let input = input_lines(app, theme, "fix typecheck errors");
-    frame.render_widget(Paragraph::new(input), chunks[2]);
+    frame.render_widget(Paragraph::new(input), input_row);
 
     frame.render_widget(
         Block::default()
             .borders(Borders::TOP)
             .border_style(Style::default().fg(theme.border)),
-        chunks[3],
+        rule,
     );
 
-    frame.render_widget(Paragraph::new(status_line(app, theme)), chunks[4]);
+    frame.render_widget(Paragraph::new(status_line(app, theme)), status);
 
     let mode_color = mode_color(app.provider, app.mode());
     let mode_spans = vec![
@@ -138,17 +143,18 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled(" · ", Style::default().fg(theme.border)),
         Span::styled("ctrl+o provider", Style::default().fg(theme.muted)),
     ];
-    frame.render_widget(Paragraph::new(Line::from(mode_spans)), chunks[5]);
+    frame.render_widget(Paragraph::new(Line::from(mode_spans)), mode_row);
 }
 
 fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let queued = queue_lines(app, theme, frame.area().width);
+    let attached = attachment_lines(app, theme, frame.area().width.saturating_sub(1));
     let [transcript, gap, queue, _queue_gap, panel, path_row, footer] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
         Constraint::Length(queued.len() as u16),
         Constraint::Length(u16::from(!queued.is_empty())),
-        Constraint::Length(3 + input_height(app)),
+        Constraint::Length(3 + attached.len() as u16 + input_height(app)),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -167,16 +173,21 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     let inner_chunks = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(attached.len() as u16),
         Constraint::Length(input_height(app)),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .split(inner);
 
-    app.input_area = inner_chunks[1];
+    if !attached.is_empty() {
+        frame.render_widget(Paragraph::new(attached), inner_chunks[1]);
+    }
+
+    app.input_area = inner_chunks[2];
     frame.render_widget(
         Paragraph::new(input_lines(app, theme, "fix typecheck errors")),
-        inner_chunks[1],
+        inner_chunks[2],
     );
 
     let model = model_short(app);
@@ -195,7 +206,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled(" · ", Style::default().fg(theme.muted)),
         Span::styled(app.effort, Style::default().fg(theme.effort)),
     ];
-    frame.render_widget(Paragraph::new(Line::from(status_spans)), inner_chunks[3]);
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), inner_chunks[4]);
 
     let path = Paragraph::new(Line::from(Span::styled(
         app.path.clone(),
@@ -233,21 +244,22 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
 fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let queued = queue_lines(app, theme, frame.area().width);
-    let [transcript, _gap, queue, rest @ ..] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(queued.len() as u16),
-        Constraint::Length(1),
-        Constraint::Length(input_height(app)),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas::<8>(frame.area());
-    // Indices below: 1 effort hint, 2 input, 3 rule, 4 and 5 footer.
-    let chunks = [transcript, rest[0], rest[1], rest[2], rest[3], rest[4]];
+    let attached = attachment_lines(app, theme, frame.area().width);
+    let [transcript, _gap, queue, hint_row, attach_row, input_row, rule, status_row, hints_row] =
+        Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(queued.len() as u16),
+            Constraint::Length(1),
+            Constraint::Length(attached.len() as u16),
+            Constraint::Length(input_height(app)),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
 
-    draw_transcript(frame, app, chunks[0], theme);
+    draw_transcript(frame, app, transcript, theme);
     frame.render_widget(Paragraph::new(queued), queue);
 
     let hint = Paragraph::new(Line::from(vec![
@@ -256,19 +268,23 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled(" · /effort", Style::default().fg(theme.muted)),
     ]))
     .alignment(Alignment::Right);
-    frame.render_widget(hint, chunks[1]);
+    frame.render_widget(hint, hint_row);
 
-    app.input_area = chunks[2];
+    if !attached.is_empty() {
+        frame.render_widget(Paragraph::new(attached), attach_row);
+    }
+
+    app.input_area = input_row;
     frame.render_widget(
         Paragraph::new(input_lines(app, theme, "Ask anything")),
-        chunks[2],
+        input_row,
     );
 
     frame.render_widget(
         Block::default()
             .borders(Borders::TOP)
             .border_style(Style::default().fg(theme.border)),
-        chunks[3],
+        rule,
     );
 
     let model = model_short(app);
@@ -288,7 +304,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         ),
     ];
-    frame.render_widget(Paragraph::new(Line::from(status_spans)), chunks[4]);
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), status_row);
 
     let hints = Paragraph::new(Line::from(vec![
         Span::styled("shift+tab ", Style::default().fg(theme.accent)),
@@ -298,7 +314,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
         Span::styled("commands", Style::default().fg(theme.muted)),
     ]));
-    frame.render_widget(hints, chunks[5]);
+    frame.render_widget(hints, hints_row);
 }
 
 fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
@@ -344,13 +360,22 @@ fn queue_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
         .iter()
         .take(MAX_QUEUE_LINES)
         .map(|prompt| {
-            Line::from(vec![
-                Span::styled("  queued ", Style::default().fg(theme.accent)),
-                Span::styled(
-                    clip(&prompt.text.replace('\n', " "), room),
-                    Style::default().fg(theme.muted),
-                ),
-            ])
+            let mut spans = vec![Span::styled("  queued ", Style::default().fg(theme.accent))];
+            let mut left = room;
+            if !prompt.images.is_empty() {
+                let tag = if prompt.images.len() == 1 {
+                    format!("[Image #{}] ", prompt.images[0].id)
+                } else {
+                    format!("[{} images] ", prompt.images.len())
+                };
+                left = left.saturating_sub(tag.chars().count());
+                spans.push(Span::styled(tag, Style::default().fg(theme.accent2)));
+            }
+            spans.push(Span::styled(
+                clip(&prompt.text.replace('\n', " "), left),
+                Style::default().fg(theme.muted),
+            ));
+            Line::from(spans)
         })
         .collect();
     if app.queue.len() > MAX_QUEUE_LINES {
@@ -359,6 +384,63 @@ fn queue_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
             Style::default().fg(theme.muted),
         )));
     }
+    lines
+}
+
+/// Staged image attachment pills and/or transient paste notices drawn above the prompt.
+fn attachment_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let max_width = width as usize;
+
+    if !app.attachments.is_empty() {
+        let mut spans = vec![Span::raw("  ")];
+        let mut used = 2usize;
+
+        for (index, img) in app.attachments.iter().enumerate() {
+            let badge = img.badge();
+            let sep = if index > 0 { 1 } else { 0 };
+            let needed = sep + badge.chars().count();
+            if index > 0 && used + needed > max_width {
+                let remaining = app.attachments.len() - index;
+                spans.push(Span::styled(
+                    format!(" +{remaining} more"),
+                    Style::default().fg(theme.muted),
+                ));
+                break;
+            }
+            if index > 0 {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(
+                badge,
+                Style::default()
+                    .fg(theme.accent2)
+                    .bg(theme.panel)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            used += needed;
+        }
+
+        let hint = "  (backspace removes)";
+        if app.input.is_empty() && used + hint.chars().count() <= max_width {
+            spans.push(Span::styled(hint, Style::default().fg(theme.muted)));
+        }
+
+        lines.push(Line::from(spans));
+    }
+
+    if let Some(notice) = app.active_notice() {
+        let is_error = notice.starts_with("Paste failed:") || notice.starts_with("Could not");
+        // Skip the redundant "Attached ..." toast when the chip strip is already visible.
+        if app.attachments.is_empty() || is_error {
+            let color = if is_error { theme.warn } else { theme.muted };
+            lines.push(Line::from(Span::styled(
+                format!("  {}", clip(notice, max_width.saturating_sub(2))),
+                Style::default().fg(color),
+            )));
+        }
+    }
+
     lines
 }
 
@@ -392,6 +474,16 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
         match message.role {
             Role::User => {
                 let mut first = true;
+                if !message.images.is_empty() {
+                    let badges = message
+                        .images
+                        .iter()
+                        .map(|img| img.badge())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    lines.push(user_attachment_line("> ", &badges, width, theme));
+                    first = false;
+                }
                 for text_line in message.text.lines() {
                     let prefix = if first { "> " } else { "  " };
                     lines.push(user_message_line(prefix, text_line, first, width, theme));
@@ -400,6 +492,38 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
             }
             Role::Assistant => {
                 let is_last = last_assistant.is_some_and(|last| std::ptr::eq(message, last));
+                let reasoning = message.reasoning.trim();
+                if !reasoning.is_empty() {
+                    if is_last && app.streaming && message.text.is_empty() {
+                        let mut first = true;
+                        for text_line in reasoning.lines() {
+                            let prefix = if first {
+                                format!("{} ", app.spinner())
+                            } else {
+                                "  ".to_string()
+                            };
+                            let color = if first { theme.quota } else { theme.muted };
+                            lines.push(Line::from(vec![
+                                Span::styled(prefix, Style::default().fg(color)),
+                                Span::styled(
+                                    text_line.to_string(),
+                                    Style::default()
+                                        .fg(theme.muted)
+                                        .add_modifier(Modifier::ITALIC),
+                                ),
+                            ]));
+                            first = false;
+                        }
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::styled("✻ ", Style::default().fg(theme.muted)),
+                            Span::styled(
+                                format!("thought · {} chars", reasoning.chars().count()),
+                                Style::default().fg(theme.muted),
+                            ),
+                        ]));
+                    }
+                }
                 let (prose, calls, partial) = match tools::parse(&message.text) {
                     Some(parsed) => (parsed.text, parsed.calls, false),
                     None => match tools::call_marker(&message.text) {
@@ -501,10 +625,11 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
     }
 
     if app.streaming
-        && app
-            .messages
-            .last()
-            .is_some_and(|message| message.role == Role::Assistant && message.text.is_empty())
+        && app.messages.last().is_some_and(|message| {
+            message.role == Role::Assistant
+                && message.text.is_empty()
+                && message.reasoning.is_empty()
+        })
     {
         lines.push(Line::from(vec![
             Span::styled("● ", Style::default().fg(theme.muted)),
@@ -555,6 +680,34 @@ fn tool_result_lines(lines: &mut Vec<Line<'static>>, text: &str, theme: Theme, w
     }
 }
 
+fn user_attachment_line(
+    prefix: &'static str,
+    badges: &str,
+    width: u16,
+    theme: Theme,
+) -> Line<'static> {
+    let prefix_style = Style::default().fg(theme.muted).bg(theme.panel);
+    let badge_style = Style::default()
+        .fg(theme.accent2)
+        .bg(theme.panel)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = vec![
+        Span::styled(prefix, prefix_style),
+        Span::styled(badges.to_string(), badge_style),
+    ];
+
+    let used = prefix.chars().count() + badges.chars().count();
+    let pad = (width as usize).saturating_sub(used);
+    if pad > 0 {
+        spans.push(Span::styled(
+            " ".repeat(pad),
+            Style::default().bg(theme.panel),
+        ));
+    }
+
+    Line::from(spans)
+}
+
 fn user_message_line(
     prefix: &'static str,
     text: &str,
@@ -603,11 +756,16 @@ fn input_lines(app: &App, theme: Theme, placeholder: &'static str) -> Vec<Line<'
     };
 
     if app.input.is_empty() {
+        let hint = if app.attachments.is_empty() {
+            format!("\"{placeholder}\"")
+        } else {
+            "add a message or press Enter to send".to_string()
+        };
         return vec![Line::from(vec![
             prompt(),
             Span::styled(format!("{cursor} "), Style::default().fg(theme.accent)),
             Span::styled(
-                format!("\"{placeholder}\""),
+                hint,
                 Style::default()
                     .fg(theme.muted)
                     .add_modifier(Modifier::ITALIC),
@@ -1493,18 +1651,25 @@ mod layout_tests {
                 ChatMessage {
                     role: Role::System,
                     text: "long wrapping text ".repeat(60),
+                    images: Vec::new(),
+                    reasoning: String::new(),
+                    finish_reason: None,
                     at: None,
                     by: None,
                 },
                 ChatMessage {
                     role: Role::User,
                     text: "newest prompt".into(),
+                    images: Vec::new(),
+                    reasoning: String::new(),
+                    finish_reason: None,
                     at: None,
                     by: None,
                 },
             ];
             app.queue.push_back(QueuedPrompt {
                 text: "second\nthing".into(),
+                images: Vec::new(),
                 at: "2026-12-10 09:35:12 -03:00".into(),
             });
 
@@ -1513,6 +1678,40 @@ mod layout_tests {
             let prompt = find("newest prompt").expect("prompt visible");
             let queued = find("queued second thing").expect("queue visible");
             assert!(queued > prompt + 1, "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn staged_and_sent_image_badges_are_visible_in_every_layout() {
+        let img = crate::images::load_from_path(std::path::Path::new("assets/logo-pixel.png"), 1)
+            .unwrap();
+        for provider in ProviderId::ALL {
+            let mut app = App::new();
+            app.screen = Screen::Chat;
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            app.messages = vec![ChatMessage {
+                role: Role::User,
+                text: "look at this".into(),
+                images: vec![img.clone()],
+                reasoning: String::new(),
+                finish_reason: None,
+                at: None,
+                by: None,
+            }];
+            let mut draft = img.clone();
+            draft.id = 2;
+            app.attachments = vec![draft];
+
+            let rows = screen(&mut app);
+            assert!(
+                rows.iter().any(|row| row.contains("[Image #1")),
+                "sent image badge missing for {provider:?}: {rows:#?}"
+            );
+            assert!(
+                rows.iter().any(|row| row.contains("[Image #2")),
+                "staged image badge missing for {provider:?}: {rows:#?}"
+            );
         }
     }
 }

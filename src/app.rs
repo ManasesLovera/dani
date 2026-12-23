@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::ZonedDateTime;
@@ -11,6 +12,8 @@ use ratatui::layout::Rect;
 use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
+use crate::images::{self, ClipboardContent, ImageAttachment};
+use crate::input::InputEvent;
 use crate::llm::{
     self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, NativeReply, TurnRole,
 };
@@ -34,6 +37,12 @@ pub enum Role {
 pub struct ChatMessage {
     pub role: Role,
     pub text: String,
+    /// Images attached to this user message.
+    pub images: Vec<ImageAttachment>,
+    /// Streamed reasoning/thinking text from models that expose it.
+    pub reasoning: String,
+    /// Why the provider stopped the reply, when it reports a reason.
+    pub finish_reason: Option<String>,
     /// Internal-only: when the human typed this message, or when an assistant
     /// reply finished generating. Never shown in the transcript.
     pub at: Option<String>,
@@ -45,6 +54,7 @@ pub struct ChatMessage {
 /// A prompt typed before the current turn finished, with the time it was typed.
 pub struct QueuedPrompt {
     pub text: String,
+    pub images: Vec<ImageAttachment>,
     pub at: String,
 }
 
@@ -87,7 +97,8 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 9] = [
+pub const SLASH_COMMANDS: [SlashCommand; 10] = [
+    SlashCommand { name: "/attach", arg: Some("<path>"), description: "Attach an image file to the next message" },
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
@@ -132,6 +143,11 @@ pub struct App {
     pub screen: Screen,
     pub should_quit: bool,
     pub input: String,
+    /// Images staged on the current draft prompt.
+    pub attachments: Vec<ImageAttachment>,
+    next_image_id: usize,
+    /// Brief transient notice shown above the input (e.g. clipboard feedback).
+    notice: Option<(String, Instant)>,
     /// Prompts waiting for the current turn to finish, oldest first.
     pub queue: VecDeque<QueuedPrompt>,
     pub input_area: Rect,
@@ -168,6 +184,8 @@ pub struct App {
     pub five_hour_used_pct: Option<f32>,
     pub five_hour_resets_at: Option<u64>,
     pub seven_day_used_pct: Option<f32>,
+    usage_rx: Option<Receiver<llm::UsageUpdate>>,
+    next_usage_refresh: Option<Instant>,
     pub claude_session: Option<ClaudeSession>,
     /// Sent to OpenCode Go with every request of this chat.
     opencode_session: String,
@@ -200,13 +218,19 @@ impl App {
             ChatMessage {
                 role: Role::System,
                 text: "Chat is live. Streaming responses come from the selected provider.".into(),
+                images: Vec::new(),
+                reasoning: String::new(),
+                finish_reason: None,
                 at: None,
                 by: None,
             },
             ChatMessage {
                 role: Role::Assistant,
-                text: "Type a message. /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
+                text: "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands."
                     .into(),
+                images: Vec::new(),
+                reasoning: String::new(),
+                finish_reason: None,
                 at: None,
                 by: None,
             },
@@ -216,6 +240,9 @@ impl App {
             messages.push(ChatMessage {
                 role: Role::System,
                 text: "Ignoring unknown provider in config.toml.".into(),
+                images: Vec::new(),
+                reasoning: String::new(),
+                finish_reason: None,
                 at: None,
                 by: None,
             });
@@ -227,6 +254,9 @@ impl App {
             messages.push(ChatMessage {
                 role: Role::System,
                 text: "Ignoring unknown model in config.toml.".into(),
+                images: Vec::new(),
+                reasoning: String::new(),
+                finish_reason: None,
                 at: None,
                 by: None,
             });
@@ -236,6 +266,9 @@ impl App {
             screen: Screen::Splash,
             should_quit: false,
             input: String::new(),
+            attachments: Vec::new(),
+            next_image_id: 1,
+            notice: None,
             queue: VecDeque::new(),
             input_area: Rect::default(),
             slash_selected: 0,
@@ -269,6 +302,8 @@ impl App {
             five_hour_used_pct: None,
             five_hour_resets_at: None,
             seven_day_used_pct: None,
+            usage_rx: None,
+            next_usage_refresh: None,
             claude_session: None,
             opencode_session: new_opencode_session(),
             claude_inflight: false,
@@ -328,6 +363,110 @@ impl App {
     pub fn mode(&self) -> &'static str {
         let modes = self.provider.modes();
         modes[self.mode_index[self.provider.index()] % modes.len()]
+    }
+
+    pub fn active_notice(&self) -> Option<&str> {
+        let (text, expires) = self.notice.as_ref()?;
+        (Instant::now() < *expires).then_some(text.as_str())
+    }
+
+    fn set_notice(&mut self, text: String) {
+        self.notice = Some((text, Instant::now() + Duration::from_secs(4)));
+    }
+
+    pub fn handle_input(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Key(key) => self.handle_key(key),
+            InputEvent::Paste(text) => self.handle_paste(text),
+        }
+    }
+
+    pub fn handle_paste(&mut self, raw: String) {
+        self.last_key_tick = self.tick;
+
+        if self.pending_tool.is_some()
+            || self.theme_picker.is_some()
+            || self.commands.is_some()
+        {
+            return;
+        }
+
+        if let Some(picker) = &mut self.picker {
+            if self.provider != ProviderId::Claude {
+                let cleaned = raw.replace(['\r', '\n'], " ");
+                picker.query.push_str(cleaned.trim());
+                picker.selected = 0;
+            }
+            return;
+        }
+
+        if self.screen == Screen::Splash {
+            self.screen = Screen::Chat;
+        }
+
+        if raw.is_empty() {
+            // Some terminals emit an empty bracketed paste when the clipboard
+            // holds only an image; fall back to reading the system clipboard.
+            self.paste_from_clipboard();
+            return;
+        }
+
+        if let Some(paths) = images::parse_pasted_image_paths(&raw) {
+            self.attach_paths(&paths);
+            return;
+        }
+
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        self.input.push_str(&normalized);
+        self.slash_selected = 0;
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match images::read_clipboard(&mut self.next_image_id) {
+            Ok(ClipboardContent::Images(imgs)) => {
+                let count = imgs.len();
+                let first_badge = imgs.first().map(ImageAttachment::badge);
+                self.attachments.extend(imgs);
+                if count == 1
+                    && let Some(badge) = first_badge
+                {
+                    self.set_notice(format!("Attached {badge}"));
+                } else {
+                    self.set_notice(format!("Attached {count} images"));
+                }
+            }
+            Ok(ClipboardContent::Text(text)) => {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.input.push_str(&normalized);
+                self.slash_selected = 0;
+            }
+            Ok(ClipboardContent::Empty) => {
+                self.set_notice("Clipboard has no image or text.".to_string());
+            }
+            Err(err) => {
+                self.set_notice(format!("Paste failed: {err}"));
+            }
+        }
+    }
+
+    fn attach_paths(&mut self, paths: &[std::path::PathBuf]) {
+        match images::load_many(paths, &mut self.next_image_id) {
+            Ok(imgs) => {
+                let count = imgs.len();
+                let first_badge = imgs.first().map(ImageAttachment::badge);
+                self.attachments.extend(imgs);
+                if count == 1
+                    && let Some(badge) = first_badge
+                {
+                    self.set_notice(format!("Attached {badge}"));
+                } else {
+                    self.set_notice(format!("Attached {count} images"));
+                }
+            }
+            Err(err) => {
+                self.set_notice(format!("Could not attach image: {err}"));
+            }
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -397,7 +536,18 @@ impl App {
                         self.interrupt();
                     } else {
                         self.input.clear();
+                        for img in self.attachments.drain(..) {
+                            img.cleanup();
+                        }
+                        self.notice = None;
                     }
+                }
+                KeyCode::Char('v' | 'V')
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.paste_from_clipboard();
                 }
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     self.input.push('\n');
@@ -419,7 +569,13 @@ impl App {
                 KeyCode::Home => self.scroll = u16::MAX,
                 KeyCode::End => self.scroll = 0,
                 KeyCode::Backspace => {
-                    self.input.pop();
+                    if self.input.pop().is_none()
+                        && let Some(removed) = self.attachments.pop()
+                    {
+                        let badge = removed.badge();
+                        removed.cleanup();
+                        self.set_notice(format!("Removed {badge}"));
+                    }
                     self.slash_selected = 0;
                 }
                 KeyCode::Char(c)
@@ -674,6 +830,9 @@ impl App {
         self.provider = model.provider;
         self.model = model.id;
         self.last_models[model.provider.index()] = model.id;
+        if model.provider == ProviderId::Claude {
+            self.next_usage_refresh = None;
+        }
 
         if persist {
             let config = Config {
@@ -721,7 +880,7 @@ impl App {
 
     fn submit(&mut self) {
         let text = self.input.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && self.attachments.is_empty() {
             return;
         }
 
@@ -733,15 +892,19 @@ impl App {
             return;
         }
 
+        let images = std::mem::take(&mut self.attachments);
+        self.notice = None;
+
         if self.busy() || !self.queue.is_empty() {
             self.queue.push_back(QueuedPrompt {
                 text,
+                images,
                 at: timestamp(),
             });
             return;
         }
 
-        self.send_prompt(text, timestamp());
+        self.send_prompt(text, images, timestamp());
     }
 
     /// Sends the oldest queued prompt once the current turn is over.
@@ -751,14 +914,17 @@ impl App {
         }
         if let Some(prompt) = self.queue.pop_front() {
             self.scroll = 0;
-            self.send_prompt(prompt.text, prompt.at);
+            self.send_prompt(prompt.text, prompt.images, prompt.at);
         }
     }
 
-    fn send_prompt(&mut self, text: String, at: String) {
+    fn send_prompt(&mut self, text: String, images: Vec<ImageAttachment>, at: String) {
         self.messages.push(ChatMessage {
             role: Role::User,
             text,
+            images,
+            reasoning: String::new(),
+            finish_reason: None,
             at: Some(at),
             by: None,
         });
@@ -806,6 +972,9 @@ impl App {
         self.messages.push(ChatMessage {
             role: Role::Assistant,
             text: String::new(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            finish_reason: None,
             at: None,
             by: Some(format!("{} ({})", self.provider.label(), self.model)),
         });
@@ -903,6 +1072,9 @@ impl App {
         self.messages.push(ChatMessage {
             role: Role::Tool,
             text,
+            images: Vec::new(),
+            reasoning: String::new(),
+            finish_reason: None,
             at: Some(timestamp()),
             by: None,
         });
@@ -979,32 +1151,15 @@ impl App {
         loop {
             match rx.try_recv() {
                 Ok(LlmEvent::Delta(text)) => self.append_assistant(&text),
+                Ok(LlmEvent::Reasoning(text)) => self.append_reasoning(&text),
+                Ok(LlmEvent::FinishReason(reason)) => self.set_finish_reason(&reason),
                 Ok(LlmEvent::ToolCall { name, arguments }) => {
                     let args = serde_json::from_str(&arguments)
                         .unwrap_or_else(|_| serde_json::json!({}));
                     let block = tools::canonical_block(&name, &args);
                     self.append_assistant(&format!("\n{block}"));
                 }
-                Ok(LlmEvent::Usage(usage)) => {
-                    if let Some(value) = usage.context_used_pct {
-                        self.context_used_pct = Some(value);
-                    }
-                    if let Some(value) = usage.context_tokens {
-                        self.context_tokens = Some(value);
-                    }
-                    if let Some(value) = usage.cost_usd {
-                        self.session_cost_usd += value;
-                    }
-                    if let Some(value) = usage.five_hour_used_pct {
-                        self.five_hour_used_pct = Some(value);
-                    }
-                    if let Some(value) = usage.five_hour_resets_at {
-                        self.five_hour_resets_at = Some(value);
-                    }
-                    if let Some(value) = usage.seven_day_used_pct {
-                        self.seven_day_used_pct = Some(value);
-                    }
-                }
+                Ok(LlmEvent::Usage(usage)) => self.apply_usage_update(usage),
                 Ok(LlmEvent::Error(err)) => {
                     self.claude_failed = true;
                     self.set_assistant_error(&err);
@@ -1029,6 +1184,62 @@ impl App {
             self.settle_claude_session();
             self.finish_response();
         }
+    }
+
+    fn apply_usage_update(&mut self, usage: llm::UsageUpdate) {
+        if let Some(value) = usage.context_used_pct {
+            self.context_used_pct = Some(value);
+        }
+        if let Some(value) = usage.context_tokens {
+            self.context_tokens = Some(value);
+        }
+        if let Some(value) = usage.cost_usd {
+            self.session_cost_usd += value;
+        }
+        if let Some(value) = usage.five_hour_used_pct {
+            self.five_hour_used_pct = Some(value);
+        }
+        if let Some(value) = usage.five_hour_resets_at {
+            self.five_hour_resets_at = Some(value);
+        }
+        if let Some(value) = usage.seven_day_used_pct {
+            self.seven_day_used_pct = Some(value);
+        }
+    }
+
+    /// Polls the background fetch of Claude subscription usage and starts a
+    /// new one when the cached values are old enough.
+    pub fn poll_usage(&mut self) {
+        if let Some(rx) = &self.usage_rx {
+            match rx.try_recv() {
+                Ok(usage) => {
+                    self.apply_usage_update(usage);
+                    self.usage_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.usage_rx = None,
+            }
+        }
+
+        if self.provider != ProviderId::Claude || self.usage_rx.is_some() {
+            return;
+        }
+
+        let due = self
+            .next_usage_refresh
+            .is_none_or(|at| Instant::now() >= at);
+        if !due {
+            return;
+        }
+
+        self.next_usage_refresh = Some(Instant::now() + Duration::from_secs(300));
+        let (tx, rx) = channel();
+        self.usage_rx = Some(rx);
+        thread::spawn(move || {
+            if let Ok(usage) = llm::fetch_claude_usage() {
+                let _ = tx.send(usage);
+            }
+        });
     }
 
     /// Records what the Claude session now holds after a Claude request ends.
@@ -1062,6 +1273,7 @@ impl App {
                     turns.push(ChatTurn {
                         role: TurnRole::User,
                         text: message.text.clone(),
+                        images: message.images.clone(),
                         native: None,
                         tool_call_id: None,
                         at: message.at.clone(),
@@ -1094,6 +1306,7 @@ impl App {
                     turns.push(ChatTurn {
                         role: TurnRole::Assistant,
                         text: message.text.clone(),
+                        images: Vec::new(),
                         native,
                         tool_call_id: None,
                         at: message.at.clone(),
@@ -1191,6 +1404,28 @@ impl App {
         }
     }
 
+    fn append_reasoning(&mut self, text: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            message.reasoning.push_str(text);
+        }
+    }
+
+    fn set_finish_reason(&mut self, reason: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            message.finish_reason = Some(reason.to_string());
+        }
+    }
+
     fn set_assistant_error(&mut self, error: &str) {
         if let Some(message) = self
             .messages
@@ -1215,17 +1450,40 @@ impl App {
         {
             message.at.get_or_insert_with(timestamp);
             if message.text.is_empty() {
-                message.text = "No response text was returned.".to_string();
+                let thought = !message.reasoning.trim().is_empty();
+                message.text = match (message.finish_reason.as_deref(), thought) {
+                    (Some("length"), true) => {
+                        "The model hit the output token limit while reasoning and did not produce an answer."
+                            .to_string()
+                    }
+                    (Some("length"), false) => {
+                        "The model hit the output token limit and did not produce an answer."
+                            .to_string()
+                    }
+                    (Some(reason), true) => format!(
+                        "The model stopped after reasoning without producing an answer (finish_reason: {reason})."
+                    ),
+                    (Some(reason), false) => {
+                        format!("No response text was returned (finish_reason: {reason}).")
+                    }
+                    (None, true) => {
+                        "The model returned reasoning but no response text.".to_string()
+                    }
+                    (None, false) => "No response text was returned.".to_string(),
+                };
             }
         }
     }
 
     fn run_command(&mut self, text: &str) {
-        let mut parts = text.split_whitespace();
-        let command = parts.next().unwrap_or("");
-        let argument = parts.next();
+        let (command, rest) = match text.split_once(char::is_whitespace) {
+            Some((cmd, rest)) => (cmd, rest.trim()),
+            None => (text, ""),
+        };
+        let argument = rest.split_whitespace().next();
 
         match command {
+            "/attach" => self.command_attach(rest),
             "/model" | "/models" => self.command_model(argument),
             "/mode" => self.cycle_mode(),
             "/effort" => self.command_effort(argument),
@@ -1235,6 +1493,21 @@ impl App {
             "/help" => self.show_help(),
             "/quit" | "/exit" => self.should_quit = true,
             other => self.system(format!("Unknown command {other}. Try /help.")),
+        }
+    }
+
+    fn command_attach(&mut self, raw: &str) {
+        if raw.is_empty() {
+            self.set_notice("Usage: /attach <path-to-image> (or press Ctrl+V / drag and drop)".to_string());
+            return;
+        }
+        if let Some(paths) = images::parse_pasted_image_paths(raw) {
+            self.attach_paths(&paths);
+            return;
+        }
+        match images::parse_single_path(raw) {
+            Some(path) => self.attach_paths(&[path]),
+            None => self.set_notice("Usage: /attach <path-to-image>".to_string()),
         }
     }
 
@@ -1303,6 +1576,10 @@ impl App {
         self.claude_inflight = false;
         self.claude_session = None;
         self.opencode_session = new_opencode_session();
+        self.cleanup_temp_images();
+        self.attachments.clear();
+        self.next_image_id = 1;
+        self.notice = None;
         self.messages.clear();
         self.queue.clear();
         self.scroll = 0;
@@ -1311,9 +1588,25 @@ impl App {
         self.session_cost_usd = 0.0;
     }
 
+    fn cleanup_temp_images(&self) {
+        for img in &self.attachments {
+            img.cleanup();
+        }
+        for prompt in &self.queue {
+            for img in &prompt.images {
+                img.cleanup();
+            }
+        }
+        for message in &self.messages {
+            for img in &message.images {
+                img.cleanup();
+            }
+        }
+    }
+
     fn show_help(&mut self) {
         self.system(
-            "Commands: /model, /mode, /effort, /theme, /clear, /commands, /help, /quit, /exit. Keys: Alt+Enter queue, Shift+Enter newline, Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
+            "Commands: /attach <path>, /model, /mode, /effort, /theme, /clear, /commands, /help, /quit, /exit. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -1322,9 +1615,18 @@ impl App {
         self.messages.push(ChatMessage {
             role: Role::System,
             text,
+            images: Vec::new(),
+            reasoning: String::new(),
+            finish_reason: None,
             at: None,
             by: None,
         });
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cleanup_temp_images();
     }
 }
 
@@ -1337,6 +1639,7 @@ fn tool_turn(
     ChatTurn {
         role: TurnRole::User,
         text: format!("Tool result:\n{result}"),
+        images: Vec::new(),
         native: None,
         tool_call_id: id,
         at,
@@ -1383,7 +1686,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 9);
+        assert_eq!(names("/").len(), 10);
     }
 
     #[test]
@@ -1414,6 +1717,9 @@ mod tool_batch_tests {
         app.messages.push(ChatMessage {
             role: Role::Assistant,
             text: text.to_string(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            finish_reason: None,
             at: None,
             by: Some("Claude (claude-sonnet-5-5)".to_string()),
         });
@@ -1445,6 +1751,9 @@ mod tool_batch_tests {
         app.messages.push(ChatMessage {
             role: Role::User,
             text: "stop".to_string(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            finish_reason: None,
             at: Some(timestamp()),
             by: None,
         });
@@ -1455,5 +1764,92 @@ mod tool_batch_tests {
         assert_eq!(turns[2].tool_call_id.as_ref(), Some(&calls[1].id));
         assert!(turns[2].text.ends_with("Not run."));
         assert_eq!(turns[3].text, "stop");
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    fn app_with_assistant(reasoning: &str, finish: Option<&str>) -> App {
+        let mut app = App::new();
+        app.messages.clear();
+        app.messages.push(ChatMessage {
+            role: Role::Assistant,
+            text: String::new(),
+            images: Vec::new(),
+            reasoning: reasoning.to_string(),
+            finish_reason: finish.map(str::to_string),
+            at: None,
+            by: None,
+        });
+        app
+    }
+
+    #[test]
+    fn length_stop_during_reasoning_explains_the_truncation() {
+        let mut app = app_with_assistant("thinking hard", Some("length"));
+        app.finish_assistant();
+        assert!(app.messages[0].text.contains("output token limit"));
+    }
+
+    #[test]
+    fn reasoning_only_reply_is_not_reported_as_blank() {
+        let mut app = app_with_assistant("some thoughts", None);
+        app.finish_assistant();
+        assert!(app.messages[0].text.contains("reasoning"));
+    }
+}
+
+#[cfg(test)]
+mod image_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn drag_and_drop_paste_attaches_image_and_backspace_removes_it() {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+
+        app.handle_paste("'assets/logo-pixel.png'\n".to_string());
+        assert!(app.input.is_empty());
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].id, 1);
+        assert_eq!(app.attachments[0].mime, "image/png");
+
+        // Backspace on empty input removes the last staged image.
+        app.handle_key(KeyEvent::from(KeyCode::Backspace));
+        assert!(app.attachments.is_empty());
+    }
+
+    #[test]
+    fn plain_multiline_paste_inserts_text_without_submitting() {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        let initial_messages = app.messages.len();
+
+        app.handle_paste("line one\r\nline two".to_string());
+        assert_eq!(app.input, "line one\nline two");
+        assert!(app.attachments.is_empty());
+        assert_eq!(app.messages.len(), initial_messages);
+    }
+
+    #[test]
+    fn slash_attach_stages_image_and_queue_preserves_it() {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.streaming = true;
+
+        app.input = "/attach assets/logo-pixel.png".to_string();
+        app.submit();
+        assert_eq!(app.attachments.len(), 1);
+        assert!(app.queue.is_empty());
+
+        // Submitting while busy queues the prompt along with its image.
+        app.input = "what is this?".to_string();
+        app.submit();
+        assert!(app.attachments.is_empty());
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue[0].images.len(), 1);
+        assert_eq!(app.queue[0].text, "what is this?");
     }
 }

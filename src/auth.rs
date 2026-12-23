@@ -51,6 +51,20 @@ fn opencode_go_status() -> AuthStatus {
     }
 }
 
+/// The access token Claude Code saved after its subscription login.
+pub fn claude_access_token() -> Option<String> {
+    let credentials = home()
+        .map(|home| home.join(".claude").join(".credentials.json"))
+        .and_then(read_json)?;
+
+    credentials
+        .get("claudeAiOauth")
+        .and_then(|entry| entry.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|token| !token.is_empty())
+}
+
 fn claude_status() -> AuthStatus {
     let Some(credentials) = home()
         .map(|home| home.join(".claude").join(".credentials.json"))

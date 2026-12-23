@@ -1,4 +1,6 @@
-use std::io::{BufRead, BufReader, Read};
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::auth;
 use crate::catalog::{self, ProviderId};
+use crate::images::ImageAttachment;
 use crate::tools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,8 @@ pub struct NativeReply {
 pub struct ChatTurn {
     pub role: TurnRole,
     pub text: String,
+    /// Images attached to this user turn.
+    pub images: Vec<ImageAttachment>,
     /// Set on assistant turns that ended in tool calls.
     pub native: Option<NativeReply>,
     /// Set on tool-result turns: the id of the call being answered.
@@ -114,6 +119,8 @@ pub struct UsageUpdate {
 #[derive(Debug, Clone)]
 pub enum LlmEvent {
     Delta(String),
+    Reasoning(String),
+    FinishReason(String),
     Usage(UsageUpdate),
     ToolCall { name: String, arguments: String },
     Error(String),
@@ -162,7 +169,8 @@ fn opencode_go(
         "messages": messages,
         "tools": tools::schemas(),
         "parallel_tool_calls": true,
-        "max_tokens": 8192,
+        "max_tokens": 32768,
+        "reasoning_effort": request.effort,
         "stream": true,
         "stream_options": {"include_usage": true},
     });
@@ -335,6 +343,32 @@ fn openai_message(turn: &ChatTurn) -> Value {
         });
     }
 
+    if !turn.images.is_empty() {
+        let mut parts = Vec::with_capacity(turn.images.len() + 1);
+        for img in &turn.images {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": {"url": img.data_url()},
+            }));
+        }
+        let body = if turn.text.is_empty() {
+            "Please inspect the attached image(s)."
+        } else {
+            &turn.text
+        };
+        parts.push(json!({
+            "type": "text",
+            "text": with_meta(turn, body),
+        }));
+        return json!({
+            "role": match turn.role {
+                TurnRole::User => "user",
+                TurnRole::Assistant => "assistant",
+            },
+            "content": parts,
+        });
+    }
+
     json!({
         "role": match turn.role {
             TurnRole::User => "user",
@@ -361,6 +395,7 @@ fn read_openai_sse(
     let mut done = false;
     let mut calls: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
     let mut usage: Option<Value> = None;
+    let mut finish_reason: Option<String> = None;
 
     for line in (&mut reader).lines() {
         if cancel.load(Ordering::Relaxed) {
@@ -412,6 +447,22 @@ fn read_openai_sse(
             }
         }
 
+        if let Some(reason) = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+        {
+            finish_reason = Some(reason.to_string());
+        }
+
+        if let Some(text) = value
+            .pointer("/choices/0/delta/reasoning_content")
+            .and_then(Value::as_str)
+            && !text.is_empty()
+            && tx.send(LlmEvent::Reasoning(text.to_string())).is_err()
+        {
+            return Ok(());
+        }
+
         if let Some(text) = value
             .pointer("/choices/0/delta/content")
             .and_then(Value::as_str)
@@ -425,6 +476,10 @@ fn read_openai_sse(
     // The connection only returns to the pool once the body is fully read.
     if done {
         thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+    }
+
+    if let Some(reason) = finish_reason {
+        let _ = tx.send(LlmEvent::FinishReason(reason));
     }
 
     if let Some(reported) = usage
@@ -444,6 +499,64 @@ fn read_openai_sse(
     Ok(())
 }
 
+/// Fetches the Claude subscription's 5h and 7d usage windows using the OAuth
+/// token Claude Code stored on disk.
+pub fn fetch_claude_usage() -> Result<UsageUpdate, String> {
+    let token = auth::claude_access_token()
+        .ok_or_else(|| "Claude OAuth token not found in ~/.claude/.credentials.json".to_string())?;
+    let client = CLIENT.as_ref().map_err(Clone::clone)?;
+
+    let response = client
+        .get("https://api.anthropic.com/api/oauth/usage")
+        .bearer_auth(token)
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("anthropic-version", "2023-06-01")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .map_err(|err| format!("could not fetch Claude usage: {err}"))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Claude usage request failed with {status}"));
+    }
+
+    let value: Value = response
+        .json()
+        .map_err(|err| format!("invalid Claude usage response: {err}"))?;
+    Ok(parse_claude_usage(&value))
+}
+
+fn parse_claude_usage(value: &Value) -> UsageUpdate {
+    let utilization = |key: &str| {
+        value
+            .get(key)
+            .and_then(|window| window.get("utilization"))
+            .and_then(Value::as_f64)
+            .map(|value| value as f32)
+    };
+    let reset = |key: &str| {
+        value
+            .get(key)
+            .and_then(|window| window.get("resets_at"))
+            .and_then(parse_reset)
+    };
+
+    UsageUpdate {
+        five_hour_used_pct: utilization("five_hour"),
+        five_hour_resets_at: reset("five_hour"),
+        seven_day_used_pct: utilization("seven_day"),
+        ..Default::default()
+    }
+}
+
+fn parse_reset(value: &Value) -> Option<u64> {
+    if let Some(seconds) = value.as_u64() {
+        return Some(seconds);
+    }
+    let timestamp: jiff::Timestamp = value.as_str()?.parse().ok()?;
+    u64::try_from(timestamp.as_second()).ok()
+}
+
 fn claude(
     request: &ChatRequest,
     tx: &Sender<LlmEvent>,
@@ -451,19 +564,41 @@ fn claude(
 ) -> Result<(), String> {
     let mut command = Command::new("claude");
 
-    let prompt = match &request.claude {
+    let (prompt, new_turns): (String, &[ChatTurn]) = match &request.claude {
         Some(session) => {
             command
                 .arg(if session.resume { "--resume" } else { "--session-id" })
                 .arg(&session.id);
-            build_claude_prompt(&request.messages, session)
+            let skip = if session.resume {
+                session.skip.min(request.messages.len())
+            } else {
+                0
+            };
+            (
+                build_claude_prompt(&request.messages, session),
+                &request.messages[skip..],
+            )
         }
-        None => build_prompt(request),
+        None => (build_prompt(request), &request.messages[..]),
+    };
+
+    let images: Vec<&ImageAttachment> = new_turns
+        .iter()
+        .flat_map(|turn| turn.images.iter())
+        .collect();
+
+    let stdin_payload = if images.is_empty() {
+        command.arg("-p").arg(&prompt);
+        None
+    } else {
+        command
+            .arg("-p")
+            .arg("--input-format")
+            .arg("stream-json");
+        Some(claude_stream_json_input(&prompt, &images))
     };
 
     command
-        .arg("-p")
-        .arg(&prompt)
         .arg("--output-format")
         .arg("stream-json")
         .arg("--verbose")
@@ -477,7 +612,47 @@ fn claude(
         .arg("--system-prompt")
         .arg(&request.system);
 
-    run_json_stream(&mut command, tx, cancel, parse_claude_event)
+    run_json_stream(
+        &mut command,
+        stdin_payload.as_deref(),
+        tx,
+        cancel,
+        parse_claude_event,
+    )
+}
+
+/// Builds a single NDJSON user message for `claude -p --input-format stream-json`
+/// carrying base64 image blocks before the text prompt.
+fn claude_stream_json_input(prompt: &str, images: &[&ImageAttachment]) -> String {
+    let mut content = Vec::with_capacity(images.len() + 1);
+    for img in images {
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.mime,
+                "data": img.base64_data(),
+            }
+        }));
+    }
+    let text = if prompt.trim().is_empty() {
+        "Please inspect the attached image(s)."
+    } else {
+        prompt
+    };
+    content.push(json!({
+        "type": "text",
+        "text": text,
+    }));
+
+    json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        }
+    })
+    .to_string()
 }
 
 fn parse_claude_event(
@@ -562,6 +737,23 @@ fn antigravity(
     let prompt = build_prompt_with_history(request);
     let mut command = Command::new("agy");
 
+    // Grant workspace read access to parent directories of any attached images
+    // (including temporary clipboard files) so `agy`'s multimodal `read_file`
+    // tool can inspect them without permission prompts.
+    let mut extra_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for turn in &request.messages {
+        for img in &turn.images {
+            if img.path.exists()
+                && let Some(parent) = img.path.parent()
+            {
+                extra_dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in extra_dirs {
+        command.arg("--add-dir").arg(dir);
+    }
+
     command
         .arg("-p")
         .arg(&prompt)
@@ -572,7 +764,7 @@ fn antigravity(
         .arg("--output-format")
         .arg("stream-json");
 
-    run_json_stream(&mut command, tx, cancel, parse_agy_event)
+    run_json_stream(&mut command, None, tx, cancel, parse_agy_event)
 }
 
 fn parse_agy_event(
@@ -618,19 +810,36 @@ fn parse_agy_event(
 
 fn run_json_stream(
     command: &mut Command,
+    stdin_payload: Option<&str>,
     tx: &Sender<LlmEvent>,
     cancel: &AtomicBool,
     parser: fn(&Value, &Sender<LlmEvent>, &mut bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let program = command.get_program().to_string_lossy().to_string();
     command
-        .stdin(Stdio::null())
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = command
         .spawn()
         .map_err(|err| format!("could not start {program}: {err}"))?;
+
+    // Write large stream-json payloads (e.g. base64 images) on a dedicated
+    // thread and close stdin immediately so the child cannot deadlock on pipe
+    // buffers while producing stdout.
+    let stdin_writer = stdin_payload.and_then(|payload| {
+        let mut stdin = child.stdin.take()?;
+        let data = format!("{payload}\n");
+        Some(thread::spawn(move || {
+            let _ = stdin.write_all(data.as_bytes());
+            let _ = stdin.flush();
+        }))
+    });
 
     let stderr = child.stderr.take().map(|stderr| {
         thread::spawn(move || {
@@ -667,6 +876,10 @@ fn run_json_stream(
         let _ = child.kill();
     }
 
+    if let Some(handle) = stdin_writer {
+        let _ = handle.join();
+    }
+
     let status = child
         .wait()
         .map_err(|err| format!("could not wait for {program}: {err}"))?;
@@ -686,7 +899,7 @@ fn run_json_stream(
 
 /// Appends one turn to a plain-text prompt, tagging it with its internal
 /// provenance/time metadata when present.
-fn push_turn(prompt: &mut String, turn: &ChatTurn) {
+fn push_turn(prompt: &mut String, turn: &ChatTurn, include_image_paths: bool) {
     prompt.push_str(if turn.tool_call_id.is_some() {
         "Tool"
     } else {
@@ -701,6 +914,20 @@ fn push_turn(prompt: &mut String, turn: &ChatTurn) {
         prompt.push_str(&meta);
     }
     prompt.push_str(": ");
+    if !turn.images.is_empty() {
+        for img in &turn.images {
+            if include_image_paths {
+                prompt.push_str(&format!(
+                    "[Attached image #{}: {} ({}) — inspect this image file with read_file]\n",
+                    img.id,
+                    img.path.display(),
+                    img.mime,
+                ));
+            } else {
+                prompt.push_str(&format!("[Image #{}]\n", img.id));
+            }
+        }
+    }
     prompt.push_str(&turn.text);
     prompt.push('\n');
 }
@@ -714,7 +941,12 @@ fn build_claude_prompt(turns: &[ChatTurn], session: &ClaudeResume) -> String {
     if let [only] = new
         && only.role == TurnRole::User
     {
-        return with_meta(only, &only.text);
+        let body = if only.text.is_empty() && !only.images.is_empty() {
+            "Please inspect the attached image(s)."
+        } else {
+            &only.text
+        };
+        return with_meta(only, body);
     }
 
     let mut prompt = String::new();
@@ -726,7 +958,7 @@ fn build_claude_prompt(turns: &[ChatTurn], session: &ClaudeResume) -> String {
         prompt.push_str("Conversation:\n");
     }
     for turn in new {
-        push_turn(&mut prompt, turn);
+        push_turn(&mut prompt, turn, false);
     }
     if !session.resume {
         prompt.push_str("Assistant:");
@@ -740,7 +972,7 @@ fn build_prompt(request: &ChatRequest) -> String {
     prompt.push_str("\n\nConversation:\n");
 
     for turn in &request.messages {
-        push_turn(&mut prompt, turn);
+        push_turn(&mut prompt, turn, false);
     }
 
     prompt.push_str("Assistant:");
@@ -754,7 +986,7 @@ fn build_prompt_with_history(request: &ChatRequest) -> String {
     prompt.push_str("\n\nConversation:\n");
 
     for turn in &request.messages {
-        push_turn(&mut prompt, turn);
+        push_turn(&mut prompt, turn, true);
     }
 
     prompt.push_str("Respond as the assistant:");
@@ -843,6 +1075,7 @@ mod tests {
         let user = ChatTurn {
             role: TurnRole::User,
             text: "hi".to_string(),
+            images: Vec::new(),
             native: None,
             tool_call_id: None,
             at: Some("2026-12-10 09:35:12 -03:00".to_string()),
@@ -857,6 +1090,7 @@ mod tests {
         let assistant = ChatTurn {
             role: TurnRole::Assistant,
             text: "hello".to_string(),
+            images: Vec::new(),
             native: None,
             tool_call_id: None,
             at: Some("2026-12-10 09:36:00 -03:00".to_string()),
@@ -869,7 +1103,7 @@ mod tests {
         );
 
         let mut prompt = String::new();
-        push_turn(&mut prompt, &assistant);
+        push_turn(&mut prompt, &assistant, false);
         assert_eq!(
             prompt,
             "Assistant [assistant by Claude (claude-sonnet-5-5) at 2026-12-10 09:36:00 -03:00]: hello\n"
@@ -877,10 +1111,85 @@ mod tests {
     }
 
     #[test]
+    fn images_serialize_for_openai_claude_and_antigravity() {
+        let img = ImageAttachment {
+            id: 1,
+            label: "shot.png".to_string(),
+            path: PathBuf::from("/tmp/shot.png"),
+            mime: "image/png".to_string(),
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            dimensions: Some((1, 1)),
+            temporary: false,
+        };
+
+        let turn = ChatTurn {
+            role: TurnRole::User,
+            text: "describe this".to_string(),
+            images: vec![img.clone()],
+            native: None,
+            tool_call_id: None,
+            at: None,
+            by: None,
+        };
+
+        // OpenCode Go / OpenAI multimodal content array.
+        let openai = openai_message(&turn);
+        assert_eq!(openai["content"][0]["type"], "image_url");
+        assert!(
+            openai["content"][0]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert_eq!(openai["content"][1]["type"], "text");
+        assert_eq!(openai["content"][1]["text"], "describe this");
+
+        // Claude stream-json NDJSON input.
+        let claude_json: Value =
+            serde_json::from_str(&claude_stream_json_input("describe this", &[&img])).unwrap();
+        assert_eq!(claude_json["type"], "user");
+        assert_eq!(claude_json["message"]["content"][0]["type"], "image");
+        assert_eq!(
+            claude_json["message"]["content"][0]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(
+            claude_json["message"]["content"][1]["text"],
+            "describe this"
+        );
+
+        // Antigravity prompt carries file path instruction for read_file.
+        let mut agy_prompt = String::new();
+        push_turn(&mut agy_prompt, &turn, true);
+        assert!(agy_prompt.contains("/tmp/shot.png"));
+        assert!(agy_prompt.contains("read_file"));
+    }
+
+    #[test]
+    fn claude_oauth_usage_maps_windows_and_reset_times() {
+        let value = serde_json::json!({
+            "five_hour": {
+                "utilization": 34.5,
+                "resets_at": "2026-12-21T18:00:00.000000+00:00"
+            },
+            "seven_day": {
+                "utilization": 12.0,
+                "resets_at": "2026-12-28T00:00:00Z"
+            }
+        });
+
+        let update = parse_claude_usage(&value);
+        assert_eq!(update.five_hour_used_pct, Some(34.5));
+        assert_eq!(update.five_hour_resets_at, Some(1_797_876_000));
+        assert_eq!(update.seven_day_used_pct, Some(12.0));
+    }
+
+    #[test]
     fn native_call_and_result_map_to_openai_messages() {
         let call = ChatTurn {
             role: TurnRole::Assistant,
             text: "ignored".to_string(),
+            images: Vec::new(),
             native: Some(NativeReply {
                 prose: "Looking.".to_string(),
                 calls: vec![NativeCall {
@@ -901,6 +1210,7 @@ mod tests {
         let result = ChatTurn {
             role: TurnRole::User,
             text: "Tool result:\nexit 0".to_string(),
+            images: Vec::new(),
             native: None,
             tool_call_id: Some("call_3".to_string()),
             at: None,

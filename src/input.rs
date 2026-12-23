@@ -4,20 +4,30 @@ use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-pub fn spawn_key_reader() -> Receiver<KeyEvent> {
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputEvent {
+    Key(KeyEvent),
+    Paste(String),
+}
+
+pub fn spawn_key_reader() -> Receiver<InputEvent> {
     let (tx, rx) = mpsc::channel();
 
     thread::spawn(move || {
         let mut stdin = io::stdin();
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 64];
+        let mut parser = Parser::default();
+        let mut chunk = [0u8; 4096];
 
         loop {
             match stdin.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    buffer.extend_from_slice(&chunk[..n]);
-                    parse_buffer(&mut buffer, &tx);
+                    if !parser.feed(&chunk[..n], &tx) {
+                        break;
+                    }
                 }
                 Err(_) => break,
             }
@@ -27,157 +37,218 @@ pub fn spawn_key_reader() -> Receiver<KeyEvent> {
     rx
 }
 
-fn parse_buffer(buffer: &mut Vec<u8>, tx: &Sender<KeyEvent>) {
-    loop {
-        if buffer.is_empty() {
-            return;
-        }
+#[derive(Default)]
+struct Parser {
+    buffer: Vec<u8>,
+    in_paste: bool,
+    paste_buf: Vec<u8>,
+}
 
-        if buffer[0] == 0x1b {
-            if buffer.len() == 1 {
-                if !emit(tx, KeyCode::Esc, KeyModifiers::NONE) {
-                    return;
-                }
-                buffer.clear();
-                return;
-            }
+impl Parser {
+    fn feed(&mut self, bytes: &[u8], tx: &Sender<InputEvent>) -> bool {
+        self.buffer.extend_from_slice(bytes);
+        self.drain(tx)
+    }
 
-            if buffer[1] == b'[' {
-                let Some(end) = buffer
-                    .iter()
-                    .skip(2)
-                    .position(|byte| (0x40..=0x7e).contains(byte))
-                else {
-                    return;
-                };
-                let end = end + 2;
-
-                if let Some(key) = parse_csi(&buffer[..=end])
-                    && tx.send(key).is_err()
-                {
-                    return;
-                }
-
-                buffer.drain(..=end);
-                continue;
-            }
-
-            if buffer[1] == b'O' {
-                if buffer.len() < 3 {
-                    return;
-                }
-
-                let code = match buffer[2] {
-                    b'A' => Some(KeyCode::Up),
-                    b'B' => Some(KeyCode::Down),
-                    b'C' => Some(KeyCode::Right),
-                    b'D' => Some(KeyCode::Left),
-                    b'H' => Some(KeyCode::Home),
-                    b'F' => Some(KeyCode::End),
-                    _ => None,
-                };
-
-                if let Some(code) = code
-                    && !emit(tx, code, KeyModifiers::NONE)
-                {
-                    return;
-                }
-
-                buffer.drain(..3);
-                continue;
-            }
-
-            // Alt+Enter arrives as ESC followed by a carriage return.
-            if buffer[1] == 0x0d {
-                if !emit(tx, KeyCode::Enter, KeyModifiers::ALT) {
-                    return;
-                }
-                buffer.drain(..2);
-                continue;
-            }
-
-            // Alt+W / Alt+S arrive as ESC followed by the letter.
-            if matches!(buffer[1], b'w' | b'W' | b's' | b'S') {
-                let value = buffer[1].to_ascii_lowercase() as char;
-                if !emit(tx, KeyCode::Char(value), KeyModifiers::ALT) {
-                    return;
-                }
-                buffer.drain(..2);
-                continue;
-            }
-
-            if !emit(tx, KeyCode::Esc, KeyModifiers::NONE) {
-                return;
-            }
-            buffer.remove(0);
-            continue;
-        }
-
-        match buffer[0] {
-            0x03 => {
-                if !emit(tx, KeyCode::Char('c'), KeyModifiers::CONTROL) {
-                    return;
-                }
-                buffer.remove(0);
-            }
-            0x10 => {
-                if !emit(tx, KeyCode::Char('p'), KeyModifiers::CONTROL) {
-                    return;
-                }
-                buffer.remove(0);
-            }
-            0x0d => {
-                if !emit(tx, KeyCode::Enter, KeyModifiers::NONE) {
-                    return;
-                }
-                buffer.remove(0);
-            }
-            // Ctrl+J arrives as a bare line feed; keep it distinct from Enter.
-            0x0a => {
-                if !emit(tx, KeyCode::Char('j'), KeyModifiers::CONTROL) {
-                    return;
-                }
-                buffer.remove(0);
-            }
-            0x7f => {
-                if !emit(tx, KeyCode::Backspace, KeyModifiers::NONE) {
-                    return;
-                }
-                buffer.remove(0);
-            }
-            0x09 => {
-                if !emit(tx, KeyCode::Tab, KeyModifiers::NONE) {
-                    return;
-                }
-                buffer.remove(0);
-            }
-            byte if byte < 0x20 => {
-                let value = (byte + 0x60) as char;
-                if !emit(tx, KeyCode::Char(value), KeyModifiers::CONTROL) {
-                    return;
-                }
-                buffer.remove(0);
-            }
-            _ => {
-                let Some(len) = utf8_len(buffer[0]) else {
-                    buffer.remove(0);
+    fn drain(&mut self, tx: &Sender<InputEvent>) -> bool {
+        loop {
+            if self.in_paste {
+                if let Some(pos) = find_subslice(&self.buffer, PASTE_END) {
+                    self.paste_buf.extend_from_slice(&self.buffer[..pos]);
+                    self.buffer.drain(..pos + PASTE_END.len());
+                    self.in_paste = false;
+                    let text = String::from_utf8_lossy(&self.paste_buf).into_owned();
+                    self.paste_buf.clear();
+                    if tx.send(InputEvent::Paste(text)).is_err() {
+                        return false;
+                    }
                     continue;
-                };
-                if buffer.len() < len {
-                    return;
                 }
 
-                if let Ok(text) = std::str::from_utf8(&buffer[..len])
-                    && let Some(value) = text.chars().next()
-                    && !emit(tx, KeyCode::Char(value), KeyModifiers::NONE)
-                {
-                    return;
+                // Keep any trailing bytes that could be the prefix of `\x1b[201~`.
+                let keep = trailing_prefix_len(&self.buffer, PASTE_END);
+                let safe = self.buffer.len() - keep;
+                if safe > 0 {
+                    self.paste_buf.extend_from_slice(&self.buffer[..safe]);
+                    self.buffer.drain(..safe);
+                }
+                return true;
+            }
+
+            if self.buffer.is_empty() {
+                return true;
+            }
+
+            if self.buffer[0] == 0x1b {
+                if self.buffer.len() == 1 {
+                    if !emit_key(tx, KeyCode::Esc, KeyModifiers::NONE) {
+                        return false;
+                    }
+                    self.buffer.clear();
+                    return true;
                 }
 
-                buffer.drain(..len);
+                if self.buffer[1] == b'[' {
+                    let Some(end) = self
+                        .buffer
+                        .iter()
+                        .skip(2)
+                        .position(|byte| (0x40..=0x7e).contains(byte))
+                    else {
+                        return true;
+                    };
+                    let end = end + 2;
+
+                    if &self.buffer[..=end] == PASTE_START {
+                        self.buffer.drain(..=end);
+                        self.in_paste = true;
+                        self.paste_buf.clear();
+                        continue;
+                    }
+
+                    if let Some(key) = parse_csi(&self.buffer[..=end])
+                        && tx.send(InputEvent::Key(key)).is_err()
+                    {
+                        return false;
+                    }
+
+                    self.buffer.drain(..=end);
+                    continue;
+                }
+
+                if self.buffer[1] == b'O' {
+                    if self.buffer.len() < 3 {
+                        return true;
+                    }
+
+                    let code = match self.buffer[2] {
+                        b'A' => Some(KeyCode::Up),
+                        b'B' => Some(KeyCode::Down),
+                        b'C' => Some(KeyCode::Right),
+                        b'D' => Some(KeyCode::Left),
+                        b'H' => Some(KeyCode::Home),
+                        b'F' => Some(KeyCode::End),
+                        _ => None,
+                    };
+
+                    if let Some(code) = code
+                        && !emit_key(tx, code, KeyModifiers::NONE)
+                    {
+                        return false;
+                    }
+
+                    self.buffer.drain(..3);
+                    continue;
+                }
+
+                // Alt+Enter arrives as ESC followed by a carriage return.
+                if self.buffer[1] == 0x0d {
+                    if !emit_key(tx, KeyCode::Enter, KeyModifiers::ALT) {
+                        return false;
+                    }
+                    self.buffer.drain(..2);
+                    continue;
+                }
+
+                // Alt+W / Alt+S (scroll) and Alt+V (paste) arrive as ESC + letter.
+                if matches!(self.buffer[1], b'w' | b'W' | b's' | b'S' | b'v' | b'V') {
+                    let value = self.buffer[1].to_ascii_lowercase() as char;
+                    if !emit_key(tx, KeyCode::Char(value), KeyModifiers::ALT) {
+                        return false;
+                    }
+                    self.buffer.drain(..2);
+                    continue;
+                }
+
+                if !emit_key(tx, KeyCode::Esc, KeyModifiers::NONE) {
+                    return false;
+                }
+                self.buffer.remove(0);
+                continue;
+            }
+
+            match self.buffer[0] {
+                0x03 => {
+                    if !emit_key(tx, KeyCode::Char('c'), KeyModifiers::CONTROL) {
+                        return false;
+                    }
+                    self.buffer.remove(0);
+                }
+                0x10 => {
+                    if !emit_key(tx, KeyCode::Char('p'), KeyModifiers::CONTROL) {
+                        return false;
+                    }
+                    self.buffer.remove(0);
+                }
+                0x0d => {
+                    if !emit_key(tx, KeyCode::Enter, KeyModifiers::NONE) {
+                        return false;
+                    }
+                    self.buffer.remove(0);
+                }
+                // Ctrl+J arrives as a bare line feed; keep it distinct from Enter.
+                0x0a => {
+                    if !emit_key(tx, KeyCode::Char('j'), KeyModifiers::CONTROL) {
+                        return false;
+                    }
+                    self.buffer.remove(0);
+                }
+                0x7f => {
+                    if !emit_key(tx, KeyCode::Backspace, KeyModifiers::NONE) {
+                        return false;
+                    }
+                    self.buffer.remove(0);
+                }
+                0x09 => {
+                    if !emit_key(tx, KeyCode::Tab, KeyModifiers::NONE) {
+                        return false;
+                    }
+                    self.buffer.remove(0);
+                }
+                byte if byte < 0x20 => {
+                    let value = (byte + 0x60) as char;
+                    if !emit_key(tx, KeyCode::Char(value), KeyModifiers::CONTROL) {
+                        return false;
+                    }
+                    self.buffer.remove(0);
+                }
+                _ => {
+                    let Some(len) = utf8_len(self.buffer[0]) else {
+                        self.buffer.remove(0);
+                        continue;
+                    };
+                    if self.buffer.len() < len {
+                        return true;
+                    }
+
+                    if let Ok(text) = std::str::from_utf8(&self.buffer[..len])
+                        && let Some(value) = text.chars().next()
+                        && !emit_key(tx, KeyCode::Char(value), KeyModifiers::NONE)
+                    {
+                        return false;
+                    }
+
+                    self.buffer.drain(..len);
+                }
             }
         }
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn trailing_prefix_len(buf: &[u8], needle: &[u8]) -> usize {
+    let max = buf.len().min(needle.len().saturating_sub(1));
+    for len in (1..=max).rev() {
+        if buf[buf.len() - len..] == needle[..len] {
+            return len;
+        }
+    }
+    0
 }
 
 fn parse_csi(sequence: &[u8]) -> Option<KeyEvent> {
@@ -307,20 +378,33 @@ fn utf8_len(first: u8) -> Option<usize> {
     }
 }
 
-fn emit(tx: &Sender<KeyEvent>, code: KeyCode, modifiers: KeyModifiers) -> bool {
-    tx.send(KeyEvent::new(code, modifiers)).is_ok()
+fn emit_key(tx: &Sender<InputEvent>, code: KeyCode, modifiers: KeyModifiers) -> bool {
+    tx.send(InputEvent::Key(KeyEvent::new(code, modifiers)))
+        .is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn keys(bytes: &[u8]) -> Vec<KeyEvent> {
+    fn events(chunks: &[&[u8]]) -> Vec<InputEvent> {
         let (tx, rx) = mpsc::channel();
-        let mut buffer = bytes.to_vec();
-        parse_buffer(&mut buffer, &tx);
+        let mut parser = Parser::default();
+        for chunk in chunks {
+            parser.feed(chunk, &tx);
+        }
         drop(tx);
         rx.iter().collect()
+    }
+
+    fn keys(bytes: &[u8]) -> Vec<KeyEvent> {
+        events(&[bytes])
+            .into_iter()
+            .filter_map(|event| match event {
+                InputEvent::Key(key) => Some(key),
+                InputEvent::Paste(_) => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -361,5 +445,42 @@ mod tests {
         // Clicks and releases are ignored.
         assert!(keys(b"\x1b[<0;10;5M").is_empty());
         assert!(keys(b"\x1b[<0;10;5m").is_empty());
+    }
+
+    #[test]
+    fn ctrl_v_and_alt_v_are_recognized() {
+        let ctrl_v = keys(&[0x16]);
+        assert_eq!(ctrl_v[0].code, KeyCode::Char('v'));
+        assert!(ctrl_v[0].modifiers.contains(KeyModifiers::CONTROL));
+
+        let kitty_ctrl_v = keys(b"\x1b[118;5u");
+        assert_eq!(kitty_ctrl_v[0].code, KeyCode::Char('v'));
+        assert!(kitty_ctrl_v[0].modifiers.contains(KeyModifiers::CONTROL));
+
+        let alt_v = keys(b"\x1bv");
+        assert_eq!(alt_v[0].code, KeyCode::Char('v'));
+        assert!(alt_v[0].modifiers.contains(KeyModifiers::ALT));
+    }
+
+    #[test]
+    fn bracketed_paste_handles_split_chunks_and_trailing_keys() {
+        let evs = events(&[
+            b"\x1b[200~/tmp/my ",
+            b"image.png\x1b[2",
+            b"01~\r",
+        ]);
+        assert_eq!(
+            evs,
+            vec![
+                InputEvent::Paste("/tmp/my image.png".to_string()),
+                InputEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_bracketed_paste_emits_empty_paste_event() {
+        let evs = events(&[b"\x1b[200~\x1b[201~"]);
+        assert_eq!(evs, vec![InputEvent::Paste(String::new())]);
     }
 }

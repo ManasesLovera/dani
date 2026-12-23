@@ -2,6 +2,7 @@ mod app;
 mod auth;
 mod catalog;
 mod config;
+mod images;
 mod input;
 mod llm;
 mod logo;
@@ -16,7 +17,6 @@ use std::time::Duration;
 
 use clap::Parser;
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::KeyEvent;
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -25,6 +25,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use app::App;
+use input::InputEvent;
 
 #[derive(Debug, Parser)]
 #[command(name = "dani", version, about = "Rust coding-agent harness")]
@@ -79,6 +80,8 @@ fn main() -> io::Result<()> {
     // Ask for the kitty keyboard protocol (disambiguate only) so terminals can
     // report Shift+Enter; terminals without support ignore it.
     let _ = out.write_all(b"\x1b[>1u");
+    // Enable bracketed paste so dragged files and multi-line pastes stay intact.
+    let _ = out.write_all(b"\x1b[?2004h");
     // Report mouse wheel events (SGR encoding) so the transcript can scroll.
     let _ = out.write_all(b"\x1b[?1000h\x1b[?1006h");
     let _ = out.flush();
@@ -92,7 +95,7 @@ fn main() -> io::Result<()> {
 
     let _ = terminal
         .backend_mut()
-        .write_all(b"\x1b[?1006l\x1b[?1000l\x1b[<u");
+        .write_all(b"\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[<u");
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, Show)?;
     terminal.show_cursor()?;
@@ -122,7 +125,7 @@ fn display_path(abs: &std::path::Path) -> String {
 fn run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
-    keys: &Receiver<KeyEvent>,
+    keys: &Receiver<InputEvent>,
 ) -> io::Result<()> {
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
@@ -134,12 +137,13 @@ fn run(
         };
 
         match keys.recv_timeout(timeout) {
-            Ok(key) => app.handle_key(key),
+            Ok(event) => app.handle_input(event),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
         app.poll_llm();
+        app.poll_usage();
         app.poll_tool();
         app.poll_queue();
         app.tick = app.tick.wrapping_add(1);
@@ -155,7 +159,7 @@ fn run(
 fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = stdout().write_all(b"\x1b[?1006l\x1b[?1000l\x1b[<u");
+        let _ = stdout().write_all(b"\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[<u");
         let _ = disable_raw_mode();
         let _ = execute!(stdout(), LeaveAlternateScreen, Show);
         original(info);
