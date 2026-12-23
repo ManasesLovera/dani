@@ -44,6 +44,8 @@ pub struct ChatTurn {
     pub text: String,
     /// Images attached to this user turn.
     pub images: Vec<ImageAttachment>,
+    /// Reasoning the model streamed before an assistant turn.
+    pub reasoning: String,
     /// Set on assistant turns that ended in tool calls.
     pub native: Option<NativeReply>,
     /// Set on tool-result turns: the id of the call being answered.
@@ -160,8 +162,13 @@ fn opencode_go(
     let client = CLIENT.as_ref().map_err(Clone::clone)?;
 
     let mut messages = vec![json!({"role": "system", "content": request.system})];
+    let echo_reasoning = catalog::echoes_reasoning(&request.model);
     for turn in &request.messages {
-        messages.push(openai_message(turn));
+        let mut message = openai_message(turn);
+        if echo_reasoning && turn.role == TurnRole::Assistant {
+            message["reasoning_content"] = json!(turn.reasoning);
+        }
+        messages.push(message);
     }
 
     let mut body = json!({
@@ -1083,6 +1090,7 @@ mod tests {
             role: TurnRole::User,
             text: "hi".to_string(),
             images: Vec::new(),
+            reasoning: String::new(),
             native: None,
             tool_call_id: None,
             at: Some("2026-12-10 09:35:12 -03:00".to_string()),
@@ -1098,6 +1106,7 @@ mod tests {
             role: TurnRole::Assistant,
             text: "hello".to_string(),
             images: Vec::new(),
+            reasoning: String::new(),
             native: None,
             tool_call_id: None,
             at: Some("2026-12-10 09:36:00 -03:00".to_string()),
@@ -1133,6 +1142,7 @@ mod tests {
             role: TurnRole::User,
             text: "describe this".to_string(),
             images: vec![img.clone()],
+            reasoning: String::new(),
             native: None,
             tool_call_id: None,
             at: None,
@@ -1197,6 +1207,7 @@ mod tests {
             role: TurnRole::Assistant,
             text: "ignored".to_string(),
             images: Vec::new(),
+            reasoning: String::new(),
             native: Some(NativeReply {
                 prose: "Looking.".to_string(),
                 calls: vec![NativeCall {
@@ -1218,6 +1229,7 @@ mod tests {
             role: TurnRole::User,
             text: "Tool result:\nexit 0".to_string(),
             images: Vec::new(),
+            reasoning: String::new(),
             native: None,
             tool_call_id: Some("call_3".to_string()),
             at: None,

@@ -11,7 +11,7 @@ use crate::catalog::{self, ProviderId};
 use crate::logo;
 use crate::markdown::{self, LinkRegion};
 use crate::theme::{self, Theme};
-use crate::tools::{self, ToolCall};
+use crate::tools::ToolCall;
 
 const LOGO_BG: Color = Color::Rgb(7, 4, 14);
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
@@ -524,9 +524,9 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                         ]));
                     }
                 }
-                let (prose, calls, partial) = match tools::parse(&message.text) {
+                let (prose, calls, partial) = match message.parsed() {
                     Some(parsed) => (parsed.text, parsed.calls, false),
-                    None => match tools::call_marker(&message.text) {
+                    None => match message.broken_call() {
                         Some(at) => (message.text[..at].trim_end().to_string(), Vec::new(), true),
                         None => (message.text.clone(), Vec::new(), false),
                     },
@@ -579,7 +579,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
 
                 for (nth, block) in calls.iter().enumerate() {
                     match &block.call {
-                        Some(call) => {
+                        Ok(call) => {
                             let running =
                                 is_last && app.running_tool.is_some() && nth == results.len();
                             let (marker, marker_color) = if running {
@@ -598,7 +598,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                                 ),
                             ]));
                         }
-                        None => lines.push(unreadable_call_line(app, is_last, theme)),
+                        Err(_) => lines.push(unreadable_call_line(app, is_last, theme)),
                     }
                     if let Some(&at) = results.get(nth) {
                         tool_result_lines(&mut lines, &app.messages[at].text, theme, width);
@@ -1684,6 +1684,8 @@ mod layout_tests {
                     text: "long wrapping text ".repeat(60),
                     images: Vec::new(),
                     reasoning: String::new(),
+                    calls: Vec::new(),
+                    native: false,
                     finish_reason: None,
                     at: None,
                     by: None,
@@ -1693,6 +1695,8 @@ mod layout_tests {
                     text: "newest prompt".into(),
                     images: Vec::new(),
                     reasoning: String::new(),
+                    calls: Vec::new(),
+                    native: false,
                     finish_reason: None,
                     at: None,
                     by: None,
@@ -1726,6 +1730,8 @@ mod layout_tests {
                 text: "look at this".into(),
                 images: vec![img.clone()],
                 reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
                 finish_reason: None,
                 at: None,
                 by: None,

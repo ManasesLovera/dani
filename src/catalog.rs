@@ -456,6 +456,17 @@ pub fn supported_effort<'a>(provider: ProviderId, id: &str, effort: &'a str) -> 
     }
 }
 
+/// Whether an OpenCode Go model needs its earlier `reasoning_content` sent back
+/// with the history. Without it these models re-plan from zero after every
+/// tool call. Mirrors the `interleaved` field in OpenCode's model list.
+pub fn echoes_reasoning(id: &str) -> bool {
+    [
+        "deepseek-", "glm-", "kimi-", "mimo-", "hy4", "step-", "longcat-", "minimax-m3.1", "minimax-m4",
+    ]
+    .iter()
+    .any(|prefix| id.starts_with(prefix))
+}
+
 pub fn models_for(provider: ProviderId) -> impl Iterator<Item = &'static ModelInfo> {
     MODELS
         .iter()

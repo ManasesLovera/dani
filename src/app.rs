@@ -41,6 +41,11 @@ pub struct ChatMessage {
     pub images: Vec<ImageAttachment>,
     /// Streamed reasoning/thinking text from models that expose it.
     pub reasoning: String,
+    /// Tool calls that arrived through native function calling, kept apart
+    /// from `text` so prose that mentions a call block cannot hide them.
+    pub calls: Vec<tools::Block>,
+    /// The provider has native function calling.
+    pub native: bool,
     /// Why the provider stopped the reply, when it reports a reason.
     pub finish_reason: Option<String>,
     /// Internal-only: when the human typed this message, or when an assistant
@@ -49,6 +54,28 @@ pub struct ChatMessage {
     /// Internal-only: provider/model that authored an assistant turn. Never
     /// shown in the transcript.
     pub by: Option<String>,
+}
+
+impl ChatMessage {
+    /// The reply split into prose and tool calls, or None without any call.
+    pub fn parsed(&self) -> Option<tools::ParsedReply> {
+        if self.calls.is_empty() {
+            return tools::parse(&self.text);
+        }
+        Some(tools::ParsedReply {
+            text: self.text.clone(),
+            calls: self.calls.clone(),
+        })
+    }
+
+    /// Where an unfinished or malformed call block starts. With native calling
+    /// a bare `<tool_call>` is just prose; only leaked DSML markup counts.
+    pub fn broken_call(&self) -> Option<usize> {
+        if self.native && !tools::has_dsml_marker(&self.text) {
+            return None;
+        }
+        tools::call_marker(&self.text)
+    }
 }
 
 /// A prompt typed before the current turn finished, with the time it was typed.
@@ -173,7 +200,6 @@ pub struct App {
     tool_queue: VecDeque<tools::Block>,
     pub running_tool: Option<ToolCall>,
     pub tool_rx: Option<Receiver<String>>,
-    pub tool_round: u32,
     pub scroll: u16,
     pub tick: u64,
     pub last_key_tick: u64,
@@ -220,6 +246,8 @@ impl App {
                 text: "Chat is live. Streaming responses come from the selected provider.".into(),
                 images: Vec::new(),
                 reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
                 finish_reason: None,
                 at: None,
                 by: None,
@@ -230,6 +258,8 @@ impl App {
                     .into(),
                 images: Vec::new(),
                 reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
                 finish_reason: None,
                 at: None,
                 by: None,
@@ -242,6 +272,8 @@ impl App {
                 text: "Ignoring unknown provider in config.toml.".into(),
                 images: Vec::new(),
                 reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
                 finish_reason: None,
                 at: None,
                 by: None,
@@ -256,6 +288,8 @@ impl App {
                 text: "Ignoring unknown model in config.toml.".into(),
                 images: Vec::new(),
                 reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
                 finish_reason: None,
                 at: None,
                 by: None,
@@ -292,7 +326,6 @@ impl App {
             tool_queue: VecDeque::new(),
             running_tool: None,
             tool_rx: None,
-            tool_round: 0,
             scroll: 0,
             tick: 0,
             last_key_tick: 0,
@@ -924,12 +957,13 @@ impl App {
             text,
             images,
             reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
             finish_reason: None,
             at: Some(at),
             by: None,
         });
 
-        self.tool_round = 0;
         self.pending_tool = None;
         self.tool_queue.clear();
         self.send_request();
@@ -974,6 +1008,8 @@ impl App {
             text: String::new(),
             images: Vec::new(),
             reasoning: String::new(),
+            calls: Vec::new(),
+            native: self.provider == ProviderId::OpencodeGo,
             finish_reason: None,
             at: None,
             by: Some(format!("{} ({})", self.provider.label(), self.model)),
@@ -1074,6 +1110,8 @@ impl App {
             text,
             images: Vec::new(),
             reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
             finish_reason: None,
             at: Some(timestamp()),
             by: None,
@@ -1081,12 +1119,6 @@ impl App {
     }
 
     fn continue_after_tool(&mut self) {
-        if self.tool_round >= 24 {
-            self.system("Stopped after too many tool steps.".to_string());
-            return;
-        }
-
-        self.tool_round += 1;
         self.scroll = 0;
         self.send_request();
     }
@@ -1102,12 +1134,10 @@ impl App {
             return;
         };
 
-        let text = self.messages[index].text.clone();
-        let Some(parsed) = tools::parse(&text) else {
-            if tools::call_marker(&text).is_some() {
-                self.push_tool_result(
-                    "Could not read that tool call (bad name or arguments). Try again.".to_string(),
-                );
+        let message = &self.messages[index];
+        let Some(parsed) = message.parsed() else {
+            if message.broken_call().is_some() {
+                self.push_tool_result(tools::UNREADABLE_CALL.to_string());
                 self.continue_after_tool();
             }
             return;
@@ -1121,11 +1151,12 @@ impl App {
     /// once none are left, the results go back to the model together.
     fn advance_tools(&mut self) {
         while let Some(block) = self.tool_queue.pop_front() {
-            let Some(call) = block.call else {
-                self.push_tool_result(
-                    "Could not read that tool call (bad name or arguments). Try again.".to_string(),
-                );
-                continue;
+            let call = match block.call {
+                Ok(call) => call,
+                Err(problem) => {
+                    self.push_tool_result(problem);
+                    continue;
+                }
             };
             match tools::decision(self.mode(), &call) {
                 tools::ToolDecision::Allow => return self.run_tool(call),
@@ -1135,7 +1166,10 @@ impl App {
                 }
                 tools::ToolDecision::Block => {
                     let name = call.name();
-                    self.push_tool_result(format!("Tool {name} blocked by {} mode.", self.mode()));
+                    self.push_tool_result(format!(
+                        "Tool {name} is blocked in {} mode. Do not retry it; answer without it.",
+                        self.mode()
+                    ));
                 }
             }
         }
@@ -1154,10 +1188,7 @@ impl App {
                 Ok(LlmEvent::Reasoning(text)) => self.append_reasoning(&text),
                 Ok(LlmEvent::FinishReason(reason)) => self.set_finish_reason(&reason),
                 Ok(LlmEvent::ToolCall { name, arguments }) => {
-                    let args = serde_json::from_str(&arguments)
-                        .unwrap_or_else(|_| serde_json::json!({}));
-                    let block = tools::canonical_block(&name, &args);
-                    self.append_assistant(&format!("\n{block}"));
+                    self.append_call(&name, &arguments);
                 }
                 Ok(LlmEvent::Usage(usage)) => self.apply_usage_update(usage),
                 Ok(LlmEvent::Error(err)) => {
@@ -1274,15 +1305,16 @@ impl App {
                         role: TurnRole::User,
                         text: message.text.clone(),
                         images: message.images.clone(),
+                        reasoning: String::new(),
                         native: None,
                         tool_call_id: None,
                         at: message.at.clone(),
                         by: None,
                     });
                 }
-                Role::Assistant if !message.text.is_empty() => {
+                Role::Assistant if !message.text.is_empty() || !message.calls.is_empty() => {
                     close_calls(&mut turns, &mut open);
-                    let native = tools::parse(&message.text).map(|parsed| NativeReply {
+                    let native = message.parsed().map(|parsed| NativeReply {
                         prose: parsed.text,
                         calls: parsed
                             .calls
@@ -1303,10 +1335,17 @@ impl App {
                                 .map(|call| (call.id.clone(), message.by.clone())),
                         );
                     }
+                    // The CLI providers read calls from the text itself.
+                    let mut text = message.text.clone();
+                    for block in &message.calls {
+                        text.push('\n');
+                        text.push_str(&tools::canonical_block(&block.name, &block.args));
+                    }
                     turns.push(ChatTurn {
                         role: TurnRole::Assistant,
-                        text: message.text.clone(),
+                        text,
                         images: Vec::new(),
+                        reasoning: message.reasoning.clone(),
                         native,
                         tool_call_id: None,
                         at: message.at.clone(),
@@ -1341,8 +1380,9 @@ impl App {
             self.provider.label(),
             self.model,
         );
-        let context = format!(
-            "This is a multi-provider harness: the conversation can mix replies from \
+        // Keep this prompt identical between requests: anything that changes, such
+        // as a clock, stops providers from reusing their prompt cache.
+        let context = "This is a multi-provider harness: the conversation can mix replies from \
              different models and providers (OpenCode Go, Claude, Antigravity), and you \
              may be answering a conversation another model started or continued.\n\
              Every message sent to you carries an internal tag in square brackets. User \
@@ -1350,14 +1390,17 @@ impl App {
              with the provider/model that generated them and the time its reply finished; \
              tool results with the model that requested the call and when it returned. \
              Use these tags for provenance and timing, but never repeat or mention them \
-             to the user unless the user explicitly asks.\n\
-             Current local time: {}.\n",
-            timestamp()
-        );
+             to the user unless the user explicitly asks. The newest tag is the current \
+             time, to within moments.\n";
         let outro = format!(
             "Stay strictly within the user's request: do exactly what was asked and \
-             nothing more. Do not run builds, tests or commands, or reformat code, \
-             unless asked to.\n\
+             nothing more. Reading, listing and searching are always fine, including \
+             read-only shell commands. Do not run builds, tests or commands that change \
+             anything, or reformat code, unless asked to.\n\
+             When asked for a change, gather only the context it needs and then make it \
+             with edit_file or write_file. Do not re-read what you already have or \
+             reopen decisions you already made. If a small detail is unclear, pick the \
+             sensible option and mention it at the end.\n\
              Current permission mode is {}. Respect it and keep answers brief.",
             self.mode()
         );
@@ -1381,7 +1424,7 @@ impl App {
              </tool_call>\n\
              Available tools:\n\
              - bash: {{\"command\": string}} run a shell command\n\
-             - read_file: {{\"path\": string}} read a file\n\
+             - read_file: {{\"path\": string, \"offset\": number?, \"limit\": number?}} read a file; long files come in pages, offset is the first line\n\
              - write_file: {{\"path\": string, \"content\": string}} write a file\n\
              - edit_file: {{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool}} replace text in a file (old_string must be unique unless replace_all is true)\n\
              - search_web: {{\"query\": string, \"num_results\": number}} search the web with Exa (works without a key)\n\
@@ -1401,6 +1444,21 @@ impl App {
             .find(|message| message.role == Role::Assistant)
         {
             message.text.push_str(text);
+        }
+    }
+
+    fn append_call(&mut self, name: &str, arguments: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            // The finish reason always arrives before the calls.
+            let cut_off = message.finish_reason.as_deref() == Some("length");
+            message
+                .calls
+                .push(tools::Block::native(name, arguments, cut_off));
         }
     }
 
@@ -1449,7 +1507,7 @@ impl App {
             .find(|message| message.role == Role::Assistant)
         {
             message.at.get_or_insert_with(timestamp);
-            if message.text.is_empty() {
+            if message.text.is_empty() && message.calls.is_empty() {
                 let thought = !message.reasoning.trim().is_empty();
                 message.text = match (message.finish_reason.as_deref(), thought) {
                     (Some("length"), true) => {
@@ -1572,7 +1630,6 @@ impl App {
         self.running_tool = None;
         self.pending_tool = None;
         self.tool_queue.clear();
-        self.tool_round = 0;
         self.claude_inflight = false;
         self.claude_session = None;
         self.opencode_session = new_opencode_session();
@@ -1617,6 +1674,8 @@ impl App {
             text,
             images: Vec::new(),
             reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
             finish_reason: None,
             at: None,
             by: None,
@@ -1640,6 +1699,7 @@ fn tool_turn(
         role: TurnRole::User,
         text: format!("Tool result:\n{result}"),
         images: Vec::new(),
+        reasoning: String::new(),
         native: None,
         tool_call_id: id,
         at,
@@ -1719,6 +1779,8 @@ mod tool_batch_tests {
             text: text.to_string(),
             images: Vec::new(),
             reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
             finish_reason: None,
             at: None,
             by: Some("Claude (claude-sonnet-5-5)".to_string()),
@@ -1753,6 +1815,8 @@ mod tool_batch_tests {
             text: "stop".to_string(),
             images: Vec::new(),
             reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
             finish_reason: None,
             at: Some(timestamp()),
             by: None,
@@ -1768,6 +1832,69 @@ mod tool_batch_tests {
 }
 
 #[cfg(test)]
+mod native_call_tests {
+    use super::*;
+
+    fn native_app(text: &str) -> App {
+        let mut app = App::new();
+        app.messages.clear();
+        app.provider = ProviderId::OpencodeGo;
+        app.messages.push(ChatMessage {
+            role: Role::Assistant,
+            text: text.to_string(),
+            images: Vec::new(),
+            reasoning: "plan: read it, then edit".to_string(),
+            calls: Vec::new(),
+            native: true,
+            finish_reason: None,
+            at: None,
+            by: None,
+        });
+        app
+    }
+
+    #[test]
+    fn prose_mentioning_a_call_block_does_not_hide_the_real_call() {
+        let mut app = native_app("I'll change how `<tool_call>` is parsed.");
+        app.append_call("read_file", r#"{"path":"src/tools.rs"}"#);
+
+        let parsed = app.messages[0].parsed().unwrap();
+        assert_eq!(parsed.calls.len(), 1);
+        assert!(parsed.calls[0].call.is_ok());
+        assert!(parsed.text.contains("`<tool_call>`"));
+    }
+
+    #[test]
+    fn prose_mentioning_a_call_block_ends_the_turn() {
+        let mut app = native_app("The `<tool_call>` tag is parsed in tools.rs.");
+        app.finish_response();
+        assert_eq!(app.messages.len(), 1);
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn system_prompt_has_no_clock() {
+        let prompt = native_app("").system_prompt();
+        let today = &timestamp()[..10];
+        assert!(!prompt.contains(today));
+    }
+
+    #[test]
+    fn history_keeps_reasoning_and_calls_without_prose() {
+        let mut app = native_app("");
+        app.append_call("read_file", r#"{"path":"a"}"#);
+        app.finish_assistant();
+        app.push_tool_result("contents".to_string());
+
+        let turns = app.chat_history();
+        assert_eq!(turns[0].reasoning, "plan: read it, then edit");
+        assert_eq!(turns[0].native.as_ref().unwrap().prose, "");
+        assert!(turns[0].text.contains("<tool_call>"));
+        assert!(turns[1].tool_call_id.is_some());
+    }
+}
+
+#[cfg(test)]
 mod reasoning_tests {
     use super::*;
 
@@ -1779,6 +1906,8 @@ mod reasoning_tests {
             text: String::new(),
             images: Vec::new(),
             reasoning: reasoning.to_string(),
+            calls: Vec::new(),
+            native: false,
             finish_reason: finish.map(str::to_string),
             at: None,
             by: None,

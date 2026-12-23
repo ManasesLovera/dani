@@ -120,7 +120,8 @@ dani exposes eight tools to the model: `bash` (run a shell command),
 `old_string` must be unique unless `replace_all` is true), `glob` (find files
 by pattern, newest first), `grep` (regex search of file contents, optionally
 filtered by a glob), `search_web` (Exa web search), and `fetch_web` (fetch a
-page and convert HTML to Markdown). `glob` and `grep` respect `.gitignore`. The
+page and convert HTML to Markdown). `read_file` returns long files in pages,
+continued with `offset` and `limit` (in lines). `glob` and `grep` respect `.gitignore`. The
 model can ask for several calls in one reply (OpenCode Go through native
 function calling, the others through consecutive `<tool_call>` blocks). dani
 runs them in order, returns all the results together, and continues the turn.
@@ -140,7 +141,7 @@ Exa's anonymous hosted endpoint otherwise.
 
 When a call needs approval, a "Permission required" panel appears; press
 `y`/`Enter` to approve or `n`/`Esc` to deny. Denials are returned to the model so
-it can adjust, and a turn stops after 24 rounds of tool calls.
+it can adjust. There is no limit on tool rounds; interrupt a turn to stop it.
 
 > [!caution]
 > `auto` mode runs arbitrary shell commands and writes files without asking.

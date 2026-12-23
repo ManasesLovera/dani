@@ -13,7 +13,13 @@ const MAX_OUTPUT: usize = 20_000;
 #[derive(Debug, Clone)]
 pub enum ToolCall {
     Bash { command: String },
-    ReadFile { path: String },
+    ReadFile {
+        path: String,
+        /// First line to return, counted from 1.
+        offset: Option<usize>,
+        /// Most lines to return.
+        limit: Option<usize>,
+    },
     WriteFile { path: String, content: String },
     EditFile {
         path: String,
@@ -57,7 +63,18 @@ impl ToolCall {
     pub fn summary(&self) -> String {
         match self {
             ToolCall::Bash { command } => format!("bash: {command}"),
-            ToolCall::ReadFile { path } => format!("read_file: {path}"),
+            ToolCall::ReadFile {
+                path,
+                offset,
+                limit,
+            } => match (offset, limit) {
+                (None, None) => format!("read_file: {path}"),
+                (from, None) => format!("read_file: {path} (from line {})", from.unwrap_or(1)),
+                (from, Some(limit)) => format!(
+                    "read_file: {path} (from line {}, {limit} lines)",
+                    from.unwrap_or(1)
+                ),
+            },
             ToolCall::WriteFile { path, content } => {
                 format!("write_file: {path} ({} bytes)", content.len())
             }
@@ -124,19 +141,20 @@ pub fn decision(mode: &str, call: &ToolCall) -> ToolDecision {
 }
 
 /// One tool-call block from an assistant reply.
+#[derive(Debug, Clone)]
 pub struct Block {
     pub name: String,
     /// Arguments exactly as the model supplied them.
     pub args: Value,
-    /// None when the name is unknown or the arguments are unusable.
-    pub call: Option<ToolCall>,
+    /// The error tells the model what was wrong with the call.
+    pub call: Result<ToolCall, String>,
 }
 
 impl Block {
     fn new(name: &str, args: Value) -> Self {
         Block {
             name: name.to_string(),
-            call: build_call(name, &args),
+            call: build_call(name, &args).ok_or_else(|| describe_bad_call(name, &args)),
             args,
         }
     }
@@ -145,8 +163,70 @@ impl Block {
         Block {
             name: "invalid".to_string(),
             args: json!({}),
-            call: None,
+            call: Err(UNREADABLE_CALL.to_string()),
         }
+    }
+
+    /// A call from native function calling. `cut_off` is set when the reply
+    /// ended at the output token limit.
+    pub fn native(name: &str, arguments: &str, cut_off: bool) -> Self {
+        let raw = if arguments.trim().is_empty() { "{}" } else { arguments };
+        match serde_json::from_str(raw) {
+            Ok(args) => Block::new(name, args),
+            Err(err) => Block {
+                name: name.to_string(),
+                args: json!({}),
+                call: Err(if cut_off {
+                    format!(
+                        "The {name} call was not run: its arguments were cut off by the output \
+                         token limit. Do not send the same call again. Split the work into \
+                         smaller calls, such as writing the first part of a file and adding \
+                         the rest with edit_file."
+                    )
+                } else {
+                    format!("The {name} call was not run: its arguments are not valid JSON ({err}).")
+                }),
+            },
+        }
+    }
+}
+
+pub const UNREADABLE_CALL: &str = "The tool call was not run: its block is incomplete or not \
+    valid JSON. Send one complete block per call; if it was very long, split it into smaller calls.";
+
+/// Explains why `build_call` rejected a call.
+fn describe_bad_call(name: &str, args: &Value) -> String {
+    let schemas = schemas();
+    let tools = schemas.as_array().map(Vec::as_slice).unwrap_or_default();
+    let named = |tool: &&Value| tool.pointer("/function/name").and_then(Value::as_str) == Some(name);
+    let list = |values: Vec<&str>| values.join(", ");
+
+    match tools.iter().find(named) {
+        Some(tool) => {
+            let required = tool
+                .pointer("/function/parameters/required")
+                .and_then(Value::as_array)
+                .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let given = args
+                .as_object()
+                .map(|map| map.keys().map(String::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            format!(
+                "The {name} call was not run: missing or invalid arguments. Required: {}. Received: {}.",
+                list(required),
+                if given.is_empty() { "none".to_string() } else { list(given) }
+            )
+        }
+        None => format!(
+            "The call was not run: could not use {name:?} with those arguments. Available tools: {}.",
+            list(
+                tools
+                    .iter()
+                    .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+                    .collect()
+            )
+        ),
     }
 }
 
@@ -183,6 +263,11 @@ pub fn call_marker(text: &str) -> Option<usize> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// True when a reply holds DeepSeek's markup, which is never ordinary prose.
+pub fn has_dsml_marker(text: &str) -> bool {
+    DSML_OPEN.is_match(text)
 }
 
 /// Canonical text form of a call, as stored in the assistant message.
@@ -319,14 +404,13 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
         },
         "read_file" | "read" => ToolCall::ReadFile {
             path: args.get("path").and_then(Value::as_str)?.to_string(),
+            offset: opt_usize(args, "offset"),
+            limit: opt_usize(args, "limit"),
         },
         "write_file" | "write" => ToolCall::WriteFile {
             path: args.get("path").and_then(Value::as_str)?.to_string(),
-            content: args
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            // Required: defaulting to "" would wipe the file.
+            content: args.get("content").and_then(Value::as_str)?.to_string(),
         },
         "edit_file" | "edit" => ToolCall::EditFile {
             path: args.get("path").and_then(Value::as_str)?.to_string(),
@@ -395,8 +479,14 @@ pub fn schemas() -> Value {
     json!([
         tool("bash", "Run a shell command.",
             json!({"command": {"type": "string"}}), &["command"]),
-        tool("read_file", "Read a file.",
-            json!({"path": {"type": "string"}}), &["path"]),
+        tool("read_file",
+            "Read a file. Long files come in pages; the last line says which offset continues.",
+            json!({
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "description": "First line to read, from 1."},
+                "limit": {"type": "integer", "description": "Most lines to return."},
+            }),
+            &["path"]),
         tool("write_file", "Create or overwrite a file.",
             json!({"path": {"type": "string"}, "content": {"type": "string"}}),
             &["path", "content"]),
@@ -433,7 +523,11 @@ pub fn schemas() -> Value {
 pub fn execute(call: &ToolCall) -> String {
     match call {
         ToolCall::Bash { command } => run_bash(command),
-        ToolCall::ReadFile { path } => run_read(path),
+        ToolCall::ReadFile {
+            path,
+            offset,
+            limit,
+        } => run_read(path, *offset, *limit),
         ToolCall::WriteFile { path, content } => run_write(path, content),
         ToolCall::EditFile {
             path,
@@ -461,6 +555,15 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// Some models send numbers as strings.
+fn opt_usize(args: &Value, key: &str) -> Option<usize> {
+    let value = args.get(key)?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .and_then(|number| usize::try_from(number).ok())
 }
 
 const MAX_GLOB_RESULTS: usize = 200;
@@ -614,11 +717,54 @@ fn run_bash(command: &str) -> String {
     truncate(format!("exit {code}\n{text}"))
 }
 
-fn run_read(path: &str) -> String {
+fn run_read(path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
     match fs::read_to_string(path) {
-        Ok(text) => truncate(text),
+        Ok(text) => page(&text, offset, limit),
         Err(err) => format!("Error reading {path}: {err}"),
     }
+}
+
+/// Whole lines from `offset`, up to `limit` lines and `MAX_OUTPUT` bytes, with
+/// a note on how to continue when the file goes on.
+fn page(text: &str, offset: Option<usize>, limit: Option<usize>) -> String {
+    let first = offset.unwrap_or(1).max(1);
+    let limit = limit.unwrap_or(usize::MAX).max(1);
+    let total = text.lines().count();
+    if first > total && first > 1 {
+        return format!("Error: offset {first} is past the end of the file ({total} lines).");
+    }
+
+    let mut out = String::new();
+    let mut last = first - 1;
+    let mut cut_line = false;
+    for line in text.split_inclusive('\n').skip(first - 1).take(limit) {
+        if out.len() + line.len() > MAX_OUTPUT {
+            // A single oversized line still has to make progress.
+            if out.is_empty() {
+                out.push_str(&line[..char_floor(line, MAX_OUTPUT)]);
+                cut_line = true;
+                last += 1;
+            }
+            break;
+        }
+        out.push_str(line);
+        last += 1;
+    }
+
+    if last < total || cut_line {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("… (lines {first}-{last} of {total}"));
+        if cut_line {
+            out.push_str(&format!("; line {last} is too long and was cut"));
+        }
+        if last < total {
+            out.push_str(&format!("; continue with offset {}", last + 1));
+        }
+        out.push(')');
+    }
+    out
 }
 
 fn run_write(path: &str, content: &str) -> String {
@@ -925,9 +1071,17 @@ fn snippet_text(text: &str) -> String {
     collapsed.chars().take(200).collect()
 }
 
+/// Largest index up to `max` that does not split a character.
+fn char_floor(text: &str, max: usize) -> usize {
+    (0..=max.min(text.len()))
+        .rev()
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(0)
+}
+
 fn truncate(mut text: String) -> String {
     if text.len() > MAX_OUTPUT {
-        text.truncate(MAX_OUTPUT);
+        text.truncate(char_floor(&text, MAX_OUTPUT));
         text.push_str("\n… (output truncated)");
     }
     text
@@ -997,7 +1151,7 @@ mod tests {
             .expect("parses")
             .calls
             .iter()
-            .map(|b| b.call.is_some())
+            .map(|b| b.call.is_ok())
             .collect();
         assert_eq!(usable, vec![false, true, false]);
     }
@@ -1061,6 +1215,8 @@ mod tests {
         };
         let read = ToolCall::ReadFile {
             path: "/tmp/x".into(),
+            offset: None,
+            limit: None,
         };
         assert_eq!(decision("plan", &bash), ToolDecision::Block);
         assert_eq!(decision("plan", &read), ToolDecision::Allow);
@@ -1197,5 +1353,45 @@ mod tests {
         let plain = "{\"result\":{\"content\":[]}}";
         assert!(parse_sse_json(plain).is_some());
         assert!(parse_sse_json("not json").is_none());
+    }
+
+    #[test]
+    fn long_files_are_read_in_pages_without_gaps() {
+        let text: String = (1..=3000).map(|n| format!("línea {n} │\n")).collect();
+        let mut seen = String::new();
+        let mut offset = 1;
+        loop {
+            let out = page(&text, Some(offset), None);
+            let Some((body, note)) = out.rsplit_once("… (lines") else {
+                seen.push_str(&out);
+                break;
+            };
+            assert!(body.len() <= MAX_OUTPUT);
+            seen.push_str(body);
+            let (_, next) = note.split_once("continue with offset ").unwrap();
+            offset = next.trim_end_matches(')').parse().unwrap();
+        }
+        assert_eq!(seen, text);
+
+        assert!(page(&text, Some(5), Some(2)).starts_with("línea 5 │\nlínea 6 │\n… (lines 5-6"));
+        assert!(page(&text, Some(9999), None).starts_with("Error: offset"));
+        assert_eq!(page("", None, None), "");
+    }
+
+    #[test]
+    fn truncation_never_splits_a_character() {
+        let text = format!("{}é tail", "a".repeat(MAX_OUTPUT - 1));
+        assert!(truncate(text.clone()).contains("truncated"));
+        assert!(page(&text, None, None).contains("line 1 is too long"));
+    }
+
+    #[test]
+    fn bad_native_calls_say_what_was_wrong() {
+        let cut = Block::native("write_file", r#"{"path":"a","content":"fn"#, true);
+        assert!(cut.call.unwrap_err().contains("output token limit"));
+        let missing = Block::native("write_file", r#"{"path":"a"}"#, false);
+        assert!(missing.call.unwrap_err().contains("Required: path, content. Received: path"));
+        let unknown = Block::native("teleport", "", false);
+        assert!(unknown.call.unwrap_err().contains("Available tools: bash"));
     }
 }
