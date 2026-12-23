@@ -989,7 +989,7 @@ impl App {
             native: false,
             finish_reason: None,
             at: Some(at),
-            by: None,
+            by: Some(self.model_tag()),
         });
 
         self.pending_tool = None;
@@ -1044,7 +1044,7 @@ impl App {
             native: self.provider == ProviderId::OpencodeGo,
             finish_reason: None,
             at: None,
-            by: Some(format!("{} ({})", self.provider.label(), self.model)),
+            by: Some(self.model_tag()),
         });
 
         thread::spawn(move || llm::run(request, tx, worker_cancel));
@@ -1366,7 +1366,7 @@ impl App {
                         native: None,
                         tool_call_id: None,
                         at: message.at.clone(),
-                        by: None,
+                        by: message.by.clone(),
                     });
                 }
                 Role::Assistant if !message.text.is_empty() || !message.calls.is_empty() => {
@@ -1427,28 +1427,33 @@ impl App {
         turns
     }
 
+    /// The provider and model that tag messages, e.g. "Claude (claude-sonnet-5-6)".
+    fn model_tag(&self) -> String {
+        format!("{} ({})", self.provider.label(), self.model)
+    }
+
     fn system_prompt(&self) -> String {
         let intro = format!(
             "You are dani, a concise coding assistant running in a terminal.\n\
              Working directory: {}\n\
-             Provider: {} ({})\n\
+             The latest message was sent to you, model {} via {}. If asked what model \
+             you are, answer with that.\n\
              You can use tools to inspect and modify this computer.\n",
             self.path,
-            self.provider.label(),
             self.model,
+            self.provider.label(),
         );
         // Keep this prompt identical between requests: anything that changes, such
         // as a clock, stops providers from reusing their prompt cache.
-        let context = "This is a multi-provider harness: the conversation can mix replies from \
-             different models and providers (OpenCode Go, Claude, Antigravity), and you \
-             may be answering a conversation another model started or continued.\n\
-             Every message sent to you carries an internal tag in square brackets. User \
-             turns are tagged with the local time the human typed them; assistant turns \
-             with the provider/model that generated them and the time its reply finished; \
-             tool results with the model that requested the call and when it returned. \
-             Use these tags for provenance and timing, but never repeat or mention them \
-             to the user unless the user explicitly asks. The newest tag is the current \
-             time, to within moments.\n";
+        let context = "Harness: the user can switch provider (Ctrl+O: OpenCode Go, Claude, \
+             Antigravity), model (/model), permission mode (Shift+Tab) and effort (/effort) \
+             at any time, attach images (Ctrl+V, drag-and-drop, /attach), queue messages \
+             while you work, interrupt (Esc) and /clear. You have no subagents, MCP \
+             servers or memory across sessions.\n\
+             Messages carry internal [tags]: user turns name the model they were sent to \
+             and when; assistant turns the model that wrote them; tool results the model \
+             that called. Trust them to say which model handled each message. Do not \
+             mention tags unless asked. The newest tag is about the current time.\n";
         let outro = format!(
             "Stay strictly within the user's request: do exactly what was asked and \
              nothing more. Reading, listing and searching are always fine, including \
@@ -1958,6 +1963,26 @@ mod native_call_tests {
         app.finish_response();
         assert_eq!(app.messages.len(), 1);
         assert!(!app.busy());
+    }
+
+    #[test]
+    fn user_turns_keep_the_model_they_were_sent_to() {
+        let mut app = native_app("");
+        app.messages.clear();
+        app.messages.push(ChatMessage {
+            role: Role::User,
+            text: "hi".to_string(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: Some("Claude (claude-sonnet-5-6)".to_string()),
+        });
+
+        let turns = app.chat_history();
+        assert_eq!(turns[0].by.as_deref(), Some("Claude (claude-sonnet-5-6)"));
     }
 
     #[test]

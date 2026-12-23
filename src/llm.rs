@@ -298,9 +298,11 @@ fn turn_meta(turn: &ChatTurn) -> String {
                 (None, None) => String::new(),
             }
         }
-        TurnRole::User => match at {
-            Some(at) => format!("[user · {at}]"),
-            None => String::new(),
+        TurnRole::User => match (turn.by.as_deref(), at) {
+            (Some(by), Some(at)) => format!("[user to {by} · {at}]"),
+            (Some(by), None) => format!("[user to {by}]"),
+            (None, Some(at)) => format!("[user · {at}]"),
+            (None, None) => String::new(),
         },
         TurnRole::Assistant => {
             let mut bits = Vec::new();
