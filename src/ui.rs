@@ -987,6 +987,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
             }
             Role::Tool => tool_result_lines(&mut lines, &message.text, theme, width),
             Role::Notice => lines.push(notice_line(&message.text, theme)),
+            Role::Shell => shell_lines(&mut lines, message, theme, width),
             Role::System => {
                 for text_line in message.text.lines() {
                     lines.push(Line::from(Span::styled(
@@ -1030,6 +1031,33 @@ pub fn notice_line(text: &str, theme: Theme) -> Line<'static> {
         Span::styled("● ", Style::default().fg(color)),
         Span::styled(text.to_string(), Style::default().fg(theme.fg)),
     ])
+}
+
+/// A `!` command with all of its output, as the user asked to see it.
+pub fn shell_lines(
+    lines: &mut Vec<Line<'static>>,
+    message: &crate::app::ChatMessage,
+    theme: Theme,
+    width: u16,
+) {
+    for (index, line) in message.shell_command().lines().enumerate() {
+        let prefix = if index == 0 { "! " } else { "  " };
+        lines.push(user_message_line(prefix, line, index == 0, width, theme));
+    }
+    let (output, first) = match message.text.strip_prefix("exit 0\n") {
+        Some(output) => (output, theme.muted),
+        None if message.text.is_empty() => ("running…", theme.muted),
+        // The exit status of a failed command stands out.
+        None => (message.text.as_str(), theme.warn),
+    };
+    for (index, line) in output.lines().enumerate() {
+        let (prefix, color) = if index == 0 { ("  ⎿ ", first) } else { ("    ", theme.muted) };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(theme.muted)),
+            // Tabs are not drawn, which would glue columns together.
+            Span::styled(line.replace('\t', "    "), Style::default().fg(color)),
+        ]));
+    }
 }
 
 /// A tool call that is still streaming (or malformed): never show the raw
@@ -2434,6 +2462,32 @@ mod layout_tests {
 
         let rows = screen(&mut app);
         assert!(rows.iter().any(|row| row.contains("tokens)")), "{rows:#?}");
+    }
+
+    #[test]
+    fn shell_commands_and_their_output_are_visible_in_every_layout() {
+        for provider in ProviderId::ALL {
+            let mut app = App::new();
+            app.screen = Screen::Chat;
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            app.messages.clear();
+            app.run_shell("true");
+            app.chat.stop();
+            let shows = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+
+            let rows = screen(&mut app);
+            assert!(shows(&rows, "! true") && shows(&rows, "running…"), "{rows:#?}");
+
+            app.messages[0].text = "exit 0\none\ntwo\nthree\nfour".into();
+            let rows = screen(&mut app);
+            assert!(shows(&rows, "⎿ one") && shows(&rows, "four"), "{rows:#?}");
+            assert!(!shows(&rows, "exit 0"), "{rows:#?}");
+
+            app.messages[0].text = "exit 2\nbad".into();
+            let rows = screen(&mut app);
+            assert!(shows(&rows, "⎿ exit 2") && shows(&rows, "bad"), "{rows:#?}");
+        }
     }
 
     #[test]

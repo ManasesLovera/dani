@@ -157,12 +157,17 @@ pub fn transcript_lines(
                 lines.push(ui::notice_line(&message.text, theme));
                 lines.push(Line::from(""));
             }
+            Role::Shell => {
+                group.flush(&mut lines, app.tick, theme, width);
+                ui::shell_lines(&mut lines, message, theme, width);
+                lines.push(Line::from(""));
+            }
             Role::User => {
                 group.flush(&mut lines, app.tick, theme, width);
                 user_message(&mut lines, message, theme, width);
             }
             Role::Assistant => {
-                let active = last == Some(index) && app.awaiting();
+                let active = last == Some(index) && app.awaiting() && app.shell.is_none();
                 let results: Vec<&str> = app.messages[index + 1..]
                     .iter()
                     .take_while(|next| !matches!(next.role, Role::User | Role::Assistant))

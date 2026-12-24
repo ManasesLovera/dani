@@ -185,6 +185,7 @@ fn run(
         app.poll_llm();
         app.poll_usage();
         app.poll_tool();
+        app.poll_shell();
         app.poll_queue();
         app.poll_tasks();
         app.tick = app.tick.wrapping_add(1);

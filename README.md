@@ -56,6 +56,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `Ctrl+V` / `Alt+V` | Paste an image (or text) from the system clipboard |
 | Drag and drop | Drop image files (PNG, JPEG, GIF, WebP) into the terminal to attach them |
 | `/attach <path>` | Attach an image file by path |
+| `!<command>` | Run a shell command directly, without the model, which sees the command and its output with your next message |
 | `Shift+Enter` or `Ctrl+J` | Insert a newline (`Shift+Enter` needs a terminal with kitty keyboard protocol support) |
 | `Left` / `Right` | Move the input cursor one character |
 | `Up` / `Down` | Move the input cursor one line |
