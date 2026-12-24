@@ -89,7 +89,7 @@ pub fn branch_name(title: &str) -> String {
     format!("{kind}/{}", slug(rest))
 }
 
-fn slug(title: &str) -> String {
+pub fn slug(title: &str) -> String {
     let mut out = String::new();
     for ch in title.to_lowercase().chars() {
         if out.len() >= 40 {

@@ -43,6 +43,9 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |
 | `src/workspace.rs` | git worktree and branch per coding task |
 | `src/sidebar.rs` | task panel: list and detail views |
+| `src/sessions.rs` | session files: saving, listing, deleting |
+| `src/session_picker.rs` | the current session and the `/sessions` popup |
+| `src/viewer.rs` | the `dani sessions` screen |
 | `src/process.rs` | child processes that stop with their parent |
 | `src/ui.rs` | shared chat layout, `draw_transcript`, pickers, command palette |
 | `src/claude_view.rs` | Claude Code-style transcript, spinner and approval sheet |

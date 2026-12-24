@@ -21,6 +21,7 @@ use crate::input_box::Input;
 use crate::llm;
 use crate::question::{self, Outcome};
 use crate::selection::{self, Pos, Region, Selection, Unit};
+use crate::session_picker::{ActiveSession, SessionsPicker};
 use crate::sidebar::Sidebar;
 use crate::runner::{BoardCall, MainContext, ReplyKind, Request, RunnerClient};
 use crate::tasks::{Board, Task};
@@ -105,11 +106,9 @@ pub struct QueuedPrompt {
     pub at: String,
 }
 
-/// The working directory, fixed when dani starts.
-pub fn cwd() -> &'static std::path::Path {
-    static CWD: std::sync::LazyLock<std::path::PathBuf> =
-        std::sync::LazyLock::new(|| std::env::current_dir().unwrap_or_default());
-    &CWD
+/// The working directory; it follows the session.
+pub fn cwd() -> PathBuf {
+    std::env::current_dir().unwrap_or_default()
 }
 
 /// The local date/time with its UTC offset, used for internal message tags.
@@ -207,11 +206,12 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 12] = [
+pub const SLASH_COMMANDS: [SlashCommand; 13] = [
     SlashCommand { name: "/attach", arg: Some("<path>"), description: "Attach an image file to the next message" },
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
+    SlashCommand { name: "/sessions", arg: None, description: "Switch to or delete a session" },
     SlashCommand { name: "/agents", arg: None, description: "Show agents and their tasks" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
     SlashCommand { name: "/settings", arg: None, description: "Set the OpenRouter API key" },
@@ -266,7 +266,7 @@ pub struct App {
     pub input: Input,
     /// Images staged on the current draft prompt.
     pub attachments: Vec<ImageAttachment>,
-    next_image_id: usize,
+    pub next_image_id: usize,
     /// Brief transient notice shown above the input (e.g. clipboard feedback).
     notice: Option<(String, Instant)>,
     /// Text being selected with the mouse, or still highlighted after a copy.
@@ -298,8 +298,8 @@ pub struct App {
     /// The task whose tool approval or question is on screen.
     pub agent_prompt: Option<usize>,
     /// Connection to the detached task runner (enabled by `main`).
-    runner: Option<RunnerClient>,
-    runner_enabled: bool,
+    pub runner: Option<RunnerClient>,
+    pub runner_enabled: bool,
     remote_pending: Option<u64>,
     snapshot_pending: Option<u64>,
     next_snapshot: u64,
@@ -309,6 +309,9 @@ pub struct App {
     pub commands: Option<CommandPalette>,
     pub theme_picker: Option<ThemePicker>,
     pub settings: Option<Settings>,
+    pub sessions: Option<SessionsPicker>,
+    /// Where the chat and tasks are saved.
+    pub session: Option<ActiveSession>,
     pub theme_choice: usize,
     pub auth_status: [AuthStatus; 3],
     pub tick: u64,
@@ -319,6 +322,22 @@ pub struct App {
     pub transcript_cache: RefCell<Option<crate::ui::TranscriptCache>>,
     /// Wrapped row count of rendered lines, keyed by width and content hash.
     pub line_rows: RefCell<std::collections::HashMap<(u16, u64), usize>>,
+}
+
+/// The messages a new chat opens with.
+pub fn intro_messages() -> Vec<ChatMessage> {
+    let message = |role, text: &str| ChatMessage {
+        role,
+        text: text.into(),
+        images: Vec::new(),
+        reasoning: String::new(),
+        calls: Vec::new(),
+        native: false,
+        finish_reason: None,
+        at: None,
+        by: None,
+    };
+    vec![message(Role::System, INTRO_STATUS), message(Role::Assistant, INTRO_HELP)]
 }
 
 pub struct ParsedEntry {
@@ -366,30 +385,7 @@ impl App {
             .and_then(|slug| theme::THEMES.iter().position(|(id, _)| *id == slug))
             .unwrap_or(1);
 
-        let mut messages = vec![
-            ChatMessage {
-                role: Role::System,
-                text: INTRO_STATUS.into(),
-                images: Vec::new(),
-                reasoning: String::new(),
-                calls: Vec::new(),
-                native: false,
-                finish_reason: None,
-                at: None,
-                by: None,
-            },
-            ChatMessage {
-                role: Role::Assistant,
-                text: INTRO_HELP.into(),
-                images: Vec::new(),
-                reasoning: String::new(),
-                calls: Vec::new(),
-                native: false,
-                finish_reason: None,
-                at: None,
-                by: None,
-            },
-        ];
+        let mut messages = intro_messages();
 
         if saved.provider.is_some() && saved_provider.is_none() {
             messages.push(ChatMessage {
@@ -459,6 +455,8 @@ impl App {
             commands: None,
             theme_picker: None,
             settings: None,
+            sessions: None,
+            session: None,
             theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
             tick: 0,
@@ -480,30 +478,25 @@ impl App {
         }
     }
 
-    /// Attaches to the project's background runner: loads saved tasks so old
-    /// results show up immediately, and listens to a live runner if one is up.
-    pub fn attach_runner(&mut self) {
+    /// Starts a session with an empty board, whose tasks a detached runner
+    /// carries out.
+    pub fn attach_sessions(&mut self) {
         self.runner_enabled = true;
-        let dir = crate::runner::state_dir(&self.cwd);
-        let saved = crate::runner::load_state(&dir);
-        let had_state = saved.is_some();
-        if let Some(state) = saved {
-            self.board.apply_state(state);
-        }
-        match RunnerClient::connect(&dir) {
-            Ok(client) => {
-                self.runner = Some(client);
-                self.snapshot_pending = None;
-                self.next_snapshot = 0;
-            }
-            Err(_) => {
-                // No runner: anything still marked running was interrupted.
-                self.board.mark_interrupted();
-                if had_state {
-                    let _ = crate::runner::save_state(&dir, &self.board.to_state());
-                }
-            }
-        }
+        self.start_session(crate::sessions::base_dir(), crate::runner::state_root());
+    }
+
+    pub fn set_runner(&mut self, client: RunnerClient) {
+        self.runner = Some(client);
+        self.snapshot_pending = None;
+        self.next_snapshot = 0;
+    }
+
+    /// Lets go of the runner and of everything still expected from it.
+    pub fn disconnect_runner(&mut self) {
+        self.runner = None;
+        self.remote_pending = None;
+        self.snapshot_pending = None;
+        self.pending_notices.clear();
     }
 
     fn ensure_runner(&mut self) -> bool {
@@ -513,22 +506,10 @@ impl App {
         if !self.runner_enabled {
             return false;
         }
-        let dir = match crate::runner::ensure_supervisor(&self.cwd) {
-            Ok(dir) => dir,
+        match self.start_runner() {
+            Ok(()) => true,
             Err(err) => {
                 self.system(format!("Could not start the task runner: {err}"));
-                return false;
-            }
-        };
-        match RunnerClient::connect(&dir) {
-            Ok(client) => {
-                self.runner = Some(client);
-                self.snapshot_pending = None;
-                self.next_snapshot = 0;
-                true
-            }
-            Err(err) => {
-                self.system(format!("Could not connect to the task runner: {err}"));
                 false
             }
         }
@@ -663,7 +644,8 @@ impl App {
             && self.picker.is_none()
             && self.commands.is_none()
             && self.theme_picker.is_none()
-            && self.settings.is_none();
+            && self.settings.is_none()
+            && self.sessions.is_none();
         if self.agent_prompt.is_none() && quiet {
             self.agent_prompt = self.board.needs_user();
         }
@@ -1068,6 +1050,7 @@ impl App {
         }
 
         if self.theme_picker.is_some()
+            || self.sessions.is_some()
             || self.commands.is_some()
         {
             return;
@@ -1180,6 +1163,11 @@ impl App {
 
         if self.theme_picker.is_some() {
             self.handle_theme_key(key);
+            return;
+        }
+
+        if self.sessions.is_some() {
+            self.handle_sessions_key(key);
             return;
         }
 
@@ -1686,7 +1674,7 @@ impl App {
         }
     }
 
-    fn select_model(&mut self, model: &'static ModelInfo, persist: bool) {
+    pub fn select_model(&mut self, model: &'static ModelInfo, persist: bool) {
         let changed = self.provider != model.provider || self.model != model.id;
         self.provider = model.provider;
         self.model = model.id;
@@ -1985,6 +1973,7 @@ impl App {
             "/agents" | "/tasks" => self.show_tasks(),
             "/theme" | "/themes" => self.open_theme_picker(),
             "/settings" => self.open_settings(),
+            "/sessions" => self.open_sessions(),
             "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
@@ -2073,7 +2062,7 @@ impl App {
         self.queue.clear();
     }
 
-    fn cleanup_temp_images(&self) {
+    pub fn cleanup_temp_images(&self) {
         for img in &self.attachments {
             img.cleanup();
         }
@@ -2090,8 +2079,11 @@ impl App {
     }
 
     fn show_help(&mut self) {
+        if let Some(label) = self.session_label() {
+            self.system(format!("Session: {label}"));
+        }
         self.system(
-            "Commands: /attach <path>, /model, /mode, /effort, /agents, /theme, /settings, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /attach <path>, /model, /mode, /effort, /sessions, /agents, /theme, /settings, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2140,8 +2132,10 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 12);
+        assert_eq!(names("/").len(), 13);
         assert_eq!(names("/set"), vec!["/settings"]);
+        assert_eq!(names("/sess"), vec!["/sessions"]);
+        assert_eq!(names("/se"), vec!["/sessions", "/settings"]);
     }
 
     #[test]
