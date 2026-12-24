@@ -1791,7 +1791,7 @@ fn draw_opencode_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Th
         .highlight_style(
             Style::default()
                 .bg(theme.accent)
-                .fg(Color::Black)
+                .fg(theme.highlight_fg())
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("> ");
@@ -1970,7 +1970,7 @@ fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette,
         .highlight_style(
             Style::default()
                 .bg(theme.accent)
-                .fg(Color::Black)
+                .fg(theme.highlight_fg())
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("> ");

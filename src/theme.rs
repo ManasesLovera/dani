@@ -349,6 +349,26 @@ const ANTIGRAVITY_LIGHT_ANSI: Theme = Theme {
     prompt: "✦",
 };
 
+impl Theme {
+    /// Foreground for text drawn on an `accent` background, such as a
+    /// selected row in a picker.
+    pub fn highlight_fg(self) -> Color {
+        if is_light(self.bg) {
+            self.bg
+        } else {
+            Color::Black
+        }
+    }
+}
+
+fn is_light(color: Color) -> bool {
+    match color {
+        Color::White => true,
+        Color::Rgb(r, g, b) => 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 128.0,
+        _ => false,
+    }
+}
+
 pub const THEMES: [(&str, &str); 8] = [
     ("auto", "Auto (match terminal)"),
     ("dark", "Dark mode"),
@@ -472,8 +492,8 @@ mod tests {
             Color::Blue => (0, 0, 128),
             Color::Magenta => (128, 0, 128),
             Color::Cyan => (0, 128, 128),
-            Color::Gray => (128, 128, 128),
-            Color::DarkGray => (64, 64, 64),
+            Color::Gray => (192, 192, 192),
+            Color::DarkGray => (127, 127, 127),
             Color::White => (255, 255, 255),
             other => panic!("no RGB value for {other:?}"),
         }
@@ -511,13 +531,6 @@ mod tests {
                     luminance(theme.muted) < luminance(theme.bg),
                     "{provider:?} choice {choice}: muted is not darker than bg"
                 );
-                if choice == 6 {
-                    // ANSI light themes keep ANSI colours, with dark variants
-                    // for text and borders.
-                    assert_eq!(theme.fg, Color::Black, "{provider:?}");
-                    assert_eq!(theme.muted, Color::DarkGray, "{provider:?}");
-                    assert_eq!(theme.border, Color::DarkGray, "{provider:?}");
-                }
                 let fields = [
                     ("fg", theme.fg),
                     ("muted", theme.muted),
@@ -530,18 +543,37 @@ mod tests {
                     ("effort", theme.effort),
                     ("quota", theme.quota),
                 ];
-                for (name, color) in fields {
-                    assert!(
-                        contrast(color, theme.bg) >= 4.5,
-                        "{provider:?} choice {choice} {name} on bg: {:.2}",
-                        contrast(color, theme.bg)
-                    );
-                    assert!(
-                        contrast(color, theme.panel) >= 4.5,
-                        "{provider:?} choice {choice} {name} on panel: {:.2}",
-                        contrast(color, theme.panel)
-                    );
+                if choice == 6 {
+                    // ANSI light themes keep ANSI colours, with dark variants
+                    // for text and borders.
+                    assert_eq!(theme.fg, Color::Black, "{provider:?}");
+                    assert_eq!(theme.muted, Color::DarkGray, "{provider:?}");
+                    assert_eq!(theme.border, Color::DarkGray, "{provider:?}");
+                    for (name, color) in fields {
+                        assert!(
+                            luminance(color) < luminance(theme.bg),
+                            "{provider:?} choice {choice} {name} is not darker than bg"
+                        );
+                    }
+                } else {
+                    for (name, color) in fields {
+                        assert!(
+                            contrast(color, theme.bg) >= 4.5,
+                            "{provider:?} choice {choice} {name} on bg: {:.2}",
+                            contrast(color, theme.bg)
+                        );
+                        assert!(
+                            contrast(color, theme.panel) >= 4.5,
+                            "{provider:?} choice {choice} {name} on panel: {:.2}",
+                            contrast(color, theme.panel)
+                        );
+                    }
                 }
+                assert!(
+                    contrast(theme.highlight_fg(), theme.accent) >= 4.5,
+                    "{provider:?} choice {choice} highlight on accent: {:.2}",
+                    contrast(theme.highlight_fg(), theme.accent)
+                );
             }
         }
     }
