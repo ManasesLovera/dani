@@ -859,8 +859,17 @@ impl App {
 
     /// True while the draft is a `!` shell command: the leading `!` is the
     /// shell-mode marker, drawn by the prompt instead of the input text.
+    /// While the panel takes the prompt for an agent, `!` is plain text.
     pub fn shell_mode(&self) -> bool {
-        self.input.starts_with('!')
+        self.input.starts_with('!') && self.message_target().is_none()
+    }
+
+    /// In shell mode the leading `!` is the prompt marker, not editable text,
+    /// so the cursor never sits in front of it.
+    fn keep_cursor_after_shell_marker(&mut self) {
+        if self.shell_mode() && self.input.cursor() == 0 {
+            self.input.right();
+        }
     }
 
     pub fn cursor_visible(&self) -> bool {
@@ -1275,9 +1284,18 @@ impl App {
                 KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.scroll_down(1)
                 }
-                KeyCode::Up => self.input.up(),
-                KeyCode::Down => self.input.down(),
-                KeyCode::Left => self.input.left(),
+                KeyCode::Up => {
+                    self.input.up();
+                    self.keep_cursor_after_shell_marker();
+                }
+                KeyCode::Down => {
+                    self.input.down();
+                    self.keep_cursor_after_shell_marker();
+                }
+                KeyCode::Left => {
+                    self.input.left();
+                    self.keep_cursor_after_shell_marker();
+                }
                 KeyCode::Right => self.input.right(),
                 KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.scroll = u16::MAX;
@@ -1285,13 +1303,18 @@ impl App {
                 KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.scroll = 0;
                 }
-                KeyCode::Home => self.input.home(),
+                KeyCode::Home => {
+                    self.input.home();
+                    self.keep_cursor_after_shell_marker();
+                }
                 KeyCode::End => self.input.end(),
                 KeyCode::Delete => {
+                    self.keep_cursor_after_shell_marker();
                     self.input.delete();
                     self.slash_selected = 0;
                 }
                 KeyCode::Backspace => {
+                    self.keep_cursor_after_shell_marker();
                     if !self.input.backspace()
                         && self.input.is_empty()
                         && let Some(removed) = self.attachments.pop()
@@ -1307,6 +1330,7 @@ impl App {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
+                    self.keep_cursor_after_shell_marker();
                     self.input.insert_char(c);
                     self.slash_selected = 0;
                 }
@@ -2799,6 +2823,52 @@ mod shell_tests {
         assert_eq!(app.messages[0].shell_command(), "echo shell");
         assert!(app.messages[0].text.contains("exit 0\nshell"), "{}", app.messages[0].text);
         assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn navigation_keeps_the_cursor_after_the_shell_marker() {
+        let (mut app, _) = chat();
+        for ch in "!ls".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+
+        app.handle_key(KeyEvent::from(KeyCode::Home));
+        assert_eq!(app.input.cursor(), 1);
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        assert_eq!(app.input, "!xls");
+        assert!(app.shell_mode());
+
+        // Delete removes the first command character, never the marker.
+        app.input.set("!ls");
+        app.handle_key(KeyEvent::from(KeyCode::Home));
+        app.handle_key(KeyEvent::from(KeyCode::Delete));
+        assert_eq!(app.input, "!s");
+        assert!(app.shell_mode());
+
+        app.input.set("!ls");
+        for _ in 0..5 {
+            app.handle_key(KeyEvent::from(KeyCode::Left));
+        }
+        assert_eq!((app.input.cursor(), app.input.as_str()), (1, "!ls"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        assert_eq!(app.input, "!xls");
+        assert!(app.shell_mode());
+
+        // Up from the second line cannot land in front of the marker either.
+        app.input.set("!a\nb");
+        app.handle_key(KeyEvent::from(KeyCode::Home));
+        app.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(app.input.cursor(), 1);
+        app.handle_key(KeyEvent::from(KeyCode::Char('z')));
+        assert_eq!(app.input, "!za\nb");
+        assert!(app.shell_mode());
+
+        // Backspace at byte 1 still removes the marker and leaves shell mode.
+        app.input.set("!ls");
+        app.handle_key(KeyEvent::from(KeyCode::Home));
+        app.handle_key(KeyEvent::from(KeyCode::Backspace));
+        assert_eq!(app.input, "ls");
+        assert!(!app.shell_mode());
     }
 
     #[test]

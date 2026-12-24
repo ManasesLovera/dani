@@ -239,7 +239,8 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(Paragraph::new(Line::from(status_spans)), status);
 
     let mode_color = mode_color(app.provider, app.mode());
-    let mut mode_spans = if app.shell_mode() {
+    let shell_mode = app.shell_mode();
+    let mut mode_spans = if shell_mode {
         vec![
             Span::styled(
                 "  ! shell mode",
@@ -258,7 +259,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
             Span::styled(" (shift+tab to cycle) · ! for shell mode", muted),
         ]
     };
-    if app.busy() {
+    if app.busy() && !shell_mode {
         mode_spans.push(Span::styled(" · esc to interrupt", muted));
     }
     if let Some(summary) = sidebar::summary(app, width) {
