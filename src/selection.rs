@@ -20,8 +20,14 @@ use crate::images;
 const MAX_OSC52: usize = 100_000;
 /// How far to look for the unwrapped version of a row.
 const LOOKAHEAD: usize = 400;
-/// Columns taken by the logo in the Claude header.
-const LOGO_WIDTH: u16 = 11;
+
+/// Rows of the chat header whose first row starts with a logo mark, and the
+/// columns that mark takes, so selections leave it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub width: u16,
+    pub rows: [usize; 3],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pos {
@@ -147,15 +153,15 @@ impl Row {
     }
 
     /// Leaves out the markers and indent dani draws before the text.
-    fn transcript(mut self, header: bool) -> Self {
+    fn transcript(mut self, header_width: Option<u16>) -> Self {
         let at = |x: u16| {
             self.cells
                 .iter()
                 .find(|cell| cell.x == x)
                 .map_or(" ", |cell| cell.symbol.as_str())
         };
-        self.start = if header {
-            LOGO_WIDTH
+        self.start = if let Some(width) = header_width {
+            width
         } else if blank(at(0)) && blank(at(1)) && at(2) == "⎿" {
             if blank(at(4)) { 5 } else { 4 }
         } else if blank(at(0)) && blank(at(1)) && marker(at(2)) && blank(at(3)) {
@@ -277,12 +283,15 @@ pub fn draw_transcript(
     selection: &mut Selection,
     area: Rect,
     top: usize,
-    claude: bool,
+    header: Option<Header>,
     bg: Option<Color>,
 ) -> (Pos, Pos) {
     let read = |buf: &Buffer, row: usize| {
         let y = row.checked_sub(top).filter(|y| *y < area.height as usize)?;
-        Some(Row::read(buf, area, area.y + y as u16).transcript(is_header(claude, row)))
+        let skip = header
+            .filter(|header| header.rows.contains(&row))
+            .map(|header| header.width);
+        Some(Row::read(buf, area, area.y + y as u16).transcript(skip))
     };
     let (first, last) = selection.bounds(|row| read(buf, row));
     for row in first.row.max(top)..=last.row.min(top + area.height as usize) {
@@ -294,27 +303,24 @@ pub fn draw_transcript(
     (first, last)
 }
 
-fn is_header(claude: bool, row: usize) -> bool {
-    claude && (1..=3).contains(&row)
-}
-
 /// The text between two transcript positions. `wide` is the same transcript
 /// laid out without wrapping, used to undo soft wraps.
 pub fn transcript_text(
     lines: &[Line<'static>],
     wide: &[Line<'static>],
     width: u16,
-    claude: bool,
+    header_width: Option<u16>,
     (first, last): (Pos, Pos),
 ) -> String {
     let mut rows = Vec::new();
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
         let paragraph = Paragraph::new(line.clone()).wrap(Wrap { trim: false });
         let area = Rect::new(0, 0, width, paragraph.line_count(width) as u16);
         let mut buf = Buffer::empty(area);
         paragraph.render(area, &mut buf);
         for y in 0..area.height {
-            rows.push(Row::read(&buf, area, y).transcript(is_header(claude, rows.len())));
+            let skip = header_width.filter(|_| (1..=3).contains(&index) && y == 0);
+            rows.push(Row::read(&buf, area, y).transcript(skip));
         }
     }
     let wide: Vec<String> = wide.iter().map(Line::to_string).collect();

@@ -650,6 +650,52 @@ pub fn antigravity_status(app: &App, theme: Theme) -> Line<'static> {
     ])
 }
 
+const HEADER_GAP: u16 = 3;
+const CLAUDE_HEADER_WIDTH: u16 = 11;
+
+/// Columns the logo mark occupies before the header text on its three rows.
+fn header_logo_width(provider: ProviderId) -> u16 {
+    match provider {
+        ProviderId::Claude => CLAUDE_HEADER_WIDTH,
+        ProviderId::OpencodeGo | ProviderId::Antigravity => {
+            logo::HEADER_MARK_W as u16 + HEADER_GAP
+        }
+    }
+}
+
+/// The OpenCode Go and Antigravity chat headers: their compact mark beside
+/// dani's version, model and project path.
+fn chat_header(app: &App, theme: Theme) -> Vec<Line<'static>> {
+    let mark = match app.provider {
+        ProviderId::OpencodeGo => logo::opencode_header_mark(theme.accent),
+        ProviderId::Antigravity => logo::antigravity_header_mark(),
+        ProviderId::Claude => return Vec::new(),
+    };
+    let muted = Style::default().fg(theme.muted);
+    let info = [
+        Line::from(vec![
+            Span::styled(
+                "dani",
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), muted),
+        ]),
+        Line::from(Span::styled(
+            format!("{} · {}", model_short(app), app.provider.label()),
+            muted,
+        )),
+        Line::from(Span::styled(app.path.clone(), muted)),
+    ];
+    let mut lines = vec![Line::from("")];
+    for (mut row, text) in mark.into_iter().zip(info) {
+        row.spans.push(Span::raw(" ".repeat(HEADER_GAP as usize)));
+        row.spans.extend(text.spans);
+        lines.push(row);
+    }
+    lines.push(Line::from(""));
+    lines
+}
+
 pub fn provider_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
     if app.provider == ProviderId::Claude {
         claude_view::transcript_lines(app, theme, width)
@@ -708,6 +754,7 @@ fn draw_transcript_selection(
     area: Rect,
     lines: Option<&[Line<'static>]>,
     theme: Theme,
+    header: Option<selection::Header>,
 ) {
     let Some(mut held) = app.selection.take() else {
         return;
@@ -722,19 +769,24 @@ fn draw_transcript_selection(
             held.focus = app.position(held.region, held.pointer);
         }
         if held.visible() {
-            let claude = app.provider == ProviderId::Claude;
             let range = selection::draw_transcript(
                 frame.buffer_mut(),
                 &mut held,
                 area,
                 app.transcript_top,
-                claude,
+                header,
                 theme.selection,
             );
             if let Some(lines) = lines {
                 held.copy = false;
                 let (wide, _) = provider_lines(app, theme, UNWRAPPED);
-                let text = selection::transcript_text(lines, &wide, area.width, claude, range);
+                let text = selection::transcript_text(
+                    lines,
+                    &wide,
+                    area.width,
+                    header.map(|header| header.width),
+                    range,
+                );
                 if text.trim().is_empty() {
                     return;
                 }
@@ -912,6 +964,18 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
     let max_scroll = rows.saturating_sub(area.height as usize) as u16;
     app.scroll = app.scroll.min(max_scroll);
     let scroll = max_scroll - app.scroll;
+    let header = if app.agent.is_none() {
+        let cache = app.transcript_cache.borrow();
+        cache.as_ref().and_then(|cache| {
+            let rows = cache.row_starts.get(1..=3)?;
+            Some(selection::Header {
+                width: header_logo_width(app.provider),
+                rows: [rows[0], rows[1], rows[2]],
+            })
+        })
+    } else {
+        None
+    };
 
     let copying = app
         .selection
@@ -954,7 +1018,7 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
 
     app.transcript_area = area;
     app.transcript_top = scroll as usize;
-    draw_transcript_selection(frame, app, area, kept.as_deref(), theme);
+    draw_transcript_selection(frame, app, area, kept.as_deref(), theme, header);
 
     let visible: Vec<(u16, u16, u16, &str)> = links
         .iter()
@@ -1092,7 +1156,11 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
-    let mut lines = Vec::new();
+    let mut lines = if app.agent.is_some() {
+        Vec::new()
+    } else {
+        chat_header(app, theme)
+    };
     let mut links: Vec<LinkRegion> = Vec::new();
     let last_assistant = app
         .messages
@@ -2662,6 +2730,71 @@ mod layout_tests {
                 assert_eq!(second.as_deref(), Some("src/main.rs"));
                 assert_eq!(third.as_deref(), Some("open src/main.rs, please"));
             }
+        }
+    }
+
+    #[test]
+    fn opencode_and_antigravity_chats_open_with_their_header() {
+        for provider in [ProviderId::OpencodeGo, ProviderId::Antigravity] {
+            let mut app = App::new();
+            app.screen = Screen::Chat;
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            app.path = "~/dev/dani".into();
+            let theme = theme::active(provider, app.theme_choice);
+            let (lines, _) = provider_lines(&app, theme, 80);
+            assert!(lines[1].to_string().contains("dani v"), "{provider:?}: {:?}", lines[1]);
+            let model = catalog::default_model(provider).short;
+            let model_line = format!("{model} · {}", provider.label());
+            assert!(
+                lines[2].to_string().contains(&model_line),
+                "{provider:?}: {:?}",
+                lines[2]
+            );
+            assert!(lines[3].to_string().contains("~/dev/dani"), "{provider:?}: {:?}", lines[3]);
+
+            let painted: Vec<Color> = lines[1..=3]
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .filter(|span| matches!(span.content.as_ref(), "▀" | "▄"))
+                .filter_map(|span| span.style.fg)
+                .collect();
+            assert!(painted.len() > 10, "{provider:?}: header mark missing");
+            if provider == ProviderId::OpencodeGo {
+                assert!(painted.iter().all(|&color| color == theme.accent), "{painted:?}");
+            } else {
+                let rgb = |color: Color| match color {
+                    Color::Rgb(r, g, b) => (r, g, b),
+                    _ => panic!("rainbow cell without RGB: {color:?}"),
+                };
+                let cells: Vec<_> = painted.into_iter().map(rgb).collect();
+                assert!(cells.iter().any(|&(r, g, b)| g > r.saturating_add(30) && g > b.saturating_add(40)), "green missing");
+                assert!(cells.iter().any(|&(r, g, b)| r > 180 && g < 150 && b < 120), "red missing");
+                assert!(cells.iter().any(|&(r, _, b)| b > r.saturating_add(40) && b > 120), "blue missing");
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_a_header_line_skips_the_logo() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.path = "~/dev/dani".into();
+            let rows = screen(&mut app);
+            assert!(rows.iter().any(|row| row.contains("dani v")), "{provider:?}: {rows:#?}");
+
+            let (x, y) = find(&rows, "dani v");
+            let title = drag(&mut app, (x, y), (39, y)).unwrap();
+            assert_eq!(
+                title,
+                format!("dani v{}", env!("CARGO_PKG_VERSION")),
+                "{provider:?}: {title:?}"
+            );
+
+            let rows = screen(&mut app);
+            let (x, y) = find(&rows, "~/dev/dani");
+            let path = drag(&mut app, (x, y), (39, y)).unwrap();
+            assert_eq!(path, "~/dev/dani", "{provider:?}: {path:?}");
         }
     }
 
