@@ -52,12 +52,12 @@ impl Sheet {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, theme: Theme) {
-    let Some(prompt) = &app.question else {
+    let Some((prompt, who)) = app.open_question() else {
         return;
     };
     let area = frame.area();
     let width = area.width as usize;
-    let sheet = match app.provider {
+    let mut sheet = match app.provider {
         ProviderId::Claude => claude(prompt, theme, width),
         ProviderId::OpencodeGo => opencode(prompt, theme, width.saturating_sub(5)),
         ProviderId::Antigravity => {
@@ -66,6 +66,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, theme: Theme) {
             sheet
         }
     };
+    if let Some(who) = who {
+        let who = format!("  {}", fit(&who, width.saturating_sub(8)));
+        sheet.head.insert(0, Line::from(Span::styled(who, fg(theme.muted))));
+    }
     let lines = sheet.into_lines((area.height as usize).saturating_sub(MIN_TRANSCRIPT + 1));
 
     let height = (lines.len() as u16).min(area.height);

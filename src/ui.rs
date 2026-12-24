@@ -39,7 +39,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.screen {
         Screen::Splash => draw_splash(frame, app, theme),
         // The question takes the place of the input, as in each harness.
-        Screen::Chat if app.question.is_some() => question_view::draw(frame, app, theme),
+        Screen::Chat if app.open_question().is_some() => question_view::draw(frame, app, theme),
         Screen::Chat => match app.provider {
             ProviderId::Claude => draw_claude_chat(frame, app, theme),
             ProviderId::OpencodeGo => draw_opencode_chat(frame, app, theme),
@@ -2038,7 +2038,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 
 fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
     if app.approval().is_some()
-        || app.question.is_some()
+        || app.open_question().is_some()
         || app.picker.is_some()
         || app.commands.is_some()
         || app.theme_picker.is_some()

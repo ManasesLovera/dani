@@ -39,7 +39,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/main.rs` | terminal lifecycle, event loop, CLI flags, terminal capability setup |
 | `src/app.rs` | `App` state, `handle_key` key handling, commands, provider/mode switching |
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
-| `src/agents.rs` | built-in agents (`general`, `coder`, `reviewer`) and `.dani/agents/*.md` files |
+| `src/agents.rs` | built-in agents (`general`, `coder`, `reviewer`, `cyber`) and `.dani/agents/*.md` files |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |
 | `src/workspace.rs` | git worktree and branch per coding task |
 | `src/sidebar.rs` | task panel: list and detail views |

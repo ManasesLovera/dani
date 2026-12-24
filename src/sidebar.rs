@@ -213,10 +213,12 @@ pub fn summary(app: &App, screen: u16) -> Option<String> {
 
 fn counts(app: &App) -> String {
     let approval = app.board.tasks.iter().filter(|task| task.needs_approval()).count();
+    let answer = app.board.tasks.iter().filter(|task| task.needs_answer()).count();
     let parts = [
         (approval, "to approve"),
+        (answer, "to answer"),
         (app.board.count(State::NeedsYou), "need you"),
-        (app.board.count(State::Running) - approval, "running"),
+        (app.board.count(State::Running) - approval - answer, "running"),
         (app.board.count(State::Queued), "queued"),
         (app.board.count(State::Done), "done"),
         (app.board.count(State::Failed), "failed"),
@@ -253,7 +255,7 @@ fn title_style(app: &App, theme: Theme) -> Style {
 
 fn glyph(app: &App, task: &Task, theme: Theme) -> Span<'static> {
     let (glyph, color) = match task.state {
-        State::Running if task.needs_approval() => ("!", theme.warn),
+        State::Running if task.needs_user() => ("!", theme.warn),
         State::Running => (app.spinner(), theme.accent),
         State::Queued => ("○", theme.muted),
         State::NeedsYou => ("!", theme.warn),
@@ -268,6 +270,7 @@ fn glyph(app: &App, task: &Task, theme: Theme) -> Span<'static> {
 fn state_text(app: &App, task: &Task) -> String {
     match task.state {
         State::Running if task.needs_approval() => "needs approval".to_string(),
+        State::Running if task.needs_answer() => "needs answer".to_string(),
         State::Running if task.rounds > 0 => format!("round {}", task.rounds + 1),
         State::Running => "running".to_string(),
         State::Queued => match app.board.waits_for(task) {
@@ -401,7 +404,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
         }
         let mut detail = vec![Span::raw("    ")];
         detail.extend(steps(task, theme));
-        let loud = task.needs_approval() || matches!(task.state, State::NeedsYou | State::Failed);
+        let loud = task.needs_user() || matches!(task.state, State::NeedsYou | State::Failed);
         detail.push(Span::styled(
             format!(" · {}", state_text(app, task)),
             fg(if loud { theme.warn } else { theme.muted }),

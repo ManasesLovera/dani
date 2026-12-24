@@ -224,7 +224,7 @@ pub struct App {
     pub board: Board,
     /// The panel that shows them.
     pub sidebar: Sidebar,
-    /// The task whose tool approval is on screen.
+    /// The task whose tool approval or question is on screen.
     pub agent_prompt: Option<usize>,
     /// The user was already told that quitting stops agents.
     quit_warned: bool,
@@ -404,11 +404,11 @@ impl App {
         }
         self.board.poll(&self.chat);
 
-        if self.agent_prompt.is_some_and(|id| !self.board.task(id).is_some_and(Task::needs_approval)) {
+        if self.agent_prompt.is_some_and(|id| !self.board.task(id).is_some_and(Task::needs_user)) {
             self.agent_prompt = None;
         }
-        // An approval that pops up mid-sentence would take the next key as its
-        // answer, so it waits until the user is not typing.
+        // An approval or question that pops up mid-sentence would take the next
+        // key as its answer, so it waits until the user is not typing.
         let quiet = self.screen == Screen::Chat
             && self.input.is_empty()
             && self.tick.saturating_sub(self.last_key_tick) >= 10
@@ -418,7 +418,7 @@ impl App {
             && self.commands.is_none()
             && self.theme_picker.is_none();
         if self.agent_prompt.is_none() && quiet {
-            self.agent_prompt = self.board.needs_approval();
+            self.agent_prompt = self.board.needs_user();
         }
 
         // What the user queued goes first.
@@ -428,15 +428,37 @@ impl App {
         }
     }
 
-    /// The chat whose tool call is up for approval, and the agent's name when
+    /// The chat that may ask the user something now, and the agent's name when
     /// it is not the main one.
-    pub fn approval(&self) -> Option<(&Conversation, Option<String>)> {
-        if let Some(id) = self.agent_prompt {
-            let task = self.board.task(id)?;
-            let who = format!("{} · task {}: {}", task.step().worker, task.id, task.title);
-            return Some((task.step().chat.as_ref()?, Some(who)));
+    fn prompting(&self) -> Option<(&Conversation, Option<String>)> {
+        let Some(id) = self.agent_prompt else {
+            return Some((&self.chat, None));
+        };
+        let task = self.board.task(id)?;
+        let who = format!("{} · task {}: {}", task.step().worker, task.id, task.title);
+        Some((task.step().chat.as_ref()?, Some(who)))
+    }
+
+    fn prompting_mut(&mut self) -> Option<&mut Conversation> {
+        match self.agent_prompt {
+            Some(id) => self.board.chat_mut(id),
+            None => Some(&mut self.chat),
         }
-        self.pending_tool.as_ref().map(|_| (&self.chat, None))
+    }
+
+    /// The chat whose tool call is up for approval.
+    pub fn approval(&self) -> Option<(&Conversation, Option<String>)> {
+        self.prompting().filter(|(chat, _)| chat.pending_tool.is_some())
+    }
+
+    /// The question on screen, from the main chat or an agent.
+    pub fn open_question(&self) -> Option<(&question::Prompt, Option<String>)> {
+        let (chat, who) = self.prompting()?;
+        Some((chat.question.as_ref()?, who))
+    }
+
+    fn open_question_mut(&mut self) -> Option<&mut question::Prompt> {
+        self.prompting_mut()?.question.as_mut()
     }
 
     fn show_tasks(&mut self) {
@@ -663,7 +685,7 @@ impl App {
             Region::Screen(self.sidebar.area)
         } else if over(self.transcript_area) {
             Region::Transcript
-        } else if self.question.is_none() && over(self.input_area) {
+        } else if self.open_question().is_none() && over(self.input_area) {
             Region::Screen(self.input_area)
         } else {
             let screen = self.screen_area;
@@ -744,7 +766,7 @@ impl App {
         self.last_key_tick = self.tick;
 
         let provider = self.provider;
-        if let Some(prompt) = &mut self.question {
+        if let Some(prompt) = self.open_question_mut() {
             prompt.paste(&raw, provider);
             return;
         }
@@ -840,13 +862,13 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.busy() {
                 self.interrupt();
-            } else if self.question.is_some() {
+            } else if self.open_question().is_some() {
                 self.close_question(Outcome::Cancel);
             }
             return;
         }
 
-        if self.question.is_some() {
+        if self.open_question().is_some() {
             self.handle_question_key(key);
             return;
         }
@@ -1249,7 +1271,11 @@ impl App {
         self.commands = None;
         self.select_model(model, true);
         let provider = self.provider;
+        // The main chat may have a question waiting behind an agent's.
         if let Some(prompt) = &mut self.question {
+            prompt.restyle(provider);
+        }
+        if let Some(prompt) = self.open_question_mut() {
             prompt.restyle(provider);
         }
     }
@@ -1367,7 +1393,7 @@ impl App {
             KeyCode::PageDown => self.scroll_down(10),
             _ => {
                 let provider = self.provider;
-                if let Some(prompt) = &mut self.question {
+                if let Some(prompt) = self.open_question_mut() {
                     let outcome = prompt.handle_key(key, provider);
                     self.close_question(outcome);
                 }
@@ -1375,23 +1401,36 @@ impl App {
         }
     }
 
-    /// Sends the answers back, or ends the turn when the user declined.
+    /// Sends the answers back. Declining ends the turn of the main chat; an
+    /// agent goes on, as its task would otherwise pass for finished.
     fn close_question(&mut self, outcome: Outcome) {
         if outcome == Outcome::Open {
             return;
         }
-        let Some(prompt) = self.question.take() else {
+        let provider = self.provider;
+        let from_agent = self.agent_prompt.is_some();
+        let Some(chat) = self.prompting_mut() else {
             return;
         };
-        self.scroll = 0;
+        let Some(prompt) = chat.question.take() else {
+            return;
+        };
+        chat.scroll = 0;
         if outcome == Outcome::Submit {
-            let result = prompt.result(self.provider);
-            self.push_tool_result(result);
-            self.advance_tools();
+            chat.push_tool_result(prompt.result(provider));
+            chat.advance_tools();
+        } else if from_agent {
+            chat.push_tool_result(format!(
+                "{} Do nothing that needed their consent; otherwise take the sensible option \
+                 and say so in your report.",
+                question::DECLINED
+            ));
+            chat.advance_tools();
         } else {
-            self.push_tool_result(question::DECLINED.to_string());
-            self.tool_queue.clear();
+            chat.push_tool_result(question::DECLINED.to_string());
+            chat.tool_queue.clear();
         }
+        self.agent_prompt = None;
     }
 
     /// Polls the background fetch of Claude subscription usage and starts a
