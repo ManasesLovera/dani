@@ -21,7 +21,7 @@ use crate::question;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 14] = [
+const TOOL_DOCS: [(&str, &str); 15] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -36,6 +36,7 @@ const TOOL_DOCS: [(&str, &str); 14] = [
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
     ("list_tasks", "{} show every task and its status"),
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
+    ("delete_task", "{\"tasks\": [number]} delete tasks that have ended from the task list, all in one call; only when the user asks for tasks to be deleted; stop a queued or running task first; branches, commits and uncommitted changes are kept, clean worktrees are removed"),
 ];
 
 /// Default git workflow sent to every chat and agent. A project's `AGENTS.md`
@@ -361,9 +362,14 @@ impl Conversation {
     }
 
     pub fn run_tool(&mut self, call: ToolCall) {
-        let (tx, rx) = channel();
         let worker_call = call.clone();
         let cwd = self.cwd.clone();
+        self.run_job(call, move |cancel| tools::execute(&worker_call, &cwd, cancel));
+    }
+
+    /// Runs `job` on a thread; what it returns is the result of `call`.
+    pub fn run_job(&mut self, call: ToolCall, job: impl FnOnce(&AtomicBool) -> String + Send + 'static) {
+        let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.tool_cancel = Some(cancel.clone());
         self.running_tool = Some(call);
@@ -371,7 +377,7 @@ impl Conversation {
         self.scroll = 0;
 
         thread::spawn(move || {
-            let _ = tx.send(tools::execute(&worker_call, &cwd, &cancel));
+            let _ = tx.send(job(&cancel));
         });
     }
 

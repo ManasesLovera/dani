@@ -209,15 +209,17 @@ own start on the one the main chat uses.
   Conventional Commits (`type(scope): summary`) without pushing, merging or
   switching branches. They start from the last commit, so uncommitted edits are
   not included. A project's `AGENTS.md` overrides these defaults. dani never
-  merges or deletes the worktrees: use `git merge`, then `git worktree remove`
-  when you are done. Outside a git repository, agents work directly in the
-  folder.
+  merges them: use `git merge`, then `git worktree remove` when you are done.
+  Outside a git repository, agents work directly in the folder.
 - Agents follow the permission mode of the main chat. Their approvals show up in
   the usual prompt, with the agent's name, once you stop typing. Leaving out the
   two file tools does not stop `reviewer` from changing files through `bash`.
 - Agents can ask you questions the same way. The task shows "needs answer" and
   goes on once you reply; if you decline, the agent carries on without it. A
   waiting agent still counts as working.
+- Ask for finished tasks to be deleted to clear them from the panel. Their
+  branches stay, and so does a worktree with uncommitted changes; a clean one is
+  removed. A task that another has yet to build on is kept.
 - Up to four agents work at once. Tasks are not kept after quitting, so `/quit`
   asks a second time while some are unfinished.
 
