@@ -70,7 +70,7 @@ pub struct AgentDef {
     pub name: String,
     pub description: String,
     pub prompt: String,
-    /// None follows the main chat.
+    /// None uses the default for the main chat's provider.
     pub model: Option<&'static ModelInfo>,
     pub effort: Option<&'static str>,
     pub tools: Vec<&'static str>,

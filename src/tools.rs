@@ -55,11 +55,13 @@ pub enum ToolCall {
         agent: String,
         title: String,
         prompt: String,
-        /// None uses the model of the agent, or else of the main chat.
+        /// None uses the model of the agent, or else the default for the main
+        /// chat's provider.
         model: Option<String>,
     },
     CreateTasks { tasks: Vec<TaskSpec> },
     MessageAgent { task: usize, agent: Option<String>, message: String },
+    SetTaskModel { task: usize, agent: Option<String>, model: String },
     ListTasks,
     StopTask { task: usize },
 }
@@ -91,6 +93,7 @@ impl ToolCall {
             ToolCall::SpawnAgent { .. } => "spawn_agent",
             ToolCall::CreateTasks { .. } => "create_tasks",
             ToolCall::MessageAgent { .. } => "message_agent",
+            ToolCall::SetTaskModel { .. } => "set_task_model",
             ToolCall::ListTasks => "list_tasks",
             ToolCall::StopTask { .. } => "stop_task",
         }
@@ -103,6 +106,7 @@ impl ToolCall {
             ToolCall::SpawnAgent { .. }
                 | ToolCall::CreateTasks { .. }
                 | ToolCall::MessageAgent { .. }
+                | ToolCall::SetTaskModel { .. }
                 | ToolCall::ListTasks
                 | ToolCall::StopTask { .. }
         )
@@ -177,6 +181,10 @@ impl ToolCall {
             }
             ToolCall::MessageAgent { task, message, .. } => {
                 format!("message_agent: task {task}: {}", brief(message))
+            }
+            ToolCall::SetTaskModel { task, agent, model } => {
+                let agent = agent.as_ref().map(|agent| format!(" {agent}")).unwrap_or_default();
+                format!("set_task_model: task {task}{agent} → {model}")
             }
             ToolCall::ListTasks => "list_tasks".to_string(),
             ToolCall::StopTask { task } => format!("stop_task: {task}"),
@@ -572,6 +580,11 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             agent: opt_str(args, "agent"),
             message: opt_str(args, "message")?,
         },
+        "set_task_model" => ToolCall::SetTaskModel {
+            task: opt_usize(args, "task")?,
+            agent: opt_str(args, "agent"),
+            model: line(args, "model")?,
+        },
         "list_tasks" => ToolCall::ListTasks,
         "stop_task" => ToolCall::StopTask { task: opt_usize(args, "task")? },
         _ => return None,
@@ -686,22 +699,24 @@ fn all_schemas() -> Value {
             &["questions"]),
         tool("spawn_agent",
             "Start an agent in the background on one piece of work. It cannot see this chat, so \
-             the prompt must hold everything it needs. Coding agents get their own git worktree \
-             on a conventional branch (`type/slug`, chosen from the title's first word, e.g. \
-             `fix/...` or `feat/...`) and commit with Conventional Commits. You get a notice \
-             when it ends.",
+             the prompt must hold everything it needs. Agents use a default model for this \
+             chat's provider unless you name one; any agent can run on any model of any \
+             provider. Coding agents get their own git worktree on a conventional branch \
+             (`type/slug`, chosen from the title's first word, e.g. `fix/...` or `feat/...`) \
+             and commit with Conventional Commits. You get a notice when it ends.",
             json!({
                 "agent": {"type": "string"},
                 "title": {"type": "string", "description": "A few words."},
                 "prompt": {"type": "string"},
-                "model": {"type": "string", "description": "Any listed model, of any provider. Leave out for the default."},
+                "model": {"type": "string", "description": "Any listed model, of any provider. Leave out for the default for this chat's provider."},
             }),
             &["agent", "title", "prompt"]),
         tool("create_tasks",
             "Queue several tasks, each passing through one or more agents in order, such as \
              [\"coder\", \"reviewer\"]. An agent works on one task at a time and takes the next as \
              soon as it hands one over; `coder#2` is a second coder, and \
-             `coder@deepseek-v4.1-flash` one on that model. A reviewer sends a task \
+             `coder@deepseek-v4.1-flash` one on that model. Agents use a default model for \
+             this chat's provider unless a step names one. A reviewer sends a task \
              back when it needs changes. Coding tasks get their own git worktree on a \
              conventional branch (`type/slug`, chosen from the title's first word) and \
              commit with Conventional Commits. You get a notice when each task ends.",
@@ -730,6 +745,18 @@ fn all_schemas() -> Value {
                 "message": {"type": "string"},
             }),
             &["task", "message"]),
+        tool("set_task_model",
+            "Switch the model of a task's agent, including while it works or to another \
+             provider. A call or tool in progress is never interrupted: the switch takes \
+             effect right after it finishes, before the agent's next request, and the agent \
+             continues the same work with its full history. With no agent, targets the one \
+             working; for an agent not started or ended, stores it for when it runs.",
+            json!({
+                "task": {"type": "integer"},
+                "agent": {"type": "string", "description": "Which of its agents; by default the one working."},
+                "model": {"type": "string", "description": "Any listed model, of any provider."},
+            }),
+            &["task", "model"]),
         tool("list_tasks", "Show every task and its status.", json!({}), &[]),
         tool("stop_task", "Stop a task. Its work so far is kept.",
             json!({"task": {"type": "integer"}}), &["task"]),
@@ -1426,6 +1453,50 @@ mod tests {
         let text = "Hi\n<| DSML|  calls>\n<| DSML|  invoke name=\"bash\">";
         assert!(parse(text).is_none());
         assert_eq!(call_marker(text), Some(3));
+    }
+
+    #[test]
+    fn parses_and_describes_set_task_model() {
+        let text = canonical_block(
+            "set_task_model",
+            &json!({"task": "2", "agent": "coder#2", "model": "claude-opus-5-6"}),
+        );
+        let parsed = parse(&text).expect("parses");
+        match first(parsed) {
+            call @ ToolCall::SetTaskModel { .. } => {
+                assert_eq!(
+                    call.summary(),
+                    "set_task_model: task 2 coder#2 → claude-opus-5-6"
+                );
+                assert_eq!(call.name(), "set_task_model");
+                assert!(call.for_board());
+                assert_eq!(
+                    decision("plan", &call),
+                    decision(
+                        "plan",
+                        &ToolCall::MessageAgent { task: 1, agent: None, message: "hi".into() }
+                    )
+                );
+                assert_eq!(decision("ask", &call), ToolDecision::Allow);
+            }
+            other => panic!("expected set_task_model, got {other:?}"),
+        }
+
+        let schema = schemas(None);
+        let tool = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("set_task_model"))
+            .expect("schema entry");
+        let required: Vec<&str> = tool
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["task", "model"]);
     }
 
     #[test]
