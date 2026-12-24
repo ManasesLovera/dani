@@ -16,6 +16,7 @@ use crate::config::{self, Config};
 use crate::conversation::Conversation;
 use crate::images::{self, ClipboardContent, ImageAttachment};
 use crate::input::{InputEvent, MouseInput, MouseKind};
+use crate::input_box::Input;
 use crate::llm;
 use crate::question::{self, Outcome};
 use crate::selection::{self, Pos, Region, Selection, Unit};
@@ -193,7 +194,7 @@ pub struct App {
     pub chat: Conversation,
     pub screen: Screen,
     pub should_quit: bool,
-    pub input: String,
+    pub input: Input,
     /// Images staged on the current draft prompt.
     pub attachments: Vec<ImageAttachment>,
     next_image_id: usize,
@@ -349,7 +350,7 @@ impl App {
             chat,
             screen: Screen::Splash,
             should_quit: false,
-            input: String::new(),
+            input: Input::new(),
             attachments: Vec::new(),
             next_image_id: 1,
             notice: None,
@@ -781,7 +782,7 @@ impl App {
         }
 
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-        self.input.push_str(&normalized);
+        self.input.insert_str(&normalized);
         self.slash_selected = 0;
     }
 
@@ -801,7 +802,7 @@ impl App {
             }
             Ok(ClipboardContent::Text(text)) => {
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                self.input.push_str(&normalized);
+                self.input.insert_str(&normalized);
                 self.slash_selected = 0;
             }
             Ok(ClipboardContent::Empty) => {
@@ -933,10 +934,10 @@ impl App {
                     self.paste_from_clipboard();
                 }
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    self.input.push('\n');
+                    self.input.insert_char('\n');
                 }
                 KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.input.push('\n');
+                    self.input.insert_char('\n');
                 }
                 KeyCode::Enter => self.submit(),
                 KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -947,12 +948,25 @@ impl App {
                 }
                 KeyCode::PageUp => self.scroll_up(10),
                 KeyCode::PageDown => self.scroll_down(10),
-                KeyCode::Up => self.scroll_up(1),
-                KeyCode::Down => self.scroll_down(1),
-                KeyCode::Home => self.scroll = u16::MAX,
-                KeyCode::End => self.scroll = 0,
+                KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.scroll_up(1)
+                }
+                KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.scroll_down(1)
+                }
+                KeyCode::Up => self.input.up(),
+                KeyCode::Down => self.input.down(),
+                KeyCode::Left => self.input.left(),
+                KeyCode::Right => self.input.right(),
+                KeyCode::Home => self.input.home(),
+                KeyCode::End => self.input.end(),
+                KeyCode::Delete => {
+                    self.input.delete();
+                    self.slash_selected = 0;
+                }
                 KeyCode::Backspace => {
-                    if self.input.pop().is_none()
+                    if !self.input.backspace()
+                        && self.input.is_empty()
                         && let Some(removed) = self.attachments.pop()
                     {
                         let badge = removed.badge();
@@ -966,7 +980,7 @@ impl App {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    self.input.push(c);
+                    self.input.insert_char(c);
                     self.slash_selected = 0;
                 }
                 _ => {}
@@ -999,15 +1013,15 @@ impl App {
             }
             KeyCode::Tab => {
                 let command = matches[selected];
-                self.input = if command.arg.is_some() {
+                self.input.set(if command.arg.is_some() {
                     format!("{} ", command.name)
                 } else {
                     command.name.to_string()
-                };
+                });
                 self.slash_selected = 0;
             }
             KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
-                self.input = matches[selected].name.to_string();
+                self.input.set(matches[selected].name);
                 self.slash_selected = 0;
                 self.submit();
             }
@@ -1547,10 +1561,11 @@ impl Drop for App {
 /// Keys that move the view and leave the text as it is. The wheel arrives as
 /// Alt+W and Alt+S.
 fn is_scroll(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Char('w' | 's') => key.modifiers.contains(KeyModifiers::ALT),
-        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => true,
-        KeyCode::Home | KeyCode::End => true,
+        KeyCode::Up | KeyCode::Down => ctrl,
+        KeyCode::PageUp | KeyCode::PageDown => true,
         _ => false,
     }
 }
@@ -1938,17 +1953,133 @@ mod image_attachment_tests {
         app.screen = Screen::Chat;
         app.streaming = true;
 
-        app.input = "/attach assets/logo-pixel.png".to_string();
+        app.input = "/attach assets/logo-pixel.png".into();
         app.submit();
         assert_eq!(app.attachments.len(), 1);
         assert!(app.queue.is_empty());
 
         // Submitting while busy queues the prompt along with its image.
-        app.input = "what is this?".to_string();
+        app.input = "what is this?".into();
         app.submit();
         assert!(app.attachments.is_empty());
         assert_eq!(app.queue.len(), 1);
         assert_eq!(app.queue[0].images.len(), 1);
         assert_eq!(app.queue[0].text, "what is this?");
+    }
+}
+
+
+#[cfg(test)]
+mod input_cursor_tests {
+    use super::*;
+
+    fn chat() -> App {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::from(code));
+    }
+
+    fn press_with(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_key(KeyEvent::new(code, modifiers));
+    }
+
+    #[test]
+    fn arrow_keys_edit_the_input_and_leave_the_scroll_alone() {
+        let mut app = chat();
+        app.input = "abc\ndef".into();
+        app.scroll = 4;
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!((app.input.cursor(), app.scroll), (3, 4));
+        press(&mut app, KeyCode::Down);
+        assert_eq!((app.input.cursor(), app.scroll), (7, 4));
+        press(&mut app, KeyCode::Home);
+        assert_eq!((app.input.cursor(), app.scroll), (4, 4));
+        press(&mut app, KeyCode::End);
+        assert_eq!((app.input.cursor(), app.scroll), (7, 4));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.input.cursor(), 5);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.input.cursor(), 6);
+        assert_eq!(app.scroll, 4);
+    }
+
+    #[test]
+    fn typing_backspace_and_delete_work_at_the_cursor() {
+        let mut app = chat();
+        app.input = "abc".into();
+        app.slash_selected = 2;
+
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('X'));
+        assert_eq!(app.input, "abXc");
+        assert_eq!(app.input.cursor(), 3);
+        assert_eq!(app.slash_selected, 0);
+
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input, "abc");
+        assert_eq!(app.input.cursor(), 2);
+
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.input, "ab");
+        assert_eq!(app.input.cursor(), 2);
+    }
+
+    #[test]
+    fn shift_enter_and_ctrl_j_insert_a_newline_at_the_cursor() {
+        let mut app = chat();
+        app.input = "ab".into();
+        press(&mut app, KeyCode::Left);
+        press_with(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(app.input, "a\nb");
+        assert_eq!(app.input.cursor(), 2);
+        press_with(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        assert_eq!(app.input, "a\n\nb");
+        assert_eq!(app.input.cursor(), 3);
+    }
+
+    #[test]
+    fn backspace_at_the_start_keeps_attachments_while_text_remains() {
+        let mut app = chat();
+        app.handle_paste("'assets/logo-pixel.png'\n".to_string());
+        assert_eq!(app.attachments.len(), 1);
+        app.input = "hi".into();
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input, "hi");
+        assert_eq!(app.attachments.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_up_and_ctrl_down_scroll_the_transcript() {
+        let mut app = chat();
+        app.input = "hello".into();
+        app.scroll = 2;
+
+        press_with(&mut app, KeyCode::Up, KeyModifiers::CONTROL);
+        assert_eq!(app.scroll, 3);
+        assert_eq!(app.input.cursor(), 5);
+        press_with(&mut app, KeyCode::Down, KeyModifiers::CONTROL);
+        assert_eq!(app.scroll, 2);
+        assert_eq!(app.input.cursor(), 5);
+    }
+
+    #[test]
+    fn only_ctrl_arrows_and_paging_count_as_scrolling() {
+        assert!(is_scroll(&KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL)));
+        assert!(is_scroll(&KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)));
+        assert!(!is_scroll(&KeyEvent::from(KeyCode::Up)));
+        assert!(!is_scroll(&KeyEvent::from(KeyCode::Down)));
+        assert!(!is_scroll(&KeyEvent::from(KeyCode::Home)));
+        assert!(!is_scroll(&KeyEvent::from(KeyCode::End)));
+        assert!(is_scroll(&KeyEvent::from(KeyCode::PageUp)));
+        assert!(is_scroll(&KeyEvent::from(KeyCode::PageDown)));
+        assert!(is_scroll(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT)));
+        assert!(is_scroll(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)));
     }
 }

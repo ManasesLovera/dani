@@ -57,15 +57,18 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | Drag and drop | Drop image files (PNG, JPEG, GIF, WebP) into the terminal to attach them |
 | `/attach <path>` | Attach an image file by path |
 | `Shift+Enter` or `Ctrl+J` | Insert a newline (`Shift+Enter` needs a terminal with kitty keyboard protocol support) |
+| `Left` / `Right` | Move the input cursor one character |
+| `Up` / `Down` | Move the input cursor one line |
+| `Home` / `End` | Move the input cursor to the start / end of the current line |
+| `Delete` | Delete the character after the input cursor |
 | `Alt+Enter`, `Ctrl+Enter` (or `Enter` while dani is working) | Queue the message; it is sent when the current turn ends, or right away if dani is idle (`Ctrl+Enter` needs kitty keyboard protocol support) |
 | `Ctrl+O` | Switch provider |
 | `PageUp` / `PageDown` | Scroll the transcript by a page |
-| `Up` / `Down` | Scroll the transcript by one line |
+| `Ctrl+Up` / `Ctrl+Down` | Scroll the transcript by one line |
 | `Alt+W` / `Alt+S` | Scroll the transcript up / down (3 lines) |
 | Mouse wheel | Scroll the transcript |
 | Mouse drag | Select text and copy it on release; hold at the top or bottom edge to scroll (hold `Shift` for the terminal's own selection) |
 | Double / triple click | Copy a word / a line (Claude and Antigravity views) |
-| `Home` / `End` | Jump to the top / bottom of the transcript |
 | `Shift+Tab` | Switch agent mode for the current provider |
 | `Ctrl+P` | Open the command palette |
 | `/model` | Open the current provider's model picker |

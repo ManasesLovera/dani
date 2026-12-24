@@ -7,6 +7,7 @@ mod config;
 mod conversation;
 mod images;
 mod input;
+mod input_box;
 mod llm;
 mod logo;
 mod markdown;
