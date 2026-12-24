@@ -12,13 +12,13 @@ const ANSWERED: &str = "User answered your questions:";
 pub const DECLINED: &str = "User declined to answer the questions.";
 const NO_ANSWER: &str = "(no answer)";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Choice {
     pub label: String,
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Question {
     pub header: String,
     pub text: String,
@@ -93,7 +93,7 @@ pub fn read_answers<'a>(questions: &[Question], result: &'a str) -> Option<Vec<O
         .collect()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Answer {
     pub picked: Vec<bool>,
     /// What was typed on the free-text row.
@@ -122,6 +122,7 @@ pub enum Outcome {
     Cancel,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Prompt {
     pub questions: Vec<Question>,
     pub answers: Vec<Answer>,

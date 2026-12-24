@@ -14,7 +14,7 @@ use crate::question::{self, Question};
 
 const MAX_OUTPUT: usize = 20_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ToolCall {
     Bash { command: String },
     ReadFile {
@@ -68,7 +68,7 @@ pub enum ToolCall {
 }
 
 /// A task as the main agent asks for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskSpec {
     pub title: String,
     pub prompt: String,
@@ -269,6 +269,13 @@ impl Block {
                 }),
             },
         }
+    }
+}
+
+impl Block {
+    /// Rebuilds a block from its name and arguments, for state snapshots.
+    pub fn from_named_args(name: &str, args: Value) -> Self {
+        Block::new(name, args)
     }
 }
 
@@ -955,6 +962,9 @@ fn run_grep(
 }
 
 fn run_bash(command: &str, cwd: &Path, cancel: &AtomicBool) -> String {
+    if let Err(refused) = crate::guard::check(command) {
+        return format!("Error: {refused}");
+    }
     let mut shell = Command::new("sh");
     shell.arg("-c").arg(command).current_dir(cwd);
     let output = match process::output(&mut shell, Duration::from_secs(120), cancel) {

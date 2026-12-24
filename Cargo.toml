@@ -17,3 +17,4 @@ ignore = "0.4.35"
 regex = "1.13.2"
 ratatui-markdown = { version = "0.3.7", default-features = false, features = ["markdown"] }
 unicode-width = "0.2"
+libc = "0.2"

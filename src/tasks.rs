@@ -8,12 +8,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::agents::{AgentDef, AgentRole};
 use crate::app::{ChatMessage, Role, timestamp};
 use crate::auth;
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::conversation::Conversation;
+use crate::question::Prompt;
 use crate::tools::{self, TaskSpec, ToolCall};
 use crate::workspace::{self, Changes, Workspace};
 
@@ -41,7 +43,7 @@ struct FailedModel {
     reason: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     Queued,
     Running,
@@ -1305,6 +1307,428 @@ impl Board {
             text.push_str(&self.waiting_on(id));
         }
         self.notices.push(text);
+    }
+}
+
+
+/// Everything the task board needs to survive a restart or be mirrored in the
+/// TUI while a detached supervisor owns the live work.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardState {
+    pub tasks: Vec<TaskState>,
+    #[serde(default)]
+    pub next_id: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskState {
+    pub id: usize,
+    pub title: String,
+    pub prompt: String,
+    pub steps: Vec<StepState>,
+    pub current: usize,
+    pub state: State,
+    pub rounds: usize,
+    pub after: Option<usize>,
+    pub workspace: Option<Workspace>,
+    pub changes: Changes,
+    #[serde(default)]
+    pub pr: Option<u32>,
+    pub note: String,
+    #[serde(default)]
+    pub urgent: bool,
+    #[serde(default)]
+    pub outbox: Option<String>,
+    #[serde(default)]
+    pub asked_verdict: bool,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub ended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepState {
+    pub worker: String,
+    pub def_name: String,
+    #[serde(default)]
+    pub model_provider: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub origin_provider: Option<String>,
+    #[serde(default)]
+    pub origin_model: Option<String>,
+    #[serde(default)]
+    pub failed: Vec<FailedModelState>,
+    #[serde(default)]
+    pub retries: u8,
+    pub chat: Option<ChatState>,
+    pub report: Option<String>,
+    #[serde(default)]
+    pub inbox: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedModelState {
+    pub provider: String,
+    pub model: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatState {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    #[serde(default)]
+    pub mode_index: [usize; 3],
+    #[serde(default)]
+    pub mode_override: Option<String>,
+    pub cwd: PathBuf,
+    pub path: String,
+    #[serde(default)]
+    pub scroll: u16,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub pending_tool: Option<ToolCall>,
+    #[serde(default)]
+    pub deny_selected: bool,
+    #[serde(default)]
+    pub question: Option<Prompt>,
+    pub messages: Vec<MessageState>,
+    #[serde(default)]
+    pub context_used_pct: Option<f32>,
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub session_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageState {
+    pub role: Role,
+    pub text: String,
+    #[serde(default)]
+    pub reasoning: String,
+    #[serde(default)]
+    pub calls: Vec<BlockState>,
+    #[serde(default)]
+    pub native: bool,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockState {
+    pub name: String,
+    pub args: serde_json::Value,
+}
+
+fn static_effort(effort: &str) -> &'static str {
+    ["low", "medium", "high", "xhigh"].into_iter().find(|value| *value == effort).unwrap_or("medium")
+}
+
+fn static_mode(provider: ProviderId, mode: &str) -> Option<&'static str> {
+    provider.modes().iter().copied().find(|value| *value == mode)
+}
+
+impl ChatState {
+    pub fn from_conversation(chat: &Conversation) -> Self {
+        Self {
+            provider: chat.provider.slug().to_string(),
+            model: chat.model.to_string(),
+            effort: chat.effort.to_string(),
+            mode_index: chat.mode_index,
+            mode_override: chat.mode_override.map(str::to_string),
+            cwd: chat.cwd.clone(),
+            path: chat.path.clone(),
+            scroll: chat.scroll,
+            streaming: chat.streaming,
+            pending_tool: chat.pending_tool.clone(),
+            deny_selected: chat.deny_selected,
+            question: chat.question.clone(),
+            messages: chat
+                .messages
+                .iter()
+                .map(|message| MessageState {
+                    role: message.role,
+                    text: message.text.clone(),
+                    reasoning: message.reasoning.clone(),
+                    calls: message
+                        .calls
+                        .iter()
+                        .map(|block| BlockState { name: block.name.clone(), args: block.args.clone() })
+                        .collect(),
+                    native: message.native,
+                    finish_reason: message.finish_reason.clone(),
+                    at: message.at.clone(),
+                    by: message.by.clone(),
+                })
+                .collect(),
+            context_used_pct: chat.context_used_pct,
+            context_tokens: chat.context_tokens,
+            session_cost_usd: chat.session_cost_usd,
+        }
+    }
+
+    pub fn into_conversation(&self, worker: &str, def: &AgentDef) -> Conversation {
+        let provider = ProviderId::from_slug(&self.provider).unwrap_or(ProviderId::OpencodeGo);
+        let model = catalog::find_model(provider, &self.model)
+            .unwrap_or_else(|| catalog::default_model(provider))
+            .id;
+        let mut chat = Conversation::new(provider, model, static_effort(&self.effort));
+        chat.mode_index = self.mode_index;
+        chat.mode_override = self.mode_override.as_deref().and_then(|mode| static_mode(provider, mode));
+        chat.cwd = self.cwd.clone();
+        chat.path = self.path.clone();
+        chat.scroll = self.scroll;
+        chat.streaming = self.streaming;
+        chat.pending_tool = self.pending_tool.clone();
+        chat.deny_selected = self.deny_selected;
+        chat.question = self.question.clone();
+        chat.messages = self
+            .messages
+            .iter()
+            .map(|message| ChatMessage {
+                role: message.role,
+                text: message.text.clone(),
+                images: Vec::new(),
+                reasoning: message.reasoning.clone(),
+                calls: message
+                    .calls
+                    .iter()
+                    .map(|block| crate::tools::Block::from_named_args(&block.name, block.args.clone()))
+                    .collect(),
+                native: message.native,
+                finish_reason: message.finish_reason.clone(),
+                at: message.at.clone(),
+                by: message.by.clone(),
+            })
+            .collect();
+        chat.context_used_pct = self.context_used_pct;
+        chat.context_tokens = self.context_tokens;
+        chat.session_cost_usd = self.session_cost_usd;
+        chat.agent = Some(crate::agents::AgentRole {
+            name: worker.to_string(),
+            prompt: def.prompt.clone(),
+            tools: def.tools.clone(),
+        });
+        chat
+    }
+}
+
+impl Board {
+    /// A serializable view of every task, with the next free number.
+    pub fn to_state(&self) -> BoardState {
+        let highest = self.tasks.iter().map(|task| task.id).max().unwrap_or(0);
+        BoardState {
+            next_id: self.next_id.max(highest + 1),
+            tasks: self
+                .tasks
+                .iter()
+                .map(|task| TaskState {
+                    id: task.id,
+                    title: task.title.clone(),
+                    prompt: task.prompt.clone(),
+                    steps: task
+                        .steps
+                        .iter()
+                        .map(|step| {
+                            let (_, worker_model) = parse_worker(&step.worker);
+                            let (model_provider, model_id) = step
+                                .model()
+                                .map(|model| (Some(model.provider.slug().to_string()), Some(model.id.to_string())))
+                                .or_else(|| {
+                                    worker_model.map(|id| {
+                                        (None, Some(id.to_string()))
+                                    })
+                                })
+                                .unwrap_or((None, None));
+                            StepState {
+                                worker: step.worker.clone(),
+                                def_name: step.def.name.clone(),
+                                model_provider,
+                                model_id,
+                                origin_provider: step
+                                    .origin
+                                    .map(|model| model.provider.slug().to_string()),
+                                origin_model: step.origin.map(|model| model.id.to_string()),
+                                failed: step
+                                    .failed
+                                    .iter()
+                                    .map(|failed| FailedModelState {
+                                        provider: failed.provider.slug().to_string(),
+                                        model: failed.model.to_string(),
+                                        reason: failed.reason.clone(),
+                                    })
+                                    .collect(),
+                                retries: step.retries,
+                                chat: step.chat.as_ref().map(ChatState::from_conversation),
+                                report: step.report.clone(),
+                                inbox: step.inbox.clone(),
+                            }
+                        })
+                        .collect(),
+                    current: task.current,
+                    state: task.state,
+                    rounds: task.rounds,
+                    after: task.after,
+                    workspace: task.workspace.clone(),
+                    changes: task.changes.clone(),
+                    pr: task.pr,
+                    note: task.note.clone(),
+                    urgent: task.urgent,
+                    outbox: task.outbox.clone(),
+                    asked_verdict: task.asked_verdict,
+                    elapsed_ms: task.elapsed().map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64),
+                    ended: task.ended.is_some(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Replaces the tasks with a saved or mirrored state, keeping definitions
+    /// and the local settings of this board. Interactive state (a half-answered
+    /// question, an approval highlight) is kept when a snapshot still has it.
+    pub fn apply_state(&mut self, state: BoardState) {
+        let old = std::mem::take(&mut self.tasks);
+        let now = Instant::now();
+        let mut tasks = Vec::with_capacity(state.tasks.len());
+        for saved in state.tasks {
+            let mut steps = Vec::with_capacity(saved.steps.len());
+            for step in saved.steps {
+                let mut def = self
+                    .defs
+                    .iter()
+                    .find(|def| def.name == step.def_name)
+                    .or_else(|| {
+                        let (name, _) = parse_worker(&step.worker);
+                        self.defs.iter().find(|def| def.name == name)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| AgentDef {
+                        name: parse_worker(&step.worker).0.to_string(),
+                        description: String::new(),
+                        prompt: String::new(),
+                        model: None,
+                        effort: None,
+                        tools: Vec::new(),
+                        worktree: false,
+                        review: false,
+                    });
+                if def.model.is_none()
+                    && let Some(id) = &step.model_id
+                {
+                    let provider = step
+                        .model_provider
+                        .as_deref()
+                        .and_then(ProviderId::from_slug);
+                    let found = provider
+                        .and_then(|provider| catalog::find_model(provider, id))
+                        .or_else(|| catalog::models_matching(id).next());
+                    if let Some(model) = found {
+                        def.model = Some(model);
+                    }
+                }
+                let mut chat = step.chat.map(|chat| chat.into_conversation(&step.worker, &def));
+                if let Some(old_task) = old.iter().find(|task| task.id == saved.id)
+                    && let Some(old_step) = old_task.steps.get(steps.len())
+                    && let (Some(new_chat), Some(old_chat)) = (&mut chat, &old_step.chat)
+                {
+                    if new_chat.question.is_some() && old_chat.question.is_some() {
+                        new_chat.question = old_chat.question.clone();
+                    }
+                    if new_chat.pending_tool.is_some() && old_chat.pending_tool.is_some() {
+                        new_chat.deny_selected = old_chat.deny_selected;
+                    }
+                }
+                let origin = step.origin_model.as_deref().and_then(|id| {
+                    step.origin_provider
+                        .as_deref()
+                        .and_then(ProviderId::from_slug)
+                        .and_then(|provider| catalog::find_model(provider, id))
+                        .or_else(|| catalog::models_matching(id).next())
+                });
+                let failed = step
+                    .failed
+                    .iter()
+                    .filter_map(|failed| {
+                        let provider = ProviderId::from_slug(&failed.provider)?;
+                        let model = catalog::find_model(provider, &failed.model)?.id;
+                        Some(FailedModel {
+                            provider,
+                            model,
+                            reason: failed.reason.clone(),
+                        })
+                    })
+                    .collect();
+                steps.push(Step {
+                    worker: step.worker,
+                    def,
+                    chat,
+                    report: step.report,
+                    origin,
+                    inbox: step.inbox,
+                    failed,
+                    retries: step.retries,
+                    retry_at: None,
+                });
+            }
+            let ended = saved.ended;
+            let elapsed = saved.elapsed_ms.unwrap_or(0);
+            let (started, ended_at) = if saved.elapsed_ms.is_some() {
+                let started = now.checked_sub(Duration::from_millis(elapsed)).unwrap_or(now);
+                (Some(started), ended.then_some(now))
+            } else {
+                (None, None)
+            };
+            let current = saved.current.min(steps.len().saturating_sub(1));
+            tasks.push(Task {
+                id: saved.id,
+                title: saved.title,
+                prompt: saved.prompt,
+                steps,
+                current,
+                state: saved.state,
+                rounds: saved.rounds,
+                after: saved.after,
+                workspace: saved.workspace,
+                changes: saved.changes,
+                pr: saved.pr,
+                note: saved.note,
+                phase: Phase::Idle,
+                urgent: saved.urgent,
+                outbox: saved.outbox,
+                asked_verdict: saved.asked_verdict,
+                started,
+                ended: ended_at,
+            });
+        }
+        let highest = tasks.iter().map(|task| task.id).max().unwrap_or(0);
+        self.next_id = state.next_id.max(highest + 1).max(1);
+        self.tasks = tasks;
+    }
+
+    /// Turns tasks that were mid-flight when the supervisor died into stopped
+    /// tasks, keeping whatever report or transcript they already had.
+    pub fn mark_interrupted(&mut self) {
+        for task in &mut self.tasks {
+            if matches!(task.state, State::Running | State::Queued) {
+                if let Some(chat) = task.chat_mut() {
+                    chat.stop();
+                }
+                task.end(
+                    State::Stopped,
+                    "The task runner stopped before this task finished.".to_string(),
+                );
+            }
+        }
     }
 }
 
@@ -2988,4 +3412,86 @@ pub mod tests {
             assert!(chat.agy_session.is_none(), "idle agy process kept for {}", step.worker);
         }
     }
+
+    #[test]
+    fn board_state_round_trips_reports_and_numbering() {
+        let dir = std::env::temp_dir().join(format!("dani-state-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (defs, _) = crate::agents::load(&dir, ProviderId::Claude);
+        let defs_for_restore = defs.clone();
+        let mut board = Board::new(defs, 4, dir.join("trees"));
+        board.ready = |_| true;
+        let mut main = Conversation::new(
+            ProviderId::Claude,
+            crate::catalog::default_model(ProviderId::Claude).id,
+            "medium",
+        );
+        main.cwd = dir.clone();
+        main.path = crate::display_path(&dir);
+        let result = board.handle(
+            &ToolCall::CreateTasks {
+                tasks: vec![
+                    TaskSpec {
+                        title: "one".into(),
+                        prompt: "do one".into(),
+                        steps: vec!["coder".into(), "reviewer".into()],
+                        after: None,
+                    },
+                    TaskSpec {
+                        title: "two".into(),
+                        prompt: "do two".into(),
+                        steps: vec!["general".into()],
+                        after: None,
+                    },
+                ],
+            },
+            &main,
+        );
+        assert!(result.starts_with("Started"), "{result}");
+        board.tasks[0].state = State::Done;
+        board.tasks[0].pr = Some(14);
+        board.tasks[0].steps[0].report = Some("wrote it".into());
+        board.tasks[0].steps[1].report = Some("looks good\nVERDICT: APPROVE".into());
+        board.tasks[0].ended = Some(Instant::now());
+        board.tasks[1].state = State::Running;
+
+        let encoded = serde_json::to_string(&board.to_state()).unwrap();
+        let decoded: BoardState = serde_json::from_str(&encoded).unwrap();
+        let mut restored = Board::new(defs_for_restore, 4, dir.join("trees"));
+        restored.ready = |_| true;
+        restored.apply_state(decoded);
+        assert_eq!(restored.tasks.len(), 2);
+        assert_eq!((restored.tasks[0].id, restored.tasks[0].state), (1, State::Done));
+        assert_eq!(restored.tasks[0].pr, Some(14));
+        assert_eq!(restored.tasks[0].steps[0].worker, "coder");
+        assert_eq!(restored.tasks[0].steps[0].report.as_deref(), Some("wrote it"));
+        assert_eq!(
+            restored.tasks[0].steps[1].report.as_deref(),
+            Some("looks good\nVERDICT: APPROVE")
+        );
+        assert_eq!(restored.tasks[1].state, State::Running);
+        assert_eq!(restored.to_state().next_id, 3);
+
+        restored.mark_interrupted();
+        assert_eq!(restored.tasks[1].state, State::Stopped);
+        assert!(restored.tasks[1].note.contains("stopped"));
+
+        // Numbering keeps rising after a reload.
+        let result = restored.handle(
+            &ToolCall::CreateTasks {
+                tasks: vec![TaskSpec {
+                    title: "three".into(),
+                    prompt: "do three".into(),
+                    steps: vec!["general".into()],
+                    after: None,
+                }],
+            },
+            &main,
+        );
+        assert!(result.starts_with("Started"), "{result}");
+        assert_eq!(restored.tasks.last().unwrap().id, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

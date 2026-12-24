@@ -437,6 +437,7 @@ dependencies = [
  "html2md",
  "ignore",
  "jiff",
+ "libc",
  "ratatui",
  "ratatui-markdown",
  "regex",
