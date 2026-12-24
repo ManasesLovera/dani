@@ -64,9 +64,9 @@ enum Phase {
 }
 
 pub struct Step {
-    /// Who does it. Steps of the same worker run one at a time; `coder#2` is a
-    /// second worker that follows the `coder` definition, `coder@glm-5.4` one
-    /// on that model.
+    /// Who does it. `coder` and `reviewer` steps share per-provider caps;
+    /// other workers run one at a time. `coder#2` is a second worker that
+    /// follows the `coder` definition, `coder@glm-5.4` one on that model.
     pub worker: String,
     def: AgentDef,
     pub chat: Option<Conversation>,
@@ -81,6 +81,9 @@ pub struct Step {
     retries: u8,
     /// When the pending retry may run.
     retry_at: Option<Instant>,
+    /// The provider whose slot this step took when it started; kept if it
+    /// later falls back to another provider.
+    slot_provider: Option<ProviderId>,
 }
 
 pub struct Task {
@@ -137,6 +140,30 @@ fn worker_with_model(worker: &str, model: &ModelInfo) -> String {
     match worker_number(worker) {
         Some(number) => format!("{name}@{}#{number}", model.id),
         None => format!("{name}@{}", model.id),
+    }
+}
+
+/// The two roles with parallel caps; other agents keep worker exclusivity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotRole {
+    Code,
+    Review,
+}
+
+fn slot_role(worker: &str) -> Option<SlotRole> {
+    match parse_worker(worker).0 {
+        "coder" => Some(SlotRole::Code),
+        "reviewer" => Some(SlotRole::Review),
+        _ => None,
+    }
+}
+
+/// How many steps of one role may run at once on a provider.
+fn role_capacity(provider: ProviderId) -> usize {
+    match provider {
+        ProviderId::OpencodeGo => 5,
+        ProviderId::Antigravity => 3,
+        ProviderId::Claude => 1,
     }
 }
 
@@ -477,8 +504,6 @@ pub struct Board {
     /// What to tell the main agent once it is free.
     pub notices: Vec<String>,
     next_id: usize,
-    /// Most agents working at once.
-    pub limit: usize,
     /// Where worktrees go.
     pub home: PathBuf,
     /// Whether the user is signed in to a provider.
@@ -486,8 +511,8 @@ pub struct Board {
 }
 
 impl Board {
-    pub fn new(defs: Vec<AgentDef>, limit: usize, home: PathBuf) -> Self {
-        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, limit: limit.max(1), home, ready: |provider| auth::check(provider).is_ok() }
+    pub fn new(defs: Vec<AgentDef>, home: PathBuf) -> Self {
+        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, home, ready: |provider| auth::check(provider).is_ok() }
     }
 
     pub fn task(&self, id: usize) -> Option<&Task> {
@@ -634,6 +659,7 @@ impl Board {
                         failed: Vec::new(),
                         retries: 0,
                         retry_at: None,
+                        slot_provider: None,
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -963,25 +989,43 @@ impl Board {
                 self.poll_task(index, main);
             }
         }
-        while let Some(index) = self.next_to_start() {
+        while let Some(index) = self.next_to_start(main) {
             self.start(index, main);
         }
     }
 
-    fn next_to_start(&self) -> Option<usize> {
-        if self.count(State::Running) >= self.limit {
-            return None;
-        }
+    fn next_to_start(&self, main: &Conversation) -> Option<usize> {
+        let running: Vec<&Task> =
+            self.tasks.iter().filter(|task| task.state == State::Running).collect();
         let busy = |worker: &str| {
             let key = worker_key(worker);
-            self.tasks
-                .iter()
-                .any(|task| task.state == State::Running && worker_key(&task.step().worker) == key)
+            running.iter().any(|task| worker_key(&task.step().worker) == key)
+        };
+        let fits = |step: &Step| match slot_role(&step.worker) {
+            Some(role) => {
+                let provider =
+                    step.model().map(|model| model.provider).unwrap_or(main.provider);
+                let used = running
+                    .iter()
+                    .filter(|task| {
+                        let current = task.step();
+                        slot_role(&current.worker) == Some(role)
+                            && current.slot_provider.unwrap_or_else(|| {
+                                current
+                                    .model()
+                                    .map(|model| model.provider)
+                                    .unwrap_or(main.provider)
+                            }) == provider
+                    })
+                    .count();
+                used < role_capacity(provider)
+            }
+            None => !busy(&step.worker),
         };
         (0..self.tasks.len())
             .filter(|&index| {
                 let task = &self.tasks[index];
-                task.state == State::Queued && self.waits_for(task).is_none() && !busy(&task.step().worker)
+                task.state == State::Queued && self.waits_for(task).is_none() && fits(task.step())
             })
             .min_by_key(|&index| (!self.tasks[index].urgent, self.tasks[index].id))
     }
@@ -998,6 +1042,10 @@ impl Board {
             task.urgent = false;
             task.ended = None;
             task.started.get_or_insert_with(Instant::now);
+            let provider =
+                task.step().model().map(|model| model.provider).unwrap_or(main.provider);
+            let current = task.current;
+            task.steps[current].slot_provider = Some(provider);
             let isolated = task.steps.iter().any(|step| step.def.worktree);
             let prepare = !(task.workspace.is_some()
                 || !isolated
@@ -1755,7 +1803,7 @@ pub mod tests {
         app.mode_index = [0; 3];
         app.messages.clear();
         app.cwd = std::env::temp_dir();
-        app.board = Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, 4, app.cwd.clone());
+        app.board = Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, app.cwd.clone());
         app.board.ready = |_| true;
         let asked: Asked = Default::default();
         let log = asked.clone();
@@ -1808,6 +1856,37 @@ pub mod tests {
         app.board.handle(&ToolCall::CreateTasks { tasks }, &app.chat)
     }
 
+    /// An app whose agent requests stay open until the test releases them, so
+    /// it can see which tasks run at once.
+    fn held_app() -> (App, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut app, _) = app(|_, _| Ok("ok".to_string()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let open = Arc::new(AtomicBool::new(false));
+        let flag = open.clone();
+        app.backend = Arc::new(move |request, tx, _| {
+            if request.tools.is_some() {
+                for _ in 0..5000 {
+                    if flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let text = if request.system.starts_with("You are reviewer") {
+                    "VERDICT: APPROVE"
+                } else {
+                    "ok"
+                };
+                let _ = tx.send(LlmEvent::Delta(text.to_string()));
+            } else {
+                let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+            }
+            let _ = tx.send(LlmEvent::Done);
+        });
+        (app, open)
+    }
+
     /// Records every request sent to a model.
     fn record(app: &mut App) -> Arc<Mutex<Vec<ChatRequest>>> {
         let seen: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
@@ -1840,6 +1919,137 @@ pub mod tests {
     }
 
     const PIPELINE: &[&str] = &["coder", "reviewer"];
+
+    /// Creates `expected + 1` tasks running `role` on `provider`, lets the
+    /// scheduler start what it can, and checks exactly `expected` run at once.
+    fn check_role_cap(provider: ProviderId, role: &str, expected: usize) {
+        use std::sync::atomic::Ordering;
+        assert!(expected < 6, "test needs fewer than seven tasks");
+        let (mut app, open) = held_app();
+        app.provider = provider;
+        app.model = catalog::default_model(provider).id;
+        let titles = ["a", "b", "c", "d", "e", "f"];
+        let steps = [role];
+        let specs: Vec<(&str, &[&str], Option<&str>)> =
+            titles[..=expected].iter().map(|title| (*title, &steps[..], None)).collect();
+        create(&mut app, &specs);
+        turn(&mut app);
+        assert_eq!(app.board.count(State::Running), expected, "{provider:?} {role}");
+        assert_eq!(app.board.count(State::Queued), 1, "{provider:?} {role}");
+        assert_eq!(app.board.tasks[expected].state, State::Queued, "{provider:?} {role}");
+        open.store(true, Ordering::Relaxed);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), expected + 1, "{provider:?} {role}");
+    }
+
+    #[test]
+    fn opencode_go_runs_five_coders_and_five_reviewers() {
+        check_role_cap(ProviderId::OpencodeGo, "coder", 5);
+        check_role_cap(ProviderId::OpencodeGo, "reviewer", 5);
+    }
+
+    #[test]
+    fn antigravity_runs_three_coders_and_three_reviewers() {
+        check_role_cap(ProviderId::Antigravity, "coder", 3);
+        check_role_cap(ProviderId::Antigravity, "reviewer", 3);
+    }
+
+    #[test]
+    fn claude_runs_one_coder_and_one_reviewer_side_by_side() {
+        use std::sync::atomic::Ordering;
+        check_role_cap(ProviderId::Claude, "coder", 1);
+        check_role_cap(ProviderId::Claude, "reviewer", 1);
+
+        let (mut app, open) = held_app();
+        create(
+            &mut app,
+            &[
+                ("code a", &["coder"], None),
+                ("code b", &["coder"], None),
+                ("review a", &["reviewer"], None),
+                ("review b", &["reviewer"], None),
+            ],
+        );
+        turn(&mut app);
+        let states: Vec<State> = app.board.tasks.iter().map(|task| task.state).collect();
+        assert_eq!(states, [State::Running, State::Queued, State::Running, State::Queued]);
+        open.store(true, Ordering::Relaxed);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), 4);
+    }
+
+    #[test]
+    fn model_less_steps_use_the_main_provider_for_their_cap() {
+        use std::sync::atomic::Ordering;
+        for (main, expected) in [
+            (ProviderId::Claude, 1),
+            (ProviderId::Antigravity, 3),
+            (ProviderId::OpencodeGo, 5),
+        ] {
+            let (mut app, open) = held_app();
+            app.provider = main;
+            app.model = catalog::default_model(main).id;
+            let titles = ["a", "b", "c", "d", "e", "f"];
+            let steps = ["coder"];
+            let specs: Vec<(&str, &[&str], Option<&str>)> =
+                titles[..=expected].iter().map(|title| (*title, &steps[..], None)).collect();
+            create(&mut app, &specs);
+            for task in &mut app.board.tasks {
+                task.steps[0].def.model = None;
+            }
+            turn(&mut app);
+            assert_eq!(app.board.count(State::Running), expected, "{main:?}");
+            assert_eq!(app.board.tasks[expected].state, State::Queued, "{main:?}");
+            open.store(true, Ordering::Relaxed);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.count(State::Done), expected + 1, "{main:?}");
+        }
+    }
+
+    #[test]
+    fn every_provider_and_role_fills_up_to_eighteen_agents() {
+        use std::sync::atomic::Ordering;
+        let (mut app, open) = held_app();
+        app.provider = ProviderId::OpencodeGo;
+        app.model = catalog::default_model(ProviderId::OpencodeGo).id;
+        for provider in ProviderId::ALL {
+            for role in ["coder", "reviewer"] {
+                for _ in 0..6 {
+                    let worker = format!("{role}@{}", provider.slug());
+                    let steps = [worker.as_str()];
+                    let specs = [("work", &steps[..], None)];
+                    assert!(create(&mut app, &specs).starts_with("Started in the background:"));
+                }
+            }
+        }
+        turn(&mut app);
+        assert_eq!(app.board.count(State::Running), 18);
+        assert_eq!(app.board.count(State::Queued), 36 - 18);
+        open.store(true, Ordering::Relaxed);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), 36);
+    }
+
+    #[test]
+    fn other_workers_still_run_one_at_a_time_per_worker_key() {
+        use std::sync::atomic::Ordering;
+        let (mut app, open) = held_app();
+        create(
+            &mut app,
+            &[
+                ("a", &["general"], None),
+                ("b", &["general@antigravity"], None),
+                ("c", &["general#2"], None),
+                ("d", &["general#2"], None),
+            ],
+        );
+        turn(&mut app);
+        let states: Vec<State> = app.board.tasks.iter().map(|task| task.state).collect();
+        assert_eq!(states, [State::Running, State::Queued, State::Running, State::Queued]);
+        open.store(true, Ordering::Relaxed);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), 4);
+    }
 
     #[test]
     fn the_coder_goes_on_while_the_reviewer_reviews() {
@@ -2278,7 +2488,6 @@ pub mod tests {
                 }
                 inner(request, tx, cancel)
             });
-            app.board.limit = MODELS.len();
             for model in MODELS {
                 let call = ToolCall::SpawnAgent {
                     agent: "general".into(),
@@ -2376,7 +2585,7 @@ pub mod tests {
         app.messages.clear();
         app.cwd = std::env::temp_dir();
         app.board =
-            Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, 4, app.cwd.clone());
+            Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, app.cwd.clone());
         app.board.ready = |_| true;
         let requests: Arc<Mutex<Vec<(ProviderId, String, Vec<crate::llm::ChatTurn>)>>> =
             Default::default();
@@ -3101,7 +3310,10 @@ pub mod tests {
                 break;
             }
         }
-        assert!(!together, "two coder#2 workers ran at once after a model switch");
+        assert!(
+            together,
+            "coder#2 workers on different providers cannot run at once after a model switch"
+        );
         assert_eq!(app.board.count(State::Done), 3);
     }
 
@@ -3383,7 +3595,10 @@ pub mod tests {
                 let task = app.board.task(id).unwrap();
                 task.state == State::Running && task.current == step
             };
-            running(2, 1) && running(3, 0) && !app.awaiting()
+            app.board.task(1).unwrap().state == State::Done
+                && running(2, 1)
+                && running(3, 0)
+                && !app.awaiting()
         });
         app
     }

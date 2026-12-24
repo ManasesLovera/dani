@@ -388,7 +388,7 @@ impl App {
             prompt_top: 0,
             slash_selected: 0,
             last_models,
-            board: Board::new(Vec::new(), saved.max_agents.unwrap_or(4), saved.worktree_home()),
+            board: Board::new(Vec::new(), saved.worktree_home()),
             sidebar: Sidebar::default(),
             agent_prompt: None,
             runner: None,

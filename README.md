@@ -309,7 +309,6 @@ provider = "claude"
 model = "claude-sonnet-5-6"
 theme = "dark"
 worktrees = "~/dev/worktrees" # where agents get their git worktrees
-max_agents = 4                 # most agents working at once
 ```
 
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
