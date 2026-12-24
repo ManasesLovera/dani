@@ -80,6 +80,17 @@ impl App {
         Some((task, self.sidebar.step.unwrap_or(task.current).min(task.steps.len() - 1)))
     }
 
+    /// Drops panel state that points at tasks the runner removed.
+    pub fn prune_sidebar_tasks(&mut self) {
+        if self.sidebar.open.is_some_and(|id| self.board.task(id).is_none()) {
+            self.sidebar.open = None;
+        }
+        self.sidebar.focused &= !self.board.tasks.is_empty();
+        if !self.board.tasks.is_empty() {
+            self.sidebar.selected = self.sidebar.selected.min(self.board.tasks.len() - 1);
+        }
+    }
+
     /// Who gets what is typed, while a task is open in the panel.
     pub fn message_target(&self) -> Option<(usize, String)> {
         let (task, step) = self.displayed().filter(|_| self.sidebar.focused)?;
@@ -160,7 +171,7 @@ impl App {
                     return true;
                 }
                 // Agents take no images; leave those for the main chat.
-                match self.board.message(id, Some(&worker), &text) {
+                match self.send_task_message(id, Some(&worker), &text) {
                     Ok(done) => {
                         self.input.clear();
                         self.set_notice(done);
@@ -176,7 +187,7 @@ impl App {
     }
 
     fn stop_task(&mut self, id: usize) {
-        let text = self.board.stop(id).unwrap_or_else(|err| format!("Could not stop it: {err}"));
+        let text = self.request_stop_task(id);
         self.set_notice(text);
     }
 

@@ -9,7 +9,7 @@ use crate::process;
 
 const MAX_DIFF: usize = 20_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Workspace {
     pub root: PathBuf,
     /// The folder in it that matches where dani was started.
@@ -20,7 +20,7 @@ pub struct Workspace {
 }
 
 /// What a step left behind.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Changes {
     pub diff: String,
     pub stat: String,

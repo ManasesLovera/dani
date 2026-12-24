@@ -21,6 +21,7 @@ use crate::llm;
 use crate::question::{self, Outcome};
 use crate::selection::{self, Pos, Region, Selection, Unit};
 use crate::sidebar::Sidebar;
+use crate::runner::{BoardCall, MainContext, ReplyKind, Request, RunnerClient};
 use crate::tasks::{Board, Task};
 use crate::theme;
 use crate::tools;
@@ -31,7 +32,7 @@ pub enum Screen {
     Chat,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Role {
     User,
     Assistant,
@@ -239,8 +240,14 @@ pub struct App {
     pub sidebar: Sidebar,
     /// The task whose tool approval or question is on screen.
     pub agent_prompt: Option<usize>,
-    /// The user was already told that quitting stops agents.
-    quit_warned: bool,
+    /// Connection to the detached task runner (enabled by `main`).
+    runner: Option<RunnerClient>,
+    runner_enabled: bool,
+    remote_pending: Option<u64>,
+    snapshot_pending: Option<u64>,
+    next_snapshot: u64,
+    /// Notices from the runner waiting for the main chat to be free.
+    pending_notices: Vec<String>,
     pub picker: Option<Picker>,
     pub commands: Option<CommandPalette>,
     pub theme_picker: Option<ThemePicker>,
@@ -384,7 +391,12 @@ impl App {
             board: Board::new(Vec::new(), saved.max_agents.unwrap_or(4), saved.worktree_home()),
             sidebar: Sidebar::default(),
             agent_prompt: None,
-            quit_warned: false,
+            runner: None,
+            runner_enabled: false,
+            remote_pending: None,
+            snapshot_pending: None,
+            next_snapshot: 0,
+            pending_notices: Vec::new(),
             picker: None,
             commands: None,
             theme_picker: None,
@@ -409,20 +421,176 @@ impl App {
         }
     }
 
+    /// Attaches to the project's background runner: loads saved tasks so old
+    /// results show up immediately, and listens to a live runner if one is up.
+    pub fn attach_runner(&mut self) {
+        self.runner_enabled = true;
+        let dir = crate::runner::state_dir(&self.cwd);
+        let saved = crate::runner::load_state(&dir);
+        let had_state = saved.is_some();
+        if let Some(state) = saved {
+            self.board.apply_state(state);
+        }
+        match RunnerClient::connect(&dir) {
+            Ok(client) => {
+                self.runner = Some(client);
+                self.snapshot_pending = None;
+                self.next_snapshot = 0;
+            }
+            Err(_) => {
+                // No runner: anything still marked running was interrupted.
+                self.board.mark_interrupted();
+                if had_state {
+                    let _ = crate::runner::save_state(&dir, &self.board.to_state());
+                }
+            }
+        }
+    }
+
+    fn ensure_runner(&mut self) -> bool {
+        if self.runner.is_some() {
+            return true;
+        }
+        if !self.runner_enabled {
+            return false;
+        }
+        let dir = match crate::runner::ensure_supervisor(&self.cwd) {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.system(format!("Could not start the task runner: {err}"));
+                return false;
+            }
+        };
+        match RunnerClient::connect(&dir) {
+            Ok(client) => {
+                self.runner = Some(client);
+                self.snapshot_pending = None;
+                self.next_snapshot = 0;
+                true
+            }
+            Err(err) => {
+                self.system(format!("Could not connect to the task runner: {err}"));
+                false
+            }
+        }
+    }
+
+    fn main_context(&self) -> MainContext {
+        MainContext {
+            provider: self.chat.provider.slug().to_string(),
+            model: self.chat.model.to_string(),
+            effort: self.chat.effort.to_string(),
+            mode_index: self.chat.mode_index,
+            cwd: self.chat.cwd.clone(),
+            path: self.chat.path.clone(),
+        }
+    }
+
+    /// The main chat is still busy while the runner works out its board call.
+    pub fn awaiting(&self) -> bool {
+        self.chat.awaiting() || self.remote_pending.is_some()
+    }
+
+    fn poll_runner(&mut self) {
+        let mut replies = Vec::new();
+        let mut disconnected = false;
+        let due = self.snapshot_pending.is_none() && self.tick >= self.next_snapshot;
+        let context = if due { Some(self.main_context()) } else { None };
+        let interval = if self.board.active() > 0 { 2 } else { 4 };
+        if let Some(client) = self.runner.as_mut() {
+            while let Some(reply) = client.try_recv() {
+                replies.push(reply);
+            }
+            disconnected = client.is_disconnected();
+            if let Some(context) = context {
+                let id = client.send(Request::Snapshot { context: Some(context) });
+                self.snapshot_pending = Some(id);
+                self.next_snapshot = self.tick.saturating_add(interval);
+            }
+        }
+        for reply in replies {
+            match reply.kind {
+                ReplyKind::Snapshot { state, notices, .. } => {
+                    if self.snapshot_pending == Some(reply.id) {
+                        self.snapshot_pending = None;
+                    }
+                    self.board.apply_state(state);
+                    self.prune_sidebar_tasks();
+                    self.pending_notices.extend(notices);
+                }
+                ReplyKind::Result { result } => {
+                    if self.remote_pending == Some(reply.id) {
+                        self.remote_pending = None;
+                        let text = match result {
+                            Ok(text) => text,
+                            Err(err) => format!("Error: {err}"),
+                        };
+                        self.chat.push_tool_result(text);
+                        self.chat.advance_tools();
+                    } else {
+                        match result {
+                            Ok(text) if !text.is_empty() => self.set_notice(text),
+                            Err(err) => self.set_notice(format!("Could not do that: {err}")),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.runner = None;
+            self.remote_pending = None;
+            self.snapshot_pending = None;
+            self.board.mark_interrupted();
+            self.system("The task runner stopped; unfinished tasks were stopped.".to_string());
+        }
+    }
+
     /// Moves agents along and passes on what they need or report.
     pub fn poll_tasks(&mut self) {
         if let Some(call) = self.chat.board_call.take() {
-            if let tools::ToolCall::DeleteTask { tasks } = &call {
+            let mut handled = false;
+            if self.runner_enabled {
+                if self.ensure_runner() {
+                    match BoardCall::from_tool(&call) {
+                        Some(board_call) => {
+                            let context = self.main_context();
+                            if let Some(client) = self.runner.as_mut() {
+                                let id = client.send(Request::Handle { call: board_call, context });
+                                self.remote_pending = Some(id);
+                                handled = true;
+                            }
+                        }
+                        None => {
+                            let name = call.name();
+                            self.chat.push_tool_result(format!(
+                                "Error: {name} cannot be carried out by the task runner."
+                            ));
+                            self.chat.advance_tools();
+                            handled = true;
+                        }
+                    }
+                } else {
+                    self.chat.push_tool_result("Error: could not start the task runner.".to_string());
+                    self.chat.advance_tools();
+                    handled = true;
+                }
+            } else if let tools::ToolCall::DeleteTask { tasks } = &call {
                 let job = self.delete_tasks(tasks);
-                self.chat.run_job(call, move |_| job());
-            } else {
+                self.chat.run_job(call.clone(), move |_| job());
+                handled = true;
+            }
+            if !handled {
                 let result = self.board.handle(&call, &self.chat);
                 self.chat.push_tool_result(result);
                 self.chat.advance_tools();
             }
         }
-        self.board.poll(&self.chat);
-
+        if self.runner_enabled && self.runner.is_some() {
+            self.poll_runner();
+        } else {
+            self.board.poll(&self.chat);
+        }
         if self.agent_prompt.is_some_and(|id| !self.board.task(id).is_some_and(Task::needs_user)) {
             self.agent_prompt = None;
         }
@@ -441,10 +609,45 @@ impl App {
         }
 
         // What the user queued goes first.
-        if !self.awaiting() && self.queue.is_empty() && !self.board.notices.is_empty() {
-            let notices = std::mem::take(&mut self.board.notices);
-            self.chat.send_notices(notices);
+        if !self.awaiting() && self.queue.is_empty() {
+            let mut notices = std::mem::take(&mut self.pending_notices);
+            notices.append(&mut self.board.notices);
+            if !notices.is_empty() {
+                self.chat.send_notices(notices);
+            }
         }
+    }
+
+    /// Sends a message to a task through the runner, or locally in tests.
+    pub fn send_task_message(&mut self, id: usize, agent: Option<&str>, text: &str) -> Result<String, String> {
+        if self.runner_enabled {
+            if !self.ensure_runner() {
+                return Err("the task runner is not available".to_string());
+            }
+            if let Some(client) = self.runner.as_mut() {
+                client.send(Request::Message {
+                    task: id,
+                    agent: agent.map(str::to_string),
+                    message: text.to_string(),
+                });
+                return Ok("Message sent to the agent.".to_string());
+            }
+        }
+        self.board.message(id, agent, text)
+    }
+
+    /// Stops a task through the runner, or locally in tests.
+    pub fn request_stop_task(&mut self, id: usize) -> String {
+        if self.runner_enabled {
+            if self.ensure_runner()
+                && let Some(client) = self.runner.as_mut()
+            {
+                client.send(Request::Stop { task: id });
+                return format!("Stopping task {id}.");
+            }
+            return "Could not reach the task runner.".to_string();
+        }
+        self.board.stop(id).unwrap_or_else(|err| format!("Could not stop it: {err}"))
     }
 
     /// The chat that may ask the user something now, and the agent's name when
@@ -496,19 +699,24 @@ impl App {
         self.toggle_sidebar();
     }
 
-    /// Quits, but asks for a second time when that would stop agents.
+    /// Leaves the TUI. Background tasks keep running in the detached runner;
+    /// `/stop-tasks` stops them explicitly.
     fn quit(&mut self) {
-        let active = self.board.active();
-        if active == 0 || self.quit_warned {
+        self.should_quit = true;
+    }
+
+    fn stop_all_tasks(&mut self) {
+        if self.runner_enabled {
+            if self.ensure_runner()
+                && let Some(client) = self.runner.as_mut()
+            {
+                client.send(Request::Shutdown);
+            }
+            self.system("Stopped all tasks and the task runner.".to_string());
+        } else {
             self.board.stop_all();
-            self.should_quit = true;
-            return;
+            self.system("Stopped all tasks.".to_string());
         }
-        self.quit_warned = true;
-        let plural = if active == 1 { "task is" } else { "tasks are" };
-        self.system(format!(
-            "{active} {plural} not finished. Quit again to stop them; their branches are kept."
-        ));
     }
 
     pub fn apply_cli(&mut self, provider: Option<&str>, model: Option<&str>) -> Result<(), String> {
@@ -1410,6 +1618,24 @@ impl App {
             code => code,
         };
 
+        if self.runner_enabled && self.agent_prompt.is_some() {
+            let approve = matches!(code, KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter);
+            let deny = matches!(code, KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc);
+            if approve || deny {
+                if let Some(id) = self.agent_prompt {
+                    if let Some(chat) = self.board.chat_mut(id) {
+                        chat.pending_tool = None;
+                        chat.deny_selected = false;
+                    }
+                    if let Some(client) = self.runner.as_mut() {
+                        client.send(Request::Approve { task: id, approve });
+                    }
+                }
+                self.agent_prompt = None;
+            }
+            return;
+        }
+
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 if let Some(call) = chat.pending_tool.take() {
@@ -1453,6 +1679,26 @@ impl App {
             return;
         }
         let provider = self.provider;
+        if self.runner_enabled
+            && let Some(id) = self.agent_prompt
+        {
+            let result = if outcome == Outcome::Submit {
+                self.board
+                    .chat_mut(id)
+                    .and_then(|chat| chat.question.as_ref().map(|prompt| prompt.result(provider)))
+            } else {
+                None
+            };
+            if let Some(chat) = self.board.chat_mut(id) {
+                chat.question = None;
+                chat.scroll = 0;
+            }
+            if let Some(client) = self.runner.as_mut() {
+                client.send(Request::Answer { task: id, result });
+            }
+            self.agent_prompt = None;
+            return;
+        }
         let from_agent = self.agent_prompt.is_some();
         let Some(chat) = self.prompting_mut() else {
             return;
@@ -1531,6 +1777,7 @@ impl App {
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
             "/quit" | "/exit" => self.quit(),
+            "/stop-tasks" => self.stop_all_tasks(),
             other => self.system(format!("Unknown command {other}. Try /help.")),
         }
     }
@@ -2311,5 +2558,200 @@ mod shell_tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests[0].len(), 1);
         assert_eq!(requests[0][0].text, "fresh");
+    }
+
+    #[test]
+    fn commands_that_kill_dani_are_refused_in_the_transcript() {
+        let (mut app, requests) = chat();
+        enter(&mut app, "!kill -9 $PPID");
+        settle(&mut app);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].role, Role::Shell);
+        assert!(app.messages[0].text.contains("Refused"), "{}", app.messages[0].text);
+        assert!(app.messages[0].text.contains("supervisor"));
+        assert!(requests.lock().unwrap().is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod runner_client_tests {
+    use super::*;
+    use crate::runner::{Reply, ReplyKind, RequestEnvelope, RunnerClient};
+    use crate::tasks::{BoardState, State, StepState, TaskState};
+    use crate::tools::ToolCall;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn remote_boards_round_trip_without_a_tui() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut reader = BufReader::new(server_stream.try_clone().unwrap());
+            let mut writer = server_stream;
+            // 1. The board call.
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
+            assert!(matches!(envelope.request, Request::Handle { .. }));
+            let reply = Reply {
+                id: envelope.id,
+                kind: ReplyKind::Result { result: Ok("Started in the background.".into()) },
+            };
+            writeln!(writer, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            writer.flush().unwrap();
+            // 2. The progress snapshot.
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
+            assert!(matches!(envelope.request, Request::Snapshot { .. }));
+            let state = BoardState {
+                tasks: vec![TaskState {
+                    id: 7,
+                    title: "remote task".into(),
+                    prompt: "do it".into(),
+                    steps: vec![StepState {
+                        worker: "general".into(),
+                        def_name: "general".into(),
+                        model_provider: None,
+                        model_id: None,
+                        origin_provider: None,
+                        origin_model: None,
+                        failed: Vec::new(),
+                        retries: 0,
+                        chat: None,
+                        report: Some("all done".into()),
+                        inbox: Vec::new(),
+                    }],
+                    current: 0,
+                    state: State::Done,
+                    rounds: 0,
+                    after: None,
+                    workspace: None,
+                    changes: Default::default(),
+                    pr: None,
+                    note: String::new(),
+                    urgent: false,
+                    outbox: None,
+                    asked_verdict: false,
+                    elapsed_ms: None,
+                    ended: true,
+                }],
+                next_id: 8,
+            };
+            let reply = Reply {
+                id: envelope.id,
+                kind: ReplyKind::Snapshot {
+                    state,
+                    notices: vec!["Task 7 \"remote task\" finished".into()],
+                    active: 0,
+                },
+            };
+            writeln!(writer, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            writer.flush().unwrap();
+        });
+
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.messages.clear();
+        app.runner_enabled = true;
+        app.chat.backend = std::sync::Arc::new(|_request, _tx, _cancel| {});
+        app.runner = Some(RunnerClient::from_stream(client_stream));
+        app.chat.board_call = Some(ToolCall::ListTasks);
+        for _ in 0..200 {
+            app.poll_tasks();
+            if app.board.task(7).is_some() && app.remote_pending.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        server.join().unwrap();
+        assert!(app.remote_pending.is_none());
+        assert!(app.messages.iter().any(|message| message.text == "Started in the background."));
+        let task = app.board.task(7).unwrap();
+        assert_eq!(task.state, State::Done);
+        assert_eq!(task.title, "remote task");
+        assert_eq!(task.steps[0].report.as_deref(), Some("all done"));
+        assert!(app.pending_notices.iter().any(|notice| notice.contains("finished")));
+    }
+
+
+    #[test]
+    fn remote_delete_is_sent_to_the_supervisor() {
+        use crate::runner::BoardCall;
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut reader = BufReader::new(server_stream.try_clone().unwrap());
+            let mut writer = server_stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
+            match envelope.request {
+                Request::Handle { call: BoardCall::DeleteTask { tasks }, .. } => {
+                    assert_eq!(tasks, vec![1]);
+                }
+                other => panic!("expected a delete_task call, got {other:?}"),
+            }
+            let reply = Reply {
+                id: envelope.id,
+                kind: ReplyKind::Result { result: Ok("Task 1 deleted.".into()) },
+            };
+            writeln!(writer, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            writer.flush().unwrap();
+        });
+
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.messages.clear();
+        app.runner_enabled = true;
+        app.chat.backend = std::sync::Arc::new(|_request, _tx, _cancel| {});
+        app.runner = Some(RunnerClient::from_stream(client_stream));
+        app.next_snapshot = u64::MAX;
+        let state = BoardState {
+            tasks: vec![TaskState {
+                id: 1,
+                title: "old task".into(),
+                prompt: "do it".into(),
+                steps: vec![StepState {
+                    worker: "general".into(),
+                    def_name: "general".into(),
+                    model_provider: None,
+                    model_id: None,
+                    origin_provider: None,
+                    origin_model: None,
+                    failed: Vec::new(),
+                    retries: 0,
+                    chat: None,
+                    report: Some("done".into()),
+                    inbox: Vec::new(),
+                }],
+                current: 0,
+                state: State::Done,
+                rounds: 0,
+                after: None,
+                workspace: None,
+                changes: Default::default(),
+                pr: None,
+                note: String::new(),
+                urgent: false,
+                outbox: None,
+                asked_verdict: false,
+                elapsed_ms: None,
+                ended: true,
+            }],
+            next_id: 2,
+        };
+        app.board.apply_state(state);
+        app.chat.board_call = Some(ToolCall::DeleteTask { tasks: vec![1] });
+        for _ in 0..200 {
+            app.poll_tasks();
+            if app.remote_pending.is_none() && app.messages.iter().any(|m| m.text == "Task 1 deleted.") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        server.join().unwrap();
+        assert_eq!(app.board.task(1).unwrap().title, "old task");
+        assert!(app.messages.iter().any(|message| message.text == "Task 1 deleted."));
     }
 }

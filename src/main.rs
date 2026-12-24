@@ -5,6 +5,7 @@ mod catalog;
 mod claude_view;
 mod config;
 mod conversation;
+mod guard;
 mod images;
 mod input;
 mod input_box;
@@ -14,6 +15,7 @@ mod markdown;
 mod process;
 mod question;
 mod question_view;
+mod runner;
 mod selection;
 mod sidebar;
 mod tasks;
@@ -23,6 +25,7 @@ mod ui;
 mod workspace;
 
 use std::io::{self, Write, stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::Duration;
@@ -56,6 +59,26 @@ struct Cli {
     /// List providers and models, then exit.
     #[arg(long)]
     list_models: bool,
+
+    /// Internal: run the detached task supervisor for this state folder.
+    #[arg(long, hide = true)]
+    task_runner: Option<std::path::PathBuf>,
+}
+
+/// Set by SIGTERM, SIGINT or SIGHUP so the TUI restores the terminal before
+/// exiting. The task supervisor lives in another process and is not stopped.
+static TERMINATE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    TERMINATE.store(true, Ordering::Relaxed);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::signal(signal, on_signal as *const () as libc::sighandler_t);
+        }
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -64,6 +87,13 @@ fn main() -> io::Result<()> {
     if cli.list_models {
         catalog::print_catalog();
         return Ok(());
+    }
+
+    if let Some(state_dir) = &cli.task_runner {
+        return runner::run_supervisor(state_dir).map_err(|err| {
+            eprintln!("dani task runner: {err}");
+            err
+        });
     }
 
     let mut app = App::new();
@@ -91,8 +121,10 @@ fn main() -> io::Result<()> {
     }
 
     app.load_agents();
+    app.attach_runner();
 
     install_panic_hook();
+    install_signal_handlers();
 
     enable_raw_mode()?;
     let mut out = stdout();
@@ -196,6 +228,9 @@ fn run<B: Backend>(
     events: &Receiver<LoopEvent>,
 ) -> io::Result<()> {
     loop {
+        if TERMINATE.load(Ordering::Relaxed) {
+            app.should_quit = true;
+        }
         terminal
             .draw(|frame| ui::draw(frame, app))
             .map_err(|err| io::Error::other(err.to_string()))?;
