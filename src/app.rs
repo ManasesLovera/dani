@@ -857,6 +857,12 @@ impl App {
         (entry.parsed.clone(), entry.broken)
     }
 
+    /// True while the draft is a `!` shell command: the leading `!` is the
+    /// shell-mode marker, drawn by the prompt instead of the input text.
+    pub fn shell_mode(&self) -> bool {
+        self.input.starts_with('!')
+    }
+
     pub fn cursor_visible(&self) -> bool {
         let idle = self.tick.saturating_sub(self.last_key_tick);
         idle < 5 || (self.tick / 5) % 2 == 0
@@ -1225,7 +1231,10 @@ impl App {
             }
             Screen::Chat => match key.code {
                 KeyCode::Esc => {
-                    if self.busy() {
+                    if self.shell_mode() {
+                        self.input.clear();
+                        self.notice = None;
+                    } else if self.busy() {
                         self.interrupt();
                     } else {
                         self.input.clear();
@@ -2740,6 +2749,55 @@ mod shell_tests {
         let (mut app, requests) = chat();
         enter(&mut app, " ! ");
         assert!(!app.awaiting() && app.messages.is_empty() && app.queue.is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn typing_bang_enters_shell_mode_and_esc_or_backspace_exits_it() {
+        let (mut app, requests) = chat();
+        assert!(!app.shell_mode());
+
+        for ch in "!ls".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.shell_mode());
+        assert_eq!(app.input, "!ls");
+
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.shell_mode());
+        assert!(app.input.is_empty() && app.messages.is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('!')));
+        assert!(app.shell_mode());
+        app.handle_key(KeyEvent::from(KeyCode::Backspace));
+        assert!(!app.shell_mode());
+        assert!(app.input.is_empty());
+
+        // A `!` anywhere but the first character is plain chat text.
+        for ch in "hi!".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(!app.shell_mode());
+    }
+
+    #[test]
+    fn enter_in_shell_mode_runs_the_command_and_leaves_shell_mode() {
+        let (mut app, requests) = chat();
+        for ch in "!echo shell".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.shell_mode());
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(!app.shell_mode());
+        assert!(app.input.is_empty());
+        assert!(app.busy() && !app.streaming);
+        settle(&mut app);
+
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].role, Role::Shell);
+        assert_eq!(app.messages[0].shell_command(), "echo shell");
+        assert!(app.messages[0].text.contains("exit 0\nshell"), "{}", app.messages[0].text);
         assert!(requests.lock().unwrap().is_empty());
     }
 

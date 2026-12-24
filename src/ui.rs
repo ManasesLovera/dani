@@ -96,7 +96,10 @@ fn draw_screen_selection(frame: &mut Frame, app: &mut App, theme: Theme) {
         return;
     };
     if held.visible() {
-        let input = (area == app.input_area && !app.input.is_empty()).then_some(app.input.as_str());
+        let input = (area == app.input_area && !app.input.is_empty()).then(|| {
+            let (content, _) = input_content(app);
+            (content, prompt_width(app) as u16)
+        });
         let text = selection::draw_screen(frame.buffer_mut(), &mut held, area, input, theme.selection);
         match text {
             Some(text) if !text.is_empty() => {
@@ -236,13 +239,25 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(Paragraph::new(Line::from(status_spans)), status);
 
     let mode_color = mode_color(app.provider, app.mode());
-    let mut mode_spans = vec![
-        Span::styled(
-            format!("  {} {}", mode_glyph(app.mode()), mode_text(app)),
-            Style::default().fg(mode_color),
-        ),
-        Span::styled(" (shift+tab to cycle)", muted),
-    ];
+    let mut mode_spans = if app.shell_mode() {
+        vec![
+            Span::styled(
+                "  ! shell mode",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · esc exit shell mode", muted),
+        ]
+    } else {
+        vec![
+            Span::styled(
+                format!("  {} {}", mode_glyph(app.mode()), mode_text(app)),
+                Style::default().fg(mode_color),
+            ),
+            Span::styled(" (shift+tab to cycle) · ! for shell mode", muted),
+        ]
+    };
     if app.busy() {
         mode_spans.push(Span::styled(" · esc to interrupt", muted));
     }
@@ -298,62 +313,82 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     app.prompt_top = panel.y;
     draw_input(frame, app, theme, "\"fix typecheck errors\"", inner_chunks[2]);
 
-    let model = model_short(app);
-    let mode_color = mode_color(app.provider, app.mode());
-    let status_spans = vec![
-        Span::styled(
-            capitalize(app.mode()),
-            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" · ", Style::default().fg(theme.muted)),
-        Span::styled(model, Style::default().fg(theme.fg)),
-        Span::styled(
-            format!(" {}", app.provider.label()),
-            Style::default().fg(theme.muted),
-        ),
-        Span::styled(" · ", Style::default().fg(theme.muted)),
-        Span::styled(app.effort, Style::default().fg(theme.effort)),
-    ];
+    let shell_mode = app.shell_mode();
+    let status_spans = if shell_mode {
+        vec![Span::styled(
+            "Shell",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        let model = model_short(app);
+        let mode_color = mode_color(app.provider, app.mode());
+        vec![
+            Span::styled(
+                capitalize(app.mode()),
+                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(theme.muted)),
+            Span::styled(model, Style::default().fg(theme.fg)),
+            Span::styled(
+                format!(" {}", app.provider.label()),
+                Style::default().fg(theme.muted),
+            ),
+            Span::styled(" · ", Style::default().fg(theme.muted)),
+            Span::styled(app.effort, Style::default().fg(theme.effort)),
+        ]
+    };
     frame.render_widget(Paragraph::new(Line::from(status_spans)), inner_chunks[4]);
 
-    let path = Paragraph::new(Line::from(Span::styled(
-        app.path.clone(),
-        Style::default().fg(theme.path),
-    )))
-    .alignment(Alignment::Right);
-    frame.render_widget(path, chunks[3]);
-
-    let bottom = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chunks[4]);
-
-    let left = Paragraph::new(Line::from(vec![
-        Span::styled("....... ", Style::default().fg(theme.accent)),
-        Span::styled("esc interrupt", Style::default().fg(theme.muted)),
-        Span::styled(
-            sidebar::summary(app, frame.area().width)
-                .map(|summary| format!("  {summary}"))
-                .unwrap_or_default(),
-            Style::default().fg(theme.muted),
-        ),
-    ]));
-    frame.render_widget(left, bottom[0]);
-
-    // Mirrors the OpenCode footer: "1.2K (12%) · $0.0031" then the shortcuts.
-    let mut right_spans = Vec::new();
-    if let Some(usage) = usage_summary(app) {
-        right_spans.push(Span::styled(
-            format!("{usage}   "),
-            Style::default().fg(theme.muted),
-        ));
+    if !shell_mode {
+        let path = Paragraph::new(Line::from(Span::styled(
+            app.path.clone(),
+            Style::default().fg(theme.path),
+        )))
+        .alignment(Alignment::Right);
+        frame.render_widget(path, chunks[3]);
     }
-    right_spans.extend([
-        Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
-        Span::styled("commands   ", Style::default().fg(theme.muted)),
-        Span::styled("● ", Style::default().fg(theme.ok)),
-        Span::styled("OpenCode Go", Style::default().fg(theme.ok)),
-    ]);
-    let right = Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right);
-    frame.render_widget(right, bottom[1]);
+
+    if shell_mode {
+        let hint = Paragraph::new(Line::from(Span::styled(
+            "esc exit shell mode",
+            Style::default().fg(theme.muted),
+        )));
+        frame.render_widget(hint, chunks[4]);
+    } else {
+        let bottom = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chunks[4]);
+
+        let left = Paragraph::new(Line::from(vec![
+            Span::styled("....... ", Style::default().fg(theme.accent)),
+            Span::styled("esc interrupt", Style::default().fg(theme.muted)),
+            Span::styled(
+                sidebar::summary(app, frame.area().width)
+                    .map(|summary| format!("  {summary}"))
+                    .unwrap_or_default(),
+                Style::default().fg(theme.muted),
+            ),
+        ]));
+        frame.render_widget(left, bottom[0]);
+
+        // Mirrors the OpenCode footer: "1.2K (12%) · $0.0031" then the shortcuts.
+        let mut right_spans = Vec::new();
+        if let Some(usage) = usage_summary(app) {
+            right_spans.push(Span::styled(
+                format!("{usage}   "),
+                Style::default().fg(theme.muted),
+            ));
+        }
+        right_spans.extend([
+            Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
+            Span::styled("commands   ", Style::default().fg(theme.muted)),
+            Span::styled("● ", Style::default().fg(theme.ok)),
+            Span::styled("OpenCode Go", Style::default().fg(theme.ok)),
+        ]);
+        let right = Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right);
+        frame.render_widget(right, bottom[1]);
+    }
 }
 
 fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
@@ -381,12 +416,26 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     sidebar::draw(frame, app, rows, theme);
 
     app.notice_row = gap.y;
-    let hint = Paragraph::new(Line::from(vec![
-        Span::styled("◐ ", Style::default().fg(theme.effort)),
-        Span::styled(app.effort, Style::default().fg(theme.effort)),
-        Span::styled(" · /effort", Style::default().fg(theme.muted)),
-    ]))
-    .alignment(Alignment::Right);
+    let shell_mode = app.shell_mode();
+    let hint = if shell_mode {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "! ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("shell mode", Style::default().fg(theme.accent)),
+        ]))
+        .alignment(Alignment::Right)
+    } else {
+        Paragraph::new(Line::from(vec![
+            Span::styled("◐ ", Style::default().fg(theme.effort)),
+            Span::styled(app.effort, Style::default().fg(theme.effort)),
+            Span::styled(" · /effort", Style::default().fg(theme.muted)),
+        ]))
+        .alignment(Alignment::Right)
+    };
     frame.render_widget(hint, hint_row);
 
     if !attached.is_empty() {
@@ -406,20 +455,27 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 
     frame.render_widget(Paragraph::new(antigravity_status(app, theme)), status_row);
 
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("shift+tab ", Style::default().fg(theme.accent)),
-        Span::styled("mode  ·  ", Style::default().fg(theme.muted)),
-        Span::styled("ctrl+o ", Style::default().fg(theme.accent)),
-        Span::styled("provider  ·  ", Style::default().fg(theme.muted)),
-        Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
-        Span::styled("commands", Style::default().fg(theme.muted)),
-        Span::styled(
-            sidebar::summary(app, frame.area().width)
-                .map(|summary| format!("  ·  {summary}"))
-                .unwrap_or_default(),
-            Style::default().fg(theme.muted),
-        ),
-    ]));
+    let hints = if shell_mode {
+        Paragraph::new(Line::from(vec![
+            Span::styled("esc ", Style::default().fg(theme.accent)),
+            Span::styled("exit shell mode", Style::default().fg(theme.muted)),
+        ]))
+    } else {
+        Paragraph::new(Line::from(vec![
+            Span::styled("shift+tab ", Style::default().fg(theme.accent)),
+            Span::styled("mode  ·  ", Style::default().fg(theme.muted)),
+            Span::styled("ctrl+o ", Style::default().fg(theme.accent)),
+            Span::styled("provider  ·  ", Style::default().fg(theme.muted)),
+            Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
+            Span::styled("commands", Style::default().fg(theme.muted)),
+            Span::styled(
+                sidebar::summary(app, frame.area().width)
+                    .map(|summary| format!("  ·  {summary}"))
+                    .unwrap_or_default(),
+                Style::default().fg(theme.muted),
+            ),
+        ]))
+    };
     frame.render_widget(hints, hints_row);
 }
 
@@ -1234,10 +1290,43 @@ const MAX_INPUT_LINES: usize = 8;
 /// Width of the prompt prefix (prompt glyph plus a space); continuation rows are indented by it.
 const PROMPT_WIDTH: usize = 2;
 
+/// Width of the prompt prefix for the draft. OpenCode has no marker in shell mode.
+fn prompt_width(app: &App) -> usize {
+    if app.shell_mode() && app.provider == ProviderId::OpencodeGo {
+        0
+    } else {
+        PROMPT_WIDTH
+    }
+}
+
+/// The editable text of the draft and the cursor inside it. In shell mode the
+/// leading `!` is the mode marker, drawn by the prompt instead of the text.
+fn input_content(app: &App) -> (&str, usize) {
+    if app.shell_mode() {
+        (&app.input.as_str()[1..], app.input.cursor().saturating_sub(1))
+    } else {
+        (app.input.as_str(), app.input.cursor())
+    }
+}
+
+/// The hint shown while in shell mode with no command typed yet.
+fn shell_placeholder(provider: ProviderId) -> &'static str {
+    if provider == ProviderId::Claude {
+        "Try \"how does app.rs work?\""
+    } else {
+        "Run a command… \"ls -la\""
+    }
+}
+
 /// Splits the input into visual rows that fit `width`, reserving one column for the cursor.
 /// Also returns the visual row and cell column of `cursor`, a byte index into `input`.
-fn layout_input(input: &str, width: u16, cursor: usize) -> (Vec<String>, usize, usize) {
-    let avail = (width as usize).saturating_sub(PROMPT_WIDTH + 1).max(1);
+fn layout_input(
+    input: &str,
+    width: u16,
+    cursor: usize,
+    prompt: usize,
+) -> (Vec<String>, usize, usize) {
+    let avail = (width as usize).saturating_sub(prompt + 1).max(1);
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut used = 0usize;
@@ -1277,12 +1366,13 @@ fn layout_input(input: &str, width: u16, cursor: usize) -> (Vec<String>, usize, 
     (rows, cursor_row, cursor_col)
 }
 
-fn wrap_input(input: &str, width: u16) -> Vec<String> {
-    layout_input(input, width, 0).0
+fn wrap_input(input: &str, width: u16, prompt: usize) -> Vec<String> {
+    layout_input(input, width, 0, prompt).0
 }
 
 fn input_height(app: &App, width: u16) -> u16 {
-    wrap_input(&app.input, width)
+    let (content, _) = input_content(app);
+    wrap_input(content, width, prompt_width(app))
         .len()
         .clamp(1, MAX_INPUT_LINES) as u16
 }
@@ -1312,7 +1402,14 @@ fn input_lines(
     width: u16,
 ) -> (Vec<Line<'static>>, (u16, u16)) {
     let claude = app.provider == ProviderId::Claude;
-    let prompt = || {
+    let shell = app.shell_mode();
+    let prompt_width = prompt_width(app);
+    let prompt = || -> Option<Span<'static>> {
+        // OpenCode shows no marker while typing a shell command.
+        if shell && app.provider == ProviderId::OpencodeGo {
+            return None;
+        }
+        let glyph = if shell { "!" } else { theme.prompt };
         let style = if claude {
             Style::default().fg(theme.muted)
         } else {
@@ -1320,54 +1417,59 @@ fn input_lines(
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD)
         };
-        Span::styled(format!("{} ", theme.prompt), style)
+        Some(Span::styled(format!("{glyph} "), style))
     };
 
-    if app.input.is_empty() {
-        let hint = if let Some((id, worker)) = app.message_target() {
+    let (content, cursor) = input_content(app);
+    if content.is_empty() {
+        let hint = if shell {
+            shell_placeholder(app.provider).to_string()
+        } else if let Some((id, worker)) = app.message_target() {
             format!("message {worker} about task {id}")
         } else if app.attachments.is_empty() {
             placeholder.to_string()
         } else {
             "add a message or press Enter to send".to_string()
         };
-        return (
-            vec![Line::from(vec![
-                prompt(),
-                Span::raw(" "),
-                Span::styled(
-                    hint,
-                    Style::default()
-                        .fg(theme.muted)
-                        .add_modifier(Modifier::ITALIC),
-                ),
-            ])],
-            (PROMPT_WIDTH as u16, 0),
-        );
+        let mut spans = Vec::new();
+        if let Some(span) = prompt() {
+            spans.push(span);
+        }
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            hint,
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::ITALIC),
+        ));
+        return (vec![Line::from(spans)], (prompt_width as u16, 0));
     }
 
-    let (all, cursor_row, cursor_col) = layout_input(&app.input, width, app.input.cursor());
+    let (all, cursor_row, cursor_col) = layout_input(content, width, cursor, prompt_width);
     // Show the tail, or the window around the cursor while editing earlier rows.
     let tail = all.len().saturating_sub(MAX_INPUT_LINES);
     let skip = if cursor_row < tail { cursor_row } else { tail };
-    let indent = " ".repeat(PROMPT_WIDTH);
+    let indent = " ".repeat(prompt_width);
 
     let lines = all
         .into_iter()
         .enumerate()
         .skip(skip)
         .map(|(index, text)| {
-            let mut spans = vec![if index == 0 {
-                prompt()
-            } else {
-                Span::raw(indent.clone())
-            }];
+            let mut spans = Vec::new();
+            if index == 0 {
+                if let Some(span) = prompt() {
+                    spans.push(span);
+                }
+            } else if prompt_width > 0 {
+                spans.push(Span::raw(indent.clone()));
+            }
             spans.push(Span::raw(text));
             Line::from(spans)
         })
         .collect();
     let cursor = (
-        PROMPT_WIDTH as u16 + cursor_col as u16,
+        prompt_width as u16 + cursor_col as u16,
         cursor_row.saturating_sub(skip) as u16,
     );
     (lines, cursor)
@@ -2907,6 +3009,165 @@ mod layout_tests {
             app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Esc));
             let (_, restored) = slash_screen(&mut app, 100, 30);
             assert_eq!(restored[(0, 0)].bg, committed[(0, 0)].bg, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn shell_mode_styles_the_input_differently_per_provider() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.input = "!".into();
+            let rows = screen(&mut app);
+            let all = rows.join("\n");
+            match provider {
+                ProviderId::Claude => {
+                    let row = rows
+                        .iter()
+                        .find(|row| row.contains("how does app.rs work?"))
+                        .unwrap_or_else(|| panic!("{rows:#?}"));
+                    assert!(row.trim_start().starts_with("! "), "{row:?}");
+                    assert!(all.contains("esc exit shell mode"), "{rows:#?}");
+                    assert!(!all.contains('❯'), "{rows:#?}");
+                }
+                ProviderId::OpencodeGo => {
+                    assert!(all.contains("Run a command… \"ls -la\""), "{rows:#?}");
+                    assert!(rows.iter().any(|row| row.contains("Shell")), "{rows:#?}");
+                    assert!(all.contains("esc exit shell mode"), "{rows:#?}");
+                    assert!(!all.contains("shell mode ·"), "{rows:#?}");
+                }
+                ProviderId::Antigravity => {
+                    let row = rows
+                        .iter()
+                        .find(|row| row.contains("Run a command"))
+                        .unwrap_or_else(|| panic!("{rows:#?}"));
+                    assert!(row.trim_start().starts_with("! "), "{row:?}");
+                    assert!(all.contains("esc exit shell mode"), "{rows:#?}");
+                    assert!(!all.contains('✦'), "{rows:#?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normal_input_keeps_its_usual_prompt_and_hints() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            let (rows, _) = slash_screen(&mut app, 100, 20);
+            let all = rows.join("\n");
+            assert!(!all.contains("Run a command"), "{provider:?}: {rows:#?}");
+            assert!(!all.contains("esc exit shell mode"), "{provider:?}: {rows:#?}");
+            assert!(!all.contains("! shell mode"), "{provider:?}: {rows:#?}");
+            match provider {
+                ProviderId::Claude => {
+                    assert!(rows.iter().any(|row| row.contains("❯")), "{rows:#?}");
+                    assert!(all.contains("! for shell mode"), "{rows:#?}");
+                }
+                ProviderId::OpencodeGo => {
+                    assert!(rows.iter().any(|row| row.contains(">  ")), "{rows:#?}");
+                    assert!(!rows.iter().any(|row| row.trim_start() == "Shell"), "{rows:#?}");
+                }
+                ProviderId::Antigravity => {
+                    assert!(all.contains('✦'), "{rows:#?}");
+                    assert!(all.contains("/effort"), "{rows:#?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shell_prompt_markers_are_styled_per_provider() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.input = "!".into();
+            let (_, buffer) = slash_screen(&mut app, 40, 20);
+            let area = app.input_area;
+            let first = &buffer[(area.x, area.y)];
+            let theme = theme::active(provider, app.theme_choice);
+            match provider {
+                ProviderId::Claude => {
+                    assert_eq!(first.symbol(), "!");
+                    assert_eq!(first.fg, theme.muted);
+                }
+                ProviderId::OpencodeGo => {
+                    // No marker: the placeholder's padding starts the row.
+                    assert_eq!(first.symbol(), " ");
+                }
+                ProviderId::Antigravity => {
+                    assert_eq!(first.symbol(), "!");
+                    assert_eq!(first.fg, theme.accent);
+                    assert!(first.modifier.contains(Modifier::BOLD));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shell_mode_cursor_stays_in_the_input_for_commands_and_multiline_paste() {
+        for provider in ProviderId::ALL {
+            let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+            let mut app = chat(provider, "hi");
+            app.input = "!ls -la".into();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let area = app.input_area;
+            let rows: Vec<String> = (area.y..area.bottom())
+                .map(|y| (0..40).map(|x| terminal.backend().buffer()[(x, y)].symbol()).collect())
+                .collect();
+            let row = rows.join("\n");
+            let marker = if provider == ProviderId::OpencodeGo { 0 } else { 2 };
+            if provider == ProviderId::OpencodeGo {
+                assert!(row.contains("ls -la") && !row.contains("> "), "{row:?}");
+            } else {
+                assert!(row.contains("! ls -la"), "{row:?}");
+            }
+            assert_eq!(
+                terminal.backend().cursor_position(),
+                (area.x + marker + 6, area.y).into(),
+                "{provider:?}"
+            );
+
+            app.input = "!".into();
+            app.handle_paste("one\ntwo".to_string());
+            assert!(app.shell_mode());
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let area = app.input_area;
+            assert_eq!(area.height, 2, "{provider:?}");
+            assert_eq!(
+                terminal.backend().cursor_position(),
+                (area.x + marker + 3, area.y + 1).into(),
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_input_can_be_copied_without_the_marker() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.input = "!ls -la".into();
+            screen(&mut app);
+            let area = app.input_area;
+            let copied = drag(&mut app, (area.x, area.y), (area.right() - 1, area.y)).unwrap();
+            assert!(copied.ends_with("ls -la"), "{provider:?}: {copied:?}");
+            assert!(!copied.contains('!'), "{provider:?}: {copied:?}");
+        }
+    }
+
+    #[test]
+    fn shell_mode_renders_on_small_widths() {
+        for provider in ProviderId::ALL {
+            for width in [2, 4, 8, 12] {
+                let mut app = chat(provider, "hi");
+                app.input = "!echo a multiline\nsecond".into();
+                let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+                terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                let area = app.input_area;
+                assert!(area.height > 0, "{provider:?} width {width}");
+                let cursor = terminal.backend().cursor_position();
+                assert!(
+                    cursor.y >= area.y && cursor.y < area.bottom(),
+                    "{provider:?} width {width}: {cursor:?} outside {area:?}"
+                );
+            }
         }
     }
 }
