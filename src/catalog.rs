@@ -485,6 +485,31 @@ pub fn default_model(provider: ProviderId) -> &'static ModelInfo {
         .expect("every provider has at least one model")
 }
 
+/// The model background agents use by default when the main chat uses `provider`.
+pub fn agent_default_model(provider: ProviderId) -> Option<&'static ModelInfo> {
+    match provider {
+        ProviderId::Claude => latest_sonnet(),
+        ProviderId::OpencodeGo => models_for(provider)
+            .find(|model| model.id.contains("1214"))
+            .or_else(|| find_model(provider, "deepseek-v4.1-flash")),
+        ProviderId::Antigravity => find_model(provider, "gemini-helium"),
+    }
+}
+
+/// The newest Claude Sonnet in the catalog, by the version in its id.
+fn latest_sonnet() -> Option<&'static ModelInfo> {
+    let version = |id: &str| -> Option<Vec<u32>> {
+        id.strip_prefix("claude-sonnet-")?
+            .split('-')
+            .map(|part| part.parse().ok())
+            .collect()
+    };
+    models_for(ProviderId::Claude)
+        .filter_map(|model| Some((version(model.id)?, model)))
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, model)| model)
+}
+
 pub fn find_model(provider: ProviderId, id: &str) -> Option<&'static ModelInfo> {
     MODELS
         .iter()
@@ -626,6 +651,26 @@ mod tests {
             assert_eq!(id(&query), Ok((model.provider, model.id)));
             assert_eq!(id(model.id), Ok((model.provider, model.id)));
         }
+    }
+
+    #[test]
+    fn background_agents_have_per_provider_defaults() {
+        let claude = agent_default_model(ProviderId::Claude).unwrap();
+        assert_eq!((claude.provider, claude.id), (ProviderId::Claude, "claude-sonnet-5-6"));
+        let version = |id: &str| -> Vec<u32> {
+            id.strip_prefix("claude-sonnet-")
+                .unwrap()
+                .split('-')
+                .map(|part| part.parse().unwrap())
+                .collect()
+        };
+        for model in models_for(ProviderId::Claude).filter(|model| model.id.starts_with("claude-sonnet-")) {
+            assert!(version(claude.id) >= version(model.id), "{} is newer than {}", model.id, claude.id);
+        }
+        let go = agent_default_model(ProviderId::OpencodeGo).unwrap();
+        assert_eq!((go.provider, go.id), (ProviderId::OpencodeGo, "deepseek-v4.1-flash"));
+        let agy = agent_default_model(ProviderId::Antigravity).unwrap();
+        assert_eq!((agy.provider, agy.id), (ProviderId::Antigravity, "gemini-helium"));
     }
 
     #[test]

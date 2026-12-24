@@ -39,6 +39,9 @@ pub enum Role {
     Tool,
     /// dani telling the model how a task ended.
     Notice,
+    /// A `!` command the user ran: the command is in `calls`, its result in
+    /// `text`, which is empty while it runs.
+    Shell,
 }
 
 pub struct ChatMessage {
@@ -73,6 +76,14 @@ impl ChatMessage {
             text: self.text.clone(),
             calls: self.calls.clone(),
         })
+    }
+
+    /// The command of a `Role::Shell` message.
+    pub fn shell_command(&self) -> &str {
+        self.calls
+            .first()
+            .and_then(|block| block.args["command"].as_str())
+            .unwrap_or_default()
     }
 
     /// Where an unfinished or malformed call block starts. With native calling
@@ -218,6 +229,8 @@ pub struct App {
     /// Prompts waiting for the current turn to finish, oldest first.
     pub queue: VecDeque<QueuedPrompt>,
     pub input_area: Rect,
+    /// First row of the prompt with its rule or panel; the slash list ends above it.
+    pub prompt_top: u16,
     pub slash_selected: usize,
     pub last_models: [&'static str; 3],
     /// Agents and what they work on.
@@ -365,6 +378,7 @@ impl App {
             overlay: Cell::default(),
             queue: VecDeque::new(),
             input_area: Rect::default(),
+            prompt_top: 0,
             slash_selected: 0,
             last_models,
             board: Board::new(Vec::new(), saved.max_agents.unwrap_or(4), saved.worktree_home()),
@@ -398,9 +412,14 @@ impl App {
     /// Moves agents along and passes on what they need or report.
     pub fn poll_tasks(&mut self) {
         if let Some(call) = self.chat.board_call.take() {
-            let result = self.board.handle(&call, &self.chat);
-            self.chat.push_tool_result(result);
-            self.chat.advance_tools();
+            if let tools::ToolCall::DeleteTask { tasks } = &call {
+                let job = self.delete_tasks(tasks);
+                self.chat.run_job(call, move |_| job());
+            } else {
+                let result = self.board.handle(&call, &self.chat);
+                self.chat.push_tool_result(result);
+                self.chat.advance_tools();
+            }
         }
         self.board.poll(&self.chat);
 
@@ -626,7 +645,7 @@ impl App {
         let at = (mouse.x, mouse.y);
         match mouse.kind {
             MouseKind::Down => {
-                if self.click_sidebar(at) {
+                if !self.overlay.get().contains(at.into()) && self.click_sidebar(at) {
                     return;
                 }
                 let now = Instant::now();
@@ -1316,10 +1335,20 @@ impl App {
             return;
         }
 
-        let images = std::mem::take(&mut self.attachments);
+        if text == "!" {
+            self.set_notice("Usage: !<shell command>".to_string());
+            return;
+        }
+
+        // A command takes no images; they stay for the next message.
+        let images = if text.starts_with('!') {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.attachments)
+        };
         self.notice = None;
 
-        if self.busy() || !self.queue.is_empty() {
+        if self.awaiting() || !self.queue.is_empty() {
             self.queue.push_back(QueuedPrompt {
                 text,
                 images,
@@ -1328,7 +1357,15 @@ impl App {
             return;
         }
 
-        self.send_prompt(text, images, timestamp());
+        self.dispatch(QueuedPrompt { text, images, at: timestamp() });
+    }
+
+    /// Runs a `!` command here, or sends anything else to the model.
+    fn dispatch(&mut self, prompt: QueuedPrompt) {
+        match prompt.text.strip_prefix('!') {
+            Some(command) => self.run_shell(command.trim()),
+            None => self.send_prompt(prompt.text, prompt.images, prompt.at),
+        }
     }
 
     /// Sends the oldest queued prompt once the current turn is over.
@@ -1338,7 +1375,7 @@ impl App {
         }
         if let Some(prompt) = self.queue.pop_front() {
             self.scroll = 0;
-            self.send_prompt(prompt.text, prompt.images, prompt.at);
+            self.dispatch(prompt);
         }
     }
 
@@ -1584,7 +1621,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /attach <path>, /model, /mode, /effort, /agents, /theme, /clear, /commands, /help, /quit, /exit. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /attach <path>, /model, /mode, /effort, /agents, /theme, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2120,5 +2157,148 @@ mod input_cursor_tests {
         assert!(is_scroll(&KeyEvent::from(KeyCode::PageDown)));
         assert!(is_scroll(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT)));
         assert!(is_scroll(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)));
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+    use crate::llm::{ChatTurn, LlmEvent};
+    use std::sync::{Arc, Mutex};
+
+    /// A chat whose model answers "ok" and records the history it was sent.
+    fn chat() -> (App, Arc<Mutex<Vec<Vec<ChatTurn>>>>) {
+        let mut app = App::new();
+        app.messages.clear();
+        app.screen = Screen::Chat;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        app.chat.backend = Arc::new(move |request, tx, _| {
+            log.lock().unwrap().push(request.messages);
+            let _ = tx.send(LlmEvent::Delta("ok".into()));
+            let _ = tx.send(LlmEvent::Done);
+        });
+        (app, requests)
+    }
+
+    fn enter(app: &mut App, text: &str) {
+        app.input.set(text);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+    }
+
+    fn settle(app: &mut App) {
+        for _ in 0..2000 {
+            app.poll_llm();
+            app.poll_tool();
+            app.poll_shell();
+            app.poll_queue();
+            if !app.awaiting() && app.queue.is_empty() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("still busy");
+    }
+
+    #[test]
+    fn command_runs_in_the_chat_folder_without_the_model() {
+        let (mut app, requests) = chat();
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        app.chat.cwd = dir.clone();
+        enter(&mut app, "!pwd; echo oops >&2; exit 3");
+        assert!(app.busy() && !app.streaming && app.pending_tool.is_none());
+        settle(&mut app);
+
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].role, Role::Shell);
+        assert_eq!(app.messages[0].shell_command(), "pwd; echo oops >&2; exit 3");
+        assert_eq!(app.messages[0].text, format!("exit 3\n{}\n\noops\n", dir.display()));
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn next_message_carries_every_command_once_and_in_order() {
+        for provider in ProviderId::ALL {
+            let (mut app, requests) = chat();
+            enter(&mut app, "hi");
+            settle(&mut app);
+            enter(&mut app, "!echo first");
+            // Typed while the first one runs, so both wait their turn.
+            enter(&mut app, "!echo second");
+            enter(&mut app, "what now?");
+            app.provider = provider;
+            settle(&mut app);
+            enter(&mut app, "and then?");
+            settle(&mut app);
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            let text = &requests[1][2].text;
+            let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}: {text}"));
+            assert!(at("$ echo first\nexit 0\nfirst") < at("$ echo second\nexit 0\nsecond"));
+            assert!(text.ends_with("\n\nwhat now?"));
+
+            let last = &requests[2];
+            assert_eq!(last.len(), 5);
+            assert!(last.windows(2).all(|pair| pair[0].role != pair[1].role));
+            let all: String = last.iter().map(|turn| turn.text.as_str()).collect();
+            assert_eq!(all.matches("$ echo first").count(), 1);
+            assert_eq!(last[4].text, "and then?");
+            assert_eq!(app.chat_turn_count(), app.chat_history().len());
+        }
+    }
+
+    #[test]
+    fn command_typed_during_a_turn_waits_for_it() {
+        let (mut app, requests) = chat();
+        enter(&mut app, "hi");
+        enter(&mut app, "!echo later");
+        assert!(app.shell.is_none());
+        assert_eq!(app.queue.len(), 1);
+        settle(&mut app);
+        let roles: Vec<Role> = app.messages.iter().map(|message| message.role).collect();
+        assert_eq!(roles, [Role::User, Role::Assistant, Role::Shell]);
+        assert_eq!(app.messages[1].text, "ok");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn escape_stops_a_command_and_keeps_its_output() {
+        let (mut app, requests) = chat();
+        enter(&mut app, "!echo started; sleep 30");
+        thread::sleep(Duration::from_millis(500));
+        let started = Instant::now();
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        settle(&mut app);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(app.messages[0].text, "exit signal\nstarted\nInterrupted.");
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bare_bang_does_nothing() {
+        let (mut app, requests) = chat();
+        enter(&mut app, " ! ");
+        assert!(!app.awaiting() && app.messages.is_empty() && app.queue.is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_drops_finished_running_and_queued_commands() {
+        let (mut app, requests) = chat();
+        enter(&mut app, "!echo old");
+        settle(&mut app);
+        enter(&mut app, "!sleep 30");
+        enter(&mut app, "!echo queued");
+        let cancel = app.shell.as_ref().unwrap().1.clone();
+        app.run_command("/clear");
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!app.awaiting() && app.messages.is_empty() && app.queue.is_empty());
+
+        enter(&mut app, "fresh");
+        settle(&mut app);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].len(), 1);
+        assert_eq!(requests[0][0].text, "fresh");
     }
 }

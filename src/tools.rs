@@ -55,13 +55,16 @@ pub enum ToolCall {
         agent: String,
         title: String,
         prompt: String,
-        /// None uses the model of the agent, or else of the main chat.
+        /// None uses the model of the agent, or else the default for the main
+        /// chat's provider.
         model: Option<String>,
     },
     CreateTasks { tasks: Vec<TaskSpec> },
     MessageAgent { task: usize, agent: Option<String>, message: String },
+    SetTaskModel { task: usize, agent: Option<String>, model: String },
     ListTasks,
     StopTask { task: usize },
+    DeleteTask { tasks: Vec<usize> },
 }
 
 /// A task as the main agent asks for it.
@@ -91,8 +94,10 @@ impl ToolCall {
             ToolCall::SpawnAgent { .. } => "spawn_agent",
             ToolCall::CreateTasks { .. } => "create_tasks",
             ToolCall::MessageAgent { .. } => "message_agent",
+            ToolCall::SetTaskModel { .. } => "set_task_model",
             ToolCall::ListTasks => "list_tasks",
             ToolCall::StopTask { .. } => "stop_task",
+            ToolCall::DeleteTask { .. } => "delete_task",
         }
     }
 
@@ -103,8 +108,10 @@ impl ToolCall {
             ToolCall::SpawnAgent { .. }
                 | ToolCall::CreateTasks { .. }
                 | ToolCall::MessageAgent { .. }
+                | ToolCall::SetTaskModel { .. }
                 | ToolCall::ListTasks
                 | ToolCall::StopTask { .. }
+                | ToolCall::DeleteTask { .. }
         )
     }
 
@@ -178,8 +185,16 @@ impl ToolCall {
             ToolCall::MessageAgent { task, message, .. } => {
                 format!("message_agent: task {task}: {}", brief(message))
             }
+            ToolCall::SetTaskModel { task, agent, model } => {
+                let agent = agent.as_ref().map(|agent| format!(" {agent}")).unwrap_or_default();
+                format!("set_task_model: task {task}{agent} → {model}")
+            }
             ToolCall::ListTasks => "list_tasks".to_string(),
             ToolCall::StopTask { task } => format!("stop_task: {task}"),
+            ToolCall::DeleteTask { tasks } => {
+                let ids: Vec<String> = tasks.iter().map(usize::to_string).collect();
+                format!("delete_task: {}", ids.join(", "))
+            }
         }
     }
 }
@@ -572,8 +587,16 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             agent: opt_str(args, "agent"),
             message: opt_str(args, "message")?,
         },
+        "set_task_model" => ToolCall::SetTaskModel {
+            task: opt_usize(args, "task")?,
+            agent: opt_str(args, "agent"),
+            model: line(args, "model")?,
+        },
         "list_tasks" => ToolCall::ListTasks,
         "stop_task" => ToolCall::StopTask { task: opt_usize(args, "task")? },
+        "delete_task" => ToolCall::DeleteTask {
+            tasks: args.get("tasks")?.as_array()?.iter().map(number).collect::<Option<_>>()?,
+        },
         _ => return None,
     };
     Some(call)
@@ -686,22 +709,24 @@ fn all_schemas() -> Value {
             &["questions"]),
         tool("spawn_agent",
             "Start an agent in the background on one piece of work. It cannot see this chat, so \
-             the prompt must hold everything it needs. Coding agents get their own git worktree \
-             on a conventional branch (`type/slug`, chosen from the title's first word, e.g. \
-             `fix/...` or `feat/...`) and commit with Conventional Commits. You get a notice \
-             when it ends.",
+             the prompt must hold everything it needs. Agents use a default model for this \
+             chat's provider unless you name one; any agent can run on any model of any \
+             provider. Coding agents get their own git worktree on a conventional branch \
+             (`type/slug`, chosen from the title's first word, e.g. `fix/...` or `feat/...`) \
+             and commit with Conventional Commits. You get a notice when it ends.",
             json!({
                 "agent": {"type": "string"},
                 "title": {"type": "string", "description": "A few words."},
                 "prompt": {"type": "string"},
-                "model": {"type": "string", "description": "Any listed model, of any provider. Leave out for the default."},
+                "model": {"type": "string", "description": "Any listed model, of any provider. Leave out for the default for this chat's provider."},
             }),
             &["agent", "title", "prompt"]),
         tool("create_tasks",
             "Queue several tasks, each passing through one or more agents in order, such as \
              [\"coder\", \"reviewer\"]. An agent works on one task at a time and takes the next as \
              soon as it hands one over; `coder#2` is a second coder, and \
-             `coder@deepseek-v4.1-flash` one on that model. A reviewer sends a task \
+             `coder@deepseek-v4.1-flash` one on that model. Agents use a default model for \
+             this chat's provider unless a step names one. A reviewer sends a task \
              back when it needs changes. Coding tasks get their own git worktree on a \
              conventional branch (`type/slug`, chosen from the title's first word) and \
              commit with Conventional Commits. You get a notice when each task ends.",
@@ -723,16 +748,43 @@ fn all_schemas() -> Value {
             }),
             &["tasks"]),
         tool("message_agent",
-            "Send a message about a task. A task that has ended starts again with it.",
+            "Send a message to any agent of a task, at any time. The one working gets it when its \
+             current turn ends, a later one when it starts, and one that already had its turn only \
+             if the task returns to it. A task that has ended starts again with it.",
             json!({
                 "task": {"type": "integer"},
-                "agent": {"type": "string", "description": "Which of its agents; by default the one working."},
+                "agent": {"type": "string", "description": "Which of its agents, such as `coder` or `coder#2`; by default the one whose turn it is."},
                 "message": {"type": "string"},
             }),
             &["task", "message"]),
+        tool("set_task_model",
+            "Switch the model of a task's agent, including while it works or to another \
+             provider. A call or tool in progress is never interrupted: the switch takes \
+             effect right after it finishes, before the agent's next request, and the agent \
+             continues the same work with its full history. With no agent, targets the one \
+             working; for an agent not started or ended, stores it for when it runs.",
+            json!({
+                "task": {"type": "integer"},
+                "agent": {"type": "string", "description": "Which of its agents; by default the one working."},
+                "model": {"type": "string", "description": "Any listed model, of any provider."},
+            }),
+            &["task", "model"]),
         tool("list_tasks", "Show every task and its status.", json!({}), &[]),
         tool("stop_task", "Stop a task. Its work so far is kept.",
             json!({"task": {"type": "integer"}}), &["task"]),
+        tool("delete_task",
+            "Delete tasks that have ended from the task list. Only when the user asks for tasks \
+             to be deleted. Stop a queued or running task first. Branches, commits and \
+             uncommitted changes are kept; clean worktrees are removed.",
+            json!({
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "integer"},
+                    "description": "Numbers of the tasks, all in one call.",
+                },
+            }),
+            &["tasks"]),
     ])
 }
 
@@ -769,9 +821,12 @@ fn line(args: &Value, key: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Some models send numbers as strings.
 fn opt_usize(args: &Value, key: &str) -> Option<usize> {
-    let value = args.get(key)?;
+    number(args.get(key)?)
+}
+
+/// Some models send numbers as strings.
+fn number(value: &Value) -> Option<usize> {
     value
         .as_u64()
         .or_else(|| value.as_str()?.trim().parse().ok())
@@ -1429,6 +1484,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_describes_set_task_model() {
+        let text = canonical_block(
+            "set_task_model",
+            &json!({"task": "2", "agent": "coder#2", "model": "claude-opus-5-6"}),
+        );
+        let parsed = parse(&text).expect("parses");
+        match first(parsed) {
+            call @ ToolCall::SetTaskModel { .. } => {
+                assert_eq!(
+                    call.summary(),
+                    "set_task_model: task 2 coder#2 → claude-opus-5-6"
+                );
+                assert_eq!(call.name(), "set_task_model");
+                assert!(call.for_board());
+                assert_eq!(
+                    decision("plan", &call),
+                    decision(
+                        "plan",
+                        &ToolCall::MessageAgent { task: 1, agent: None, message: "hi".into() }
+                    )
+                );
+                assert_eq!(decision("ask", &call), ToolDecision::Allow);
+            }
+            other => panic!("expected set_task_model, got {other:?}"),
+        }
+
+        let schema = schemas(None);
+        let tool = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("set_task_model"))
+            .expect("schema entry");
+        let required: Vec<&str> = tool
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["task", "model"]);
+    }
+
+    #[test]
     fn plan_mode_blocks_writes_but_allows_reads() {
         let bash = ToolCall::Bash {
             command: "rm -rf /tmp/x".into(),
@@ -1459,6 +1558,23 @@ mod tests {
         let read = ToolCall::ReadFile { path: "a".into(), offset: None, limit: None };
         assert_eq!(decision("ask", &bash), ToolDecision::Confirm);
         assert_eq!(decision("ask", &read), ToolDecision::Allow);
+    }
+
+    #[test]
+    fn delete_task_takes_several_numbers_and_is_gated_like_stop_task() {
+        let delete = build_call("delete_task", &json!({"tasks": [1, "2"]})).unwrap();
+        assert!(matches!(&delete, ToolCall::DeleteTask { tasks } if *tasks == [1, 2]));
+        assert_eq!(delete.summary(), "delete_task: 1, 2");
+        assert!(build_call("delete_task", &json!({"tasks": [1, "x"]})).is_none());
+
+        let stop = ToolCall::StopTask { task: 1 };
+        assert_eq!(delete.for_board(), stop.for_board());
+        for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+            assert_eq!(decision(mode, &delete), decision(mode, &stop), "{mode}");
+        }
+        let schema = schemas(Some(&["delete_task"]));
+        let about = schema.pointer("/0/function/description").and_then(Value::as_str).unwrap();
+        assert!(about.contains("Only when the user asks"), "{about}");
     }
 
     #[test]
