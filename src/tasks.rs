@@ -139,6 +139,11 @@ impl Task {
         self.note = note;
         self.phase = Phase::Idle;
         self.ended = Some(Instant::now());
+        for step in &mut self.steps {
+            if let Some(chat) = &mut step.chat {
+                chat.forget_antigravity();
+            }
+        }
     }
 
     fn stop(&mut self) {
@@ -648,6 +653,8 @@ impl Board {
                     .rev()
                     .find(|message| message.role == Role::Assistant)
                     .map(|message| message.text.trim().to_string());
+                // The turn is over; keep the transcript but stop the idle CLI.
+                chat.forget_antigravity();
                 match &task.workspace {
                     Some(space) if step.def.worktree => {
                         let (tx, rx) = channel();
@@ -1266,5 +1273,30 @@ pub mod tests {
             running(2, 1) && running(3, 0) && !app.awaiting()
         });
         app
+    }
+
+    #[test]
+    fn finished_antigravity_steps_drop_their_processes_but_keep_messages() {
+        let (mut app, _) = app(|_, _| Ok("done".to_string()));
+        app.provider = ProviderId::Antigravity;
+        app.model = catalog::default_model(ProviderId::Antigravity).id;
+        let saw_session: Arc<Mutex<bool>> = Default::default();
+        let seen = saw_session.clone();
+        let inner = app.backend.clone();
+        app.backend = Arc::new(move |request, tx, cancel| {
+            if request.provider == ProviderId::Antigravity && request.antigravity.is_some() {
+                *seen.lock().unwrap() = true;
+            }
+            inner(request, tx, cancel)
+        });
+        create(&mut app, &[("one", &["general", "general#2"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert!(*saw_session.lock().unwrap());
+        for step in &app.board.tasks[0].steps {
+            let chat = step.chat.as_ref().expect("step chat kept for its report");
+            assert!(!chat.messages.is_empty(), "transcript lost");
+            assert!(chat.agy_session.is_none(), "idle agy process kept for {}", step.worker);
+        }
     }
 }

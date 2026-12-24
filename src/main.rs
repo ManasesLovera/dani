@@ -22,8 +22,8 @@ mod tools;
 mod ui;
 mod workspace;
 
-use std::io::{self, Stdout, Write, stdout};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::io::{self, Write, stdout};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 
 use app::App;
 use input::{InputEvent, MouseInput, MouseKind};
@@ -114,13 +114,7 @@ fn main() -> io::Result<()> {
     let keys = input::spawn_key_reader();
     let (events_tx, events_rx) = channel();
     let key_tx = events_tx.clone();
-    thread::spawn(move || {
-        for event in keys {
-            if key_tx.send(LoopEvent::Input(event)).is_err() {
-                break;
-            }
-        }
-    });
+    thread::spawn(move || relay_keys(keys, key_tx));
     let (wake_tx, wake_rx) = channel();
     llm::set_waker(wake_tx);
     thread::spawn(move || {
@@ -168,6 +162,17 @@ enum LoopEvent {
     Input(InputEvent),
     /// Something finished in the background; poll the chats and tasks now.
     Wake,
+    /// The key reader reached EOF or failed; restore the terminal and exit.
+    Close,
+}
+
+fn relay_keys(keys: Receiver<InputEvent>, events: Sender<LoopEvent>) {
+    for event in keys {
+        if events.send(LoopEvent::Input(event)).is_err() {
+            return;
+        }
+    }
+    let _ = events.send(LoopEvent::Close);
 }
 
 fn event_timeout(busy: bool) -> Duration {
@@ -185,20 +190,25 @@ fn next_event(
     events.recv_timeout(timeout)
 }
 
-fn run(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+fn run<B: Backend>(
+    terminal: &mut Terminal<B>,
     app: &mut App,
     events: &Receiver<LoopEvent>,
 ) -> io::Result<()> {
     loop {
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        terminal
+            .draw(|frame| ui::draw(frame, app))
+            .map_err(|err| io::Error::other(err.to_string()))?;
         if app.copy_selection() {
             // Show the notice right away.
-            terminal.draw(|frame| ui::draw(frame, app))?;
+            terminal
+                .draw(|frame| ui::draw(frame, app))
+                .map_err(|err| io::Error::other(err.to_string()))?;
         }
 
         let timeout = event_timeout(app.busy() || app.board.active() > 0);
 
+        let mut closed = false;
         match next_event(events, timeout) {
             Ok(LoopEvent::Input(input)) => {
                 let mut pending = Some(input);
@@ -215,13 +225,21 @@ fn run(
                     match events.try_recv() {
                         Ok(LoopEvent::Input(next)) => pending = Some(next),
                         Ok(LoopEvent::Wake) => llm::clear_wake(),
+                        Ok(LoopEvent::Close) => {
+                            closed = true;
+                            break;
+                        }
                         Err(_) => break,
                     }
                 }
             }
             Ok(LoopEvent::Wake) => llm::clear_wake(),
+            Ok(LoopEvent::Close) => closed = true,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => closed = true,
+        }
+        if closed {
+            break;
         }
 
         app.drag_scroll();
@@ -243,6 +261,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::TestBackend;
     use std::time::Instant;
 
     #[test]
@@ -277,6 +296,23 @@ mod tests {
         assert!(matches!(event, LoopEvent::Wake));
         llm::clear_wake();
         relay.join().unwrap();
+    }
+
+    #[test]
+    fn key_reader_close_ends_the_event_loop() {
+        let (key_tx, keys) = channel();
+        let (events_tx, events) = channel();
+        let relay = thread::spawn(move || relay_keys(keys, events_tx));
+        drop(key_tx);
+        assert!(matches!(events.recv().unwrap(), LoopEvent::Close));
+        relay.join().unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+        let mut app = App::new();
+        let (tx, rx) = channel();
+        tx.send(LoopEvent::Close).unwrap();
+        drop(tx);
+        run(&mut terminal, &mut app, &rx).unwrap();
     }
 }
 

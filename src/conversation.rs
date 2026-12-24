@@ -575,6 +575,9 @@ impl Conversation {
         } else {
             self.streaming = false;
             self.stream_cancel = None;
+            // Fill in an empty reply before sessions snapshot how many turns
+            // the provider now holds, or the fallback text would be resent.
+            self.finish_assistant();
             self.settle_claude_session();
             self.settle_antigravity();
             self.finish_response();
@@ -1189,6 +1192,38 @@ mod tests {
         settle_chat(&mut chat);
         assert!(chat.agy_session.is_none());
         assert!(seen.lock().unwrap().last().unwrap().antigravity.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_assistant_reply_does_not_shift_the_antigravity_continuation() {
+        let dir = std::env::temp_dir().join(format!("dani-agy-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<ChatRequest>>> = Default::default();
+        let log = seen.clone();
+        let mut chat = Conversation::new(ProviderId::Antigravity, "gemini-4-neon", "medium");
+        chat.cwd = dir.clone();
+        chat.backend = Arc::new(move |request, tx, _| {
+            log.lock().unwrap().push(request);
+            let _ = tx.send(LlmEvent::Done);
+        });
+
+        chat.send_prompt("first".to_string(), Vec::new(), "t1".to_string());
+        settle_chat(&mut chat);
+        let synced_turns = chat.chat_history().len();
+        assert_eq!(synced_turns, 2);
+
+        chat.send_prompt("second".to_string(), Vec::new(), "t2".to_string());
+        settle_chat(&mut chat);
+        let seen = seen.lock().unwrap();
+        let second = seen.last().unwrap();
+        let resume = second.antigravity.as_ref().unwrap();
+        assert_eq!(resume.skip, synced_turns);
+        let new_turns = &second.messages[resume.skip..];
+        assert_eq!(new_turns.len(), 1);
+        assert_eq!(new_turns[0].text, "second");
+        assert!(!new_turns[0].text.contains("No response text"), "{:?}", new_turns[0].text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
