@@ -438,17 +438,6 @@ pub fn parse_pasted_image_paths(raw: &str) -> Option<Vec<PathBuf>> {
     Some(paths)
 }
 
-/// Parses a single user-supplied path argument (e.g. from `/attach <path>`),
-/// stripping optional quotes, `file://`, and backslash escapes.
-pub fn parse_single_path(raw: &str) -> Option<PathBuf> {
-    let tokens = split_shell_paths(raw.trim());
-    if tokens.len() == 1 {
-        return normalize_path_token(&tokens[0]).map(|p| expand_tilde(&p));
-    }
-    // Allow unquoted paths containing spaces when passed to `/attach`.
-    normalize_path_token(raw.trim()).map(|p| expand_tilde(&p))
-}
-
 fn normalize_path_token(token: &str) -> Option<PathBuf> {
     let mut s = token.trim();
     if s.is_empty() {

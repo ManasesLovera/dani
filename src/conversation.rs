@@ -980,7 +980,7 @@ impl Conversation {
         // as a clock, stops providers from reusing their prompt cache.
         let harness = "Harness: the user can switch provider (Ctrl+O: OpenCode Go, Claude, \
              Antigravity), model (/model), permission mode (Shift+Tab) and effort (/effort) \
-             at any time, attach images (Ctrl+V, drag-and-drop, /attach), queue messages \
+             at any time, attach images (Ctrl+V, drag-and-drop), queue messages \
              while you work, interrupt (Esc) and /clear. You have no MCP servers or \
              memory across sessions.\n";
         let agents = format!(

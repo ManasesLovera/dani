@@ -206,8 +206,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 13] = [
-    SlashCommand { name: "/attach", arg: Some("<path>"), description: "Attach an image file to the next message" },
+pub const SLASH_COMMANDS: [SlashCommand; 12] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
@@ -1966,7 +1965,6 @@ impl App {
         let argument = rest.split_whitespace().next();
 
         match command {
-            "/attach" => self.command_attach(rest),
             "/model" | "/models" => self.command_model(argument),
             "/mode" => self.cycle_mode(),
             "/effort" => self.command_effort(argument),
@@ -1980,21 +1978,6 @@ impl App {
             "/quit" | "/exit" => self.quit(),
             "/stop-tasks" => self.stop_all_tasks(),
             other => self.system(format!("Unknown command {other}. Try /help.")),
-        }
-    }
-
-    fn command_attach(&mut self, raw: &str) {
-        if raw.is_empty() {
-            self.set_notice("Usage: /attach <path-to-image> (or press Ctrl+V / drag and drop)".to_string());
-            return;
-        }
-        if let Some(paths) = images::parse_pasted_image_paths(raw) {
-            self.attach_paths(&paths);
-            return;
-        }
-        match images::parse_single_path(raw) {
-            Some(path) => self.attach_paths(&[path]),
-            None => self.set_notice("Usage: /attach <path-to-image>".to_string()),
         }
     }
 
@@ -2083,7 +2066,7 @@ impl App {
             self.system(format!("Session: {label}"));
         }
         self.system(
-            "Commands: /attach <path>, /model, /mode, /effort, /sessions, /agents, /theme, /settings, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2132,7 +2115,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 13);
+        assert_eq!(names("/").len(), 12);
         assert_eq!(names("/set"), vec!["/settings"]);
         assert_eq!(names("/sess"), vec!["/sessions"]);
         assert_eq!(names("/se"), vec!["/sessions", "/settings"]);
@@ -2143,6 +2126,9 @@ mod slash_tests {
         assert_eq!(names("/mo"), vec!["/model", "/mode"]);
         assert_eq!(names("/e")[0], "/effort");
         assert_eq!(names("/lp"), vec!["/help"]);
+        assert!(!names("/").contains(&"/attach"));
+        assert!(names("/at").is_empty());
+        assert!(!names("/a").contains(&"/attach"));
     }
 
     #[test]
@@ -2489,23 +2475,32 @@ mod image_attachment_tests {
     }
 
     #[test]
-    fn slash_attach_stages_image_and_queue_preserves_it() {
+    fn slash_attach_is_an_unknown_command_and_does_not_attach_or_run_shell() {
         let mut app = App::new();
         app.screen = Screen::Chat;
         app.streaming = true;
+        let initial_messages = app.messages.len();
 
         app.input = "/attach assets/logo-pixel.png".into();
         app.submit();
-        assert_eq!(app.attachments.len(), 1);
-        assert!(app.queue.is_empty());
-
-        // Submitting while busy queues the prompt along with its image.
-        app.input = "what is this?".into();
-        app.submit();
         assert!(app.attachments.is_empty());
-        assert_eq!(app.queue.len(), 1);
-        assert_eq!(app.queue[0].images.len(), 1);
-        assert_eq!(app.queue[0].text, "what is this?");
+        assert!(app.queue.is_empty());
+        assert_eq!(app.messages.len(), initial_messages + 1);
+        assert_eq!(
+            app.messages.last().unwrap().text,
+            "Unknown command /attach. Try /help."
+        );
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn help_text_does_not_list_attach() {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.run_command("/help");
+        let help = &app.messages.last().unwrap().text;
+        assert!(!help.contains("/attach"));
+        assert!(help.contains("Ctrl+V/Alt+V paste image"));
     }
 }
 
