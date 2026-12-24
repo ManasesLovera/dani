@@ -765,7 +765,7 @@ mod tests {
         let mut prompt = Prompt::new(sample());
         press(&mut prompt, ProviderId::Antigravity, "enter esc");
         let answered = prompt.result(ProviderId::Antigravity);
-        let theme = crate::theme::claude_theme(1);
+        let theme = crate::theme::active(ProviderId::Claude, 1);
         let text = |lines: Lines| -> Vec<String> {
             lines.iter().map(|line| line.to_string().trim_end().to_string()).collect()
         };

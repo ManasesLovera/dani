@@ -1527,7 +1527,7 @@ fn draw_theme_picker(frame: &mut Frame, app: &App, picker: &ThemePicker, theme: 
         Line::from(""),
     ];
 
-    for (index, (_, name)) in theme::CLAUDE_THEMES.iter().enumerate() {
+    for (index, (_, name)) in theme::THEMES.iter().enumerate() {
         let selected = index == picker.selected;
         let current = index == app.theme_choice;
         let cursor = if selected { "› " } else { "  " };
@@ -2406,7 +2406,7 @@ mod layout_tests {
 
     #[test]
     fn slash_descriptions_wrap_to_two_rows_and_end_with_an_ellipsis() {
-        let theme = theme::claude_theme(1);
+        let theme = theme::active(ProviderId::Claude, 1);
         let item = |description, width| -> Vec<String> {
             let command = SlashCommand { name: "/review", arg: Some("[pr]"), description };
             slash_item(&command, false, width, theme).iter().map(Line::to_string).collect()
@@ -2588,7 +2588,8 @@ mod layout_tests {
         ];
         app.running_tool = Some(crate::tools::ToolCall::Bash { command: "cargo test".into() });
 
-        let (lines, _) = claude_view::transcript_lines(&app, theme::claude_theme(1), 40);
+        let (lines, _) =
+            claude_view::transcript_lines(&app, theme::active(ProviderId::Claude, 1), 40);
         let text: Vec<String> = lines
             .iter()
             .map(|line| line.to_string().trim_end().to_string())

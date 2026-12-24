@@ -534,7 +534,7 @@ pub fn apply_links(buf: &mut Buffer, area: Rect, links: &[(u16, u16, u16, &str)]
 mod tests {
     use super::*;
     fn theme() -> Theme {
-        crate::theme::claude_theme(0)
+        crate::theme::active(crate::catalog::ProviderId::Claude, 0)
     }
 
     fn plain(lines: &[Line<'static>]) -> Vec<String> {
