@@ -193,6 +193,11 @@ ends, the main agent is told and lets you know.
 | `coder` | writes code | all | yes |
 | `reviewer` | reviews the previous step | no `write_file` or `edit_file` | uses the coder's |
 
+Any agent can run on any model of any provider, whichever the main chat uses.
+Name it when you ask, as in "have DeepSeek on OpenCode write it and Opus review
+it". `Ctrl+O` still switches only the main chat. Agents without a model of their
+own start on the one the main chat uses.
+
 - Coding tasks get a branch such as `dani/1-fix-login` and a git worktree under
   `~/dev/worktrees/<project>/`. They start from the last commit, so uncommitted
   edits are not included. dani never merges or deletes them: use `git merge`,
@@ -240,7 +245,7 @@ review: true
 Look for concurrency bugs first.
 ```
 
-Without `provider` and `model` the agent uses those of the main chat.
+`provider` and `model` only set the default, which a request can override.
 `worktree: true` gives it a branch, and `review: true` lets it send tasks back.
 
 ## Provider modes

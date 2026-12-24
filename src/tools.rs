@@ -51,7 +51,13 @@ pub enum ToolCall {
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
     // The task board carries out the ones below.
-    SpawnAgent { agent: String, title: String, prompt: String },
+    SpawnAgent {
+        agent: String,
+        title: String,
+        prompt: String,
+        /// None uses the model of the agent, or else of the main chat.
+        model: Option<String>,
+    },
     CreateTasks { tasks: Vec<TaskSpec> },
     MessageAgent { task: usize, agent: Option<String>, message: String },
     ListTasks,
@@ -63,7 +69,8 @@ pub enum ToolCall {
 pub struct TaskSpec {
     pub title: String,
     pub prompt: String,
-    /// The agents that work on it, in order.
+    /// The agents that work on it, in order, such as `coder`, `coder#2` or
+    /// `coder@model`.
     pub steps: Vec<String>,
     /// Title or number of a task that has to finish first.
     pub after: Option<String>,
@@ -160,7 +167,10 @@ impl ToolCall {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
             }
-            ToolCall::SpawnAgent { agent, title, .. } => format!("spawn_agent: {title} ({agent})"),
+            ToolCall::SpawnAgent { agent, title, model, .. } => {
+                let model = model.as_ref().map(|model| format!(", {model}")).unwrap_or_default();
+                format!("spawn_agent: {title} ({agent}{model})")
+            }
             ToolCall::CreateTasks { tasks } => {
                 let titles: Vec<&str> = tasks.iter().map(|task| task.title.as_str()).collect();
                 format!("create_tasks: {}", titles.join(", "))
@@ -528,6 +538,7 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             agent: opt_str(args, "agent").unwrap_or_else(|| "general".to_string()),
             title: line(args, "title")?,
             prompt: opt_str(args, "prompt")?,
+            model: line(args, "model"),
         },
         "create_tasks" => ToolCall::CreateTasks {
             tasks: args
@@ -676,12 +687,14 @@ fn all_schemas() -> Value {
                 "agent": {"type": "string"},
                 "title": {"type": "string", "description": "A few words."},
                 "prompt": {"type": "string"},
+                "model": {"type": "string", "description": "Any listed model, of any provider. Leave out for the default."},
             }),
             &["agent", "title", "prompt"]),
         tool("create_tasks",
             "Queue several tasks, each passing through one or more agents in order, such as \
              [\"coder\", \"reviewer\"]. An agent works on one task at a time and takes the next as \
-             soon as it hands one over; `coder#2` is a second coder. A reviewer sends a task \
+             soon as it hands one over; `coder#2` is a second coder, and \
+             `coder@deepseek-v4.1-flash` one on that model. A reviewer sends a task \
              back when it needs changes. You get a notice when each task ends.",
             json!({
                 "tasks": {

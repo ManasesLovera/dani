@@ -83,7 +83,7 @@ impl App {
     /// Who gets what is typed, while a task is open in the panel.
     pub fn message_target(&self) -> Option<(usize, String)> {
         let (task, step) = self.displayed().filter(|_| self.sidebar.focused)?;
-        Some((task.id, task.steps[step].worker.clone()))
+        Some((task.id, task.steps[step].label()))
     }
 
     /// Returns true if the key was for the panel.
@@ -293,7 +293,7 @@ fn steps(task: &Task, theme: Theme) -> Vec<Span<'static>> {
         } else {
             fg(theme.muted)
         };
-        spans.push(Span::styled(step.worker.clone(), style));
+        spans.push(Span::styled(step.label(), style));
     }
     spans
 }
@@ -473,12 +473,16 @@ fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
         } else {
             muted
         };
-        tabs.push(Span::styled(step.worker.clone(), style));
+        tabs.push(Span::styled(step.label(), style));
     }
     if task.steps.len() > 1 {
         tabs.push(Span::styled("  tab to switch", muted));
     }
     head.push(Line::from(tabs));
+    if let Some(model) = task.steps[shown].model() {
+        let text = format!("{} · {}", model.name, model.provider.label());
+        head.push(Line::from(Span::styled(fit(&text, width), muted)));
+    }
     head.push(Line::default());
 
     let (id, prompt) = (task.id, task.prompt.clone());

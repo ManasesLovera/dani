@@ -513,7 +513,10 @@ fn detail(call: &ToolCall) -> String {
         ToolCall::Glob { pattern, path } => search_args(pattern, path, &None),
         ToolCall::Grep { pattern, path, glob, .. } => search_args(pattern, path, glob),
         ToolCall::AskUser { .. } | ToolCall::ListTasks => call.summary(),
-        ToolCall::SpawnAgent { agent, title, .. } => format!("{title} · {agent}"),
+        ToolCall::SpawnAgent { agent, title, model, .. } => {
+            let model = model.as_ref().map(|model| format!(" · {model}")).unwrap_or_default();
+            format!("{title} · {agent}{model}")
+        }
         ToolCall::CreateTasks { tasks } => {
             tasks.iter().map(|task| task.title.as_str()).collect::<Vec<_>>().join(", ")
         }

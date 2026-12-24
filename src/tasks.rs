@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::agents::{AgentDef, AgentRole};
 use crate::app::{Role, timestamp};
+use crate::auth;
+use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::conversation::Conversation;
 use crate::tools::{TaskSpec, ToolCall};
 use crate::workspace::{self, Changes, Workspace};
@@ -39,7 +41,8 @@ enum Phase {
 
 pub struct Step {
     /// Who does it. Steps of the same worker run one at a time; `coder#2` is a
-    /// second worker that follows the `coder` definition.
+    /// second worker that follows the `coder` definition, `coder@glm-5.4` one
+    /// on that model.
     pub worker: String,
     def: AgentDef,
     pub chat: Option<Conversation>,
@@ -70,6 +73,32 @@ pub struct Task {
     asked_verdict: bool,
     started: Option<Instant>,
     ended: Option<Instant>,
+}
+
+/// Splits `coder@model#2` into the agent and the model.
+fn parse_worker(worker: &str) -> (&str, Option<&str>) {
+    let name = worker.split(['#', '@']).next().unwrap_or_default().trim();
+    let model = worker.split_once('@').map(|(_, rest)| rest.split('#').next().unwrap_or_default().trim());
+    (name, model.filter(|model| !model.is_empty()))
+}
+
+impl Step {
+    /// The worker without its model, for narrow places.
+    pub fn label(&self) -> String {
+        match (self.worker.split_once('@'), self.worker.split_once('#')) {
+            (Some((name, _)), Some((_, number))) if !name.contains('#') => format!("{name}#{number}"),
+            (Some((name, _)), _) => name.to_string(),
+            _ => self.worker.clone(),
+        }
+    }
+
+    /// The model it runs on; None follows the main chat once it starts.
+    pub fn model(&self) -> Option<&'static ModelInfo> {
+        match &self.chat {
+            Some(chat) => catalog::find_model(chat.provider, chat.model),
+            None => self.def.model,
+        }
+    }
 }
 
 impl Task {
@@ -202,11 +231,13 @@ pub struct Board {
     pub limit: usize,
     /// Where worktrees go.
     pub home: PathBuf,
+    /// Whether the user is signed in to a provider.
+    pub ready: fn(ProviderId) -> bool,
 }
 
 impl Board {
     pub fn new(defs: Vec<AgentDef>, limit: usize, home: PathBuf) -> Self {
-        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, limit: limit.max(1), home }
+        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, limit: limit.max(1), home, ready: |provider| auth::status(provider).is_ready() }
     }
 
     pub fn task(&self, id: usize) -> Option<&Task> {
@@ -251,20 +282,32 @@ impl Board {
     /// Describes the agents to the main model.
     pub fn catalog(&self) -> String {
         let agents: Vec<String> =
-            self.defs.iter().map(|def| format!("{} ({})", def.name, def.description)).collect();
-        agents.join("; ")
+            self.defs.iter().map(|def| {
+            let model = def.model.map(|model| format!(", on {}", model.id)).unwrap_or_default();
+            format!("{} ({}{model})", def.name, def.description)
+        }).collect();
+        format!(
+            "Agents: {}. They use this chat's model by default, but any of them can run on any \
+             model of any provider, whichever this chat uses; choose one when the user asks for \
+             it. Models: {}.",
+            agents.join("; "),
+            catalog::list(self.ready)
+        )
     }
 
     /// Carries out a call of the main agent.
     pub fn handle(&mut self, call: &ToolCall, main: &Conversation) -> String {
         let done = match call {
-            ToolCall::SpawnAgent { agent, title, prompt } => {
+            ToolCall::SpawnAgent { agent, title, prompt, model } => {
                 // Every spawned agent is a worker of its own, so they run side by side.
-                let worker = if agent.contains('#') {
-                    agent.clone()
-                } else {
-                    format!("{agent}#{}", self.next_id)
-                };
+                let mut worker = agent.clone();
+                if !worker.contains('#') {
+                    worker.push_str(&format!("#{}", self.next_id));
+                }
+                if let Some(model) = model {
+                    let number = worker.split_once('#').map(|(_, number)| number).unwrap_or_default();
+                    worker = format!("{}@{model}#{number}", parse_worker(agent).0);
+                }
                 let spec = TaskSpec {
                     title: title.clone(),
                     prompt: prompt.clone(),
@@ -296,13 +339,33 @@ impl Board {
                 .steps
                 .iter()
                 .map(|worker| {
-                    let name = worker.split('#').next().unwrap_or_default();
-                    let def = self.defs.iter().find(|def| def.name == name).ok_or_else(|| {
-                        format!("there is no agent {name:?}; available: {}", self.catalog())
-                    })?;
+                    let (name, model) = parse_worker(worker);
+                    let mut def =
+                        self.defs.iter().find(|def| def.name == name).cloned().ok_or_else(|| {
+                            let names: Vec<&str> = self.defs.iter().map(|def| def.name.as_str()).collect();
+                            format!("there is no agent {name:?}; available: {}", names.join(", "))
+                        })?;
+                    let mut worker = worker.clone();
+                    if let Some(model) = model {
+                        let model = catalog::resolve(model, main.provider)?;
+                        def.model = Some(model);
+                        // However it was written, the same model is the same worker.
+                        let number = worker.split_once('#').map(|(_, rest)| rest.split('@').next().unwrap_or(rest));
+                        let number = number.map(|number| format!("#{number}")).unwrap_or_default();
+                        worker = format!("{name}@{}{number}", model.id);
+                    }
+                    if let Some(model) = def.model
+                        && !(self.ready)(model.provider)
+                    {
+                        return Err(format!(
+                            "{} needs {}, and the user is not signed in to it",
+                            model.id,
+                            model.provider.label()
+                        ));
+                    }
                     Ok(Step {
-                        worker: worker.clone(),
-                        def: def.clone(),
+                        worker,
+                        def,
                         chat: None,
                         report: None,
                         inbox: Vec::new(),
@@ -379,7 +442,8 @@ impl Board {
             Some(name) => Some(
                 task.steps
                     .iter()
-                    .position(|step| step.worker == name || step.def.name == name)
+                    .position(|step| step.worker == name)
+                    .or_else(|| task.steps.iter().position(|step| step.def.name == parse_worker(name).0))
                     .ok_or_else(|| format!("task {id} has no agent {name:?}"))?,
             ),
             None => None,
@@ -712,6 +776,7 @@ pub mod tests {
         app.messages.clear();
         app.cwd = std::env::temp_dir();
         app.board = Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, 4, app.cwd.clone());
+        app.board.ready = |_| true;
         let asked: Asked = Default::default();
         let log = asked.clone();
         app.backend = Arc::new(move |request, tx, _| {
@@ -978,6 +1043,71 @@ pub mod tests {
         run_until(&mut app, settled);
         assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("all done"));
         assert_eq!(asked.lock().unwrap().iter().filter(|(who, _)| who == "general").count(), 2);
+    }
+
+    #[test]
+    fn agents_run_on_any_provider_whatever_the_main_chat_uses() {
+        use crate::catalog::MODELS;
+        for main in ProviderId::ALL {
+            let (mut app, _) = app(|_, _| Ok("ok".to_string()));
+            app.provider = main;
+            app.model = catalog::default_model(main).id;
+            let used: Arc<Mutex<Vec<(ProviderId, String)>>> = Default::default();
+            let (log, inner) = (used.clone(), app.backend.clone());
+            app.backend = Arc::new(move |request, tx, cancel| {
+                // The provider decides how tools are explained and called.
+                let native = request.provider == ProviderId::OpencodeGo;
+                assert_eq!(request.system.contains("<tool_call>"), !native);
+                if request.tools.is_some() {
+                    log.lock().unwrap().push((request.provider, request.model.clone()));
+                }
+                inner(request, tx, cancel)
+            });
+            app.board.limit = MODELS.len();
+            for model in MODELS {
+                let call = ToolCall::SpawnAgent {
+                    agent: "general".into(),
+                    title: model.id.into(),
+                    prompt: "hi".into(),
+                    model: Some(format!("{}/{}", model.provider.slug(), model.id)),
+                };
+                let result = app.board.handle(&call, &app.chat);
+                assert!(result.starts_with("Started"), "{result}");
+            }
+            run_until(&mut app, settled);
+            let used = used.lock().unwrap();
+            for model in MODELS {
+                assert!(used.contains(&(model.provider, model.id.to_string())), "{} from {main:?}", model.id);
+            }
+            assert_eq!((app.provider, app.board.count(State::Done)), (main, MODELS.len()));
+        }
+    }
+
+    #[test]
+    fn steps_can_name_a_model() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who.starts_with("reviewer") { "VERDICT: APPROVE" } else { "ok" }.to_string())
+        });
+        create(&mut app, &[
+            ("a", &["coder@opencode/deepseek", "reviewer@antigravity/opus"], None),
+            ("b", &["coder#2@DeepSeek", "reviewer"], None),
+        ]);
+        let workers: Vec<&str> =
+            app.board.tasks.iter().flat_map(|task| &task.steps).map(|step| step.worker.as_str()).collect();
+        assert_eq!(workers, [
+            "coder@deepseek-v4.1-flash", "reviewer@claude-opus-5-5", "coder@deepseek-v4.1-flash#2", "reviewer",
+        ]);
+        let labels: Vec<String> =
+            app.board.tasks.iter().flat_map(|task| &task.steps).map(|step| step.label()).collect();
+        assert_eq!(labels, ["coder", "reviewer", "coder#2", "reviewer"]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), 2);
+        assert!(app.board.message(1, Some("coder"), "more").is_ok());
+
+        // Nothing starts on a provider the user is not signed in to.
+        app.board.ready = |provider| provider == ProviderId::Claude;
+        assert!(create(&mut app, &[("c", &["coder@deepseek"], None)]).contains("not signed in"));
+        assert!(!app.board.catalog().contains("deepseek"));
     }
 
     #[test]

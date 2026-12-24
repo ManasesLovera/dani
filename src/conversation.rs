@@ -30,8 +30,8 @@ const TOOL_DOCS: [(&str, &str); 14] = [
     ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
     ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
-    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; you get a notice when it ends"),
-    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; you get a notice when it ends"),
+    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string} send a message about a task; one that has ended starts again with it"),
     ("list_tasks", "{} show every task and its status"),
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
@@ -690,7 +690,7 @@ impl Conversation {
             "You can hand work to agents that run in the background while you talk to the \
              user: spawn_agent for one piece of work, create_tasks for several tasks or \
              ones that pass from agent to agent. Use them when the user asks for agents or \
-             parallel work. Agents: {}.\n",
+             parallel work. {}\n",
             self.agent_catalog
         );
         let tags = "Messages carry internal [tags]: user turns name the model they were sent to \
