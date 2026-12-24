@@ -398,9 +398,14 @@ impl App {
     /// Moves agents along and passes on what they need or report.
     pub fn poll_tasks(&mut self) {
         if let Some(call) = self.chat.board_call.take() {
-            let result = self.board.handle(&call, &self.chat);
-            self.chat.push_tool_result(result);
-            self.chat.advance_tools();
+            if let tools::ToolCall::DeleteTask { tasks } = &call {
+                let job = self.delete_tasks(tasks);
+                self.chat.run_job(call, move |_| job());
+            } else {
+                let result = self.board.handle(&call, &self.chat);
+                self.chat.push_tool_result(result);
+                self.chat.advance_tools();
+            }
         }
         self.board.poll(&self.chat);
 

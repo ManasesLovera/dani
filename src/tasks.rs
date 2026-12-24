@@ -1,7 +1,7 @@
 //! The task board: which agent works on what. dani moves tasks from step to
 //! step itself, so hand-offs are immediate and need no model.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -505,6 +505,65 @@ impl Board {
             text.push_str(&format!(" Its work so far is in {}.", space.root.display()));
         }
         Ok(text + &self.waiting_on(id))
+    }
+
+    /// Deletes tasks that have ended; their branches stay. Removing worktrees
+    /// can take a while, so that is left to the job it returns, which then
+    /// reports on every task.
+    pub fn delete(&mut self, ids: &[usize], dir: &Path) -> impl FnOnce() -> String + Send + use<> {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        // Tasks build on earlier ones, so going backwards lets both go at once.
+        let mut taken: Vec<_> = ids.into_iter().rev().map(|id| (id, self.take(id))).collect();
+        taken.reverse();
+        let dir = dir.to_path_buf();
+        move || {
+            let mut lines = Vec::new();
+            if !taken.iter().any(|(_, task)| task.is_ok()) {
+                lines.push("Error: no task was deleted.".to_string());
+            }
+            for (id, task) in taken {
+                lines.push(match task {
+                    Err(err) => format!("Task {id} not deleted: {err}."),
+                    Ok(None) => format!("Task {id} deleted."),
+                    Ok(Some(space)) => match space.remove(&dir) {
+                        Ok(()) => format!("Task {id} deleted. Branch {} is kept.", space.branch),
+                        Err(why) => format!(
+                            "Task {id} deleted. Branch {} is kept, and so is its worktree in {}: {why}",
+                            space.branch,
+                            space.root.display()
+                        ),
+                    },
+                });
+            }
+            lines.join("\n")
+        }
+    }
+
+    /// Takes a task that has ended off the board, unless another needs it.
+    fn take(&mut self, id: usize) -> Result<Option<Workspace>, String> {
+        let index = self.index(id).ok_or("there is no such task")?;
+        let task = &self.tasks[index];
+        if !matches!(task.state, State::Done | State::Failed | State::Stopped) {
+            return Err("it has not ended; stop it first".to_string());
+        }
+        // Without this task, one that has yet to branch off it would start
+        // from the last commit instead.
+        let needs = |other: &&Task| {
+            let isolated = other.steps.iter().any(|step| step.def.worktree);
+            other.after == Some(id)
+                && other.workspace.is_none()
+                && (other.started.is_none() || (isolated && task.workspace.is_some()))
+        };
+        if let Some(other) = self.tasks.iter().find(needs) {
+            return Err(format!(
+                "task {} builds on it and has not started its work; let that one start, or stop \
+                 it and delete both",
+                other.id
+            ));
+        }
+        Ok(self.tasks.remove(index).workspace)
     }
 
     pub fn stop_all(&mut self) {
@@ -1239,6 +1298,101 @@ pub mod tests {
         assert!(!dir.join("project/new.txt").exists());
         assert!(dir.join("trees/project/feat/first/new.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_model_deletes_ended_tasks_and_hears_about_each_number() {
+        for provider in ProviderId::ALL {
+            let (mut app, asked) = app(|who, message| {
+                if message.contains("do slow") {
+                    thread::sleep(Duration::from_secs(1));
+                }
+                Ok(match who {
+                    "dani" if message.contains("clean up") => {
+                        canonical_block("delete_task", &json!({"tasks": [3, 1, 2, 9, 1]}))
+                    }
+                    _ => "ok".to_string(),
+                })
+            });
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            create(&mut app, &[("a", &["general"], None), ("b", &["general"], None)]);
+            run_until(&mut app, settled);
+            create(&mut app, &[("slow", &["general"], None)]);
+            app.send_prompt("clean up".into(), Vec::new(), timestamp());
+            run_until(&mut app, |app| app.messages.iter().any(|message| message.role == Role::Tool));
+            let result = &app.messages.iter().find(|message| message.role == Role::Tool).unwrap().text;
+            assert_eq!(
+                result,
+                "Task 1 deleted.\nTask 2 deleted.\nTask 3 not deleted: it has not ended; stop it \
+                 first.\nTask 9 not deleted: there is no such task."
+            );
+            assert!(app.board.list().starts_with("3. slow") && !app.board.list().contains('\n'));
+            run_until(&mut app, settled);
+            position(&asked, "dani", "Task 1 deleted.");
+
+            // Numbers are not used again, even with nothing left.
+            assert_eq!(app.board.delete(&[3], &app.chat.cwd)(), "Task 3 deleted.");
+            assert_eq!(app.board.list(), "No tasks.");
+            assert!(create(&mut app, &[("new", &["general"], None)]).contains("task 4: new"));
+            let refused = app.board.delete(&[4], &app.chat.cwd)();
+            assert!(refused.starts_with("Error: no task was deleted."), "{refused}");
+            assert!(app.board.task(4).is_some());
+        }
+    }
+
+    #[test]
+    fn a_task_stays_while_another_has_yet_to_build_on_it() {
+        let dir = crate::workspace::tests::repo("delete");
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.contains("do first") => {
+                    canonical_block("write_file", &json!({"path": "new.txt", "content": "from first"}))
+                }
+                "coder" if message.contains("do second") => {
+                    canonical_block("bash", &json!({"command": "cat new.txt"}))
+                }
+                _ => "ok".to_string(),
+            })
+        });
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        create(&mut app, &[("first", &["coder"], None), ("second", &["coder"], Some("first"))]);
+        // Hold the second one back until the first has ended.
+        app.board.stop(2).unwrap();
+        run_until(&mut app, settled);
+        let refused = app.board.delete(&[1], &app.chat.cwd)();
+        assert!(refused.contains("Task 1 not deleted: task 2 builds on it"), "{refused}");
+
+        app.board.message(2, None, "go on").unwrap();
+        run_until(&mut app, settled);
+        position(&asked, "coder", "from first");
+
+        // Once it has a branch of its own, the first can go. Its branch stays.
+        let trees = dir.join("trees/project/feat");
+        let done = app.board.delete(&[1], &app.chat.cwd)();
+        assert_eq!(done, "Task 1 deleted. Branch feat/first is kept.");
+        assert!(!trees.join("first").exists() && trees.join("second").exists());
+        assert!(workspace::create(&app.cwd, &app.board.home, "again", Some("feat/first")).is_ok());
+
+        // Uncommitted work keeps its worktree, and the result says where.
+        let second = trees.join("second");
+        std::fs::write(second.join("draft.txt"), "draft").unwrap();
+        let kept = app.board.delete(&[2], &app.chat.cwd)();
+        assert!(kept.contains(&second.display().to_string()) && kept.contains("uncommitted"), "{kept}");
+        assert!(second.join("draft.txt").exists() && app.board.tasks.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_and_the_stopped_one_that_waits_for_it_go_together() {
+        let (mut app, _) = app(|_, _| Ok("ok".to_string()));
+        create(&mut app, &[("base", &["general"], None), ("top", &["general"], Some("base"))]);
+        app.board.stop(1).unwrap();
+        assert!(app.board.delete(&[1], &app.chat.cwd)().contains("task 2 builds on it"));
+        app.board.stop(2).unwrap();
+        let done = app.board.delete(&[1, 2], &app.chat.cwd)();
+        assert_eq!(done, "Task 1 deleted.\nTask 2 deleted.");
     }
 
     /// Three tasks: one done, one being reviewed, one the coder works on.

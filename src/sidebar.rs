@@ -168,6 +168,23 @@ impl App {
         self.set_notice(text);
     }
 
+    /// Deletes tasks for the main agent and keeps the panel on what is left.
+    /// The job it returns finishes the work and reports on it.
+    pub fn delete_tasks(&mut self, ids: &[usize]) -> impl FnOnce() -> String + Send + use<> {
+        let selected = self.board.tasks.get(self.sidebar.selected).map(|task| task.id);
+        let job = self.board.delete(ids, &self.chat.cwd);
+        let tasks = &self.board.tasks;
+        // The same task, or else the one after it.
+        self.sidebar.selected = selected
+            .and_then(|id| tasks.iter().position(|task| task.id >= id))
+            .unwrap_or(tasks.len().saturating_sub(1));
+        if self.sidebar.open.is_some_and(|id| self.board.task(id).is_none()) {
+            self.sidebar.open = None;
+        }
+        self.sidebar.focused &= !self.board.tasks.is_empty();
+        job
+    }
+
     /// Returns true if the click landed on something in the panel.
     pub fn click_sidebar(&mut self, at: (u16, u16)) -> bool {
         let over = |area: Rect| area.contains(at.into());
@@ -656,6 +673,39 @@ mod tests {
             has(&screen(&mut app, 100, 26), &["1. One"]);
             press(&mut app, KeyCode::Esc);
             assert!(!screen(&mut app, 100, 26).contains("1. One"));
+        }
+    }
+
+    #[test]
+    fn deleting_tasks_keeps_the_panel_on_what_is_left() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            app.board.stop(2).unwrap();
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            has(&screen(&mut app, 140, 34), &["‹ All tasks", "2. Two"]);
+
+            // An earlier task goes: the open one stays open and selected.
+            let _ = app.delete_tasks(&[1]);
+            has(&screen(&mut app, 140, 34), &["‹ All tasks", "2. Two"]);
+            assert_eq!(app.sidebar.selected, 0);
+
+            // The open one goes: back to the list, on the next task.
+            let _ = app.delete_tasks(&[2]);
+            let text = screen(&mut app, 140, 34);
+            has(&text, &["3. Three", "4. Four", "❯ "]);
+            assert!(!text.contains("2. Two") && !text.contains("‹ All tasks"), "{text}");
+            assert_eq!(app.sidebar.selected, 0);
+
+            // The last ones go: the panel leaves and lets go of the keys.
+            press(&mut app, KeyCode::End);
+            app.board.stop(3).unwrap();
+            app.board.stop(4).unwrap();
+            let _ = app.delete_tasks(&[3, 4]);
+            assert!(app.board.tasks.is_empty() && !app.sidebar.focused);
+            screen(&mut app, 140, 34);
+            press(&mut app, KeyCode::Down);
         }
     }
 

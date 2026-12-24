@@ -452,6 +452,7 @@ fn tool_call(
         Ok(call @ ToolCall::MessageAgent { .. }) => ("Message", detail(call)),
         Ok(ToolCall::ListTasks) => ("List tasks", String::new()),
         Ok(call @ ToolCall::StopTask { .. }) => ("Stop", detail(call)),
+        Ok(call @ ToolCall::DeleteTask { .. }) => ("Delete", detail(call)),
         _ => (block.name.as_str(), String::new()),
     };
     let error = match (&state, &block.call) {
@@ -526,6 +527,10 @@ fn detail(call: &ToolCall) -> String {
             tasks.iter().map(|task| task.title.as_str()).collect::<Vec<_>>().join(", ")
         }
         ToolCall::MessageAgent { task, .. } | ToolCall::StopTask { task } => format!("task {task}"),
+        ToolCall::DeleteTask { tasks } => {
+            let ids: Vec<String> = tasks.iter().map(usize::to_string).collect();
+            format!("task {}", ids.join(", "))
+        }
     }
 }
 
