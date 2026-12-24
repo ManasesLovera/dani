@@ -31,7 +31,7 @@ const SLASH_INDENT: usize = 4;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let theme = theme::active(app.provider, app.theme_choice);
+    let theme = theme::active(app.provider, app.active_theme_choice());
     let background = if app.screen == Screen::Splash {
         LOGO_BG
     } else {
@@ -2784,5 +2784,41 @@ mod layout_tests {
         let _ = screen(&mut app);
         let after_text = app.transcript_cache.borrow().as_ref().unwrap().key;
         assert_ne!(before_text, after_text);
+    }
+
+    #[test]
+    fn theme_picker_previews_its_highlight_in_the_whole_ui() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.theme_choice = 1;
+            let (_, committed) = slash_screen(&mut app, 100, 30);
+
+            app.theme_picker = Some(ThemePicker { selected: 2 });
+            let (rows, preview) = slash_screen(&mut app, 100, 30);
+            let theme = theme::active(provider, 2);
+            assert_eq!(preview[(0, 0)].bg, theme.bg, "{provider:?}");
+            assert_ne!(preview[(0, 0)].bg, committed[(0, 0)].bg, "{provider:?}");
+            // The chat above the picker sheet uses the previewed theme too.
+            assert!(
+                (0..10).any(|y| (0..100).any(|x| preview[(x, y)].fg != committed[(x, y)].fg)),
+                "{provider:?}: transcript did not change with the preview"
+            );
+
+            // The cursor marks the highlighted row; the check marks the saved one.
+            let saved = rows
+                .iter()
+                .find(|row| row.contains("Dark mode") && !row.contains("colorblind") && !row.contains("ANSI"))
+                .unwrap();
+            assert!(saved.contains('✓'), "{provider:?}: {rows:#?}");
+            let selected = rows
+                .iter()
+                .find(|row| row.contains("Light mode") && !row.contains("colorblind") && !row.contains("ANSI"))
+                .unwrap();
+            assert!(selected.contains('›') && !selected.contains('✓'), "{provider:?}: {rows:#?}");
+
+            app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Esc));
+            let (_, restored) = slash_screen(&mut app, 100, 30);
+            assert_eq!(restored[(0, 0)].bg, committed[(0, 0)].bg, "{provider:?}");
+        }
     }
 }

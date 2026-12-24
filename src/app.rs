@@ -1465,6 +1465,14 @@ impl App {
         theme::THEMES[self.theme_choice.min(theme::THEMES.len() - 1)].0
     }
 
+    /// The theme choice currently on screen: the highlighted picker row while
+    /// the theme picker is open, else the committed choice.
+    pub fn active_theme_choice(&self) -> usize {
+        self.theme_picker
+            .as_ref()
+            .map_or(self.theme_choice, |picker| picker.selected)
+    }
+
     fn save_preferences(&self) {
         // Keep the settings that are only edited by hand.
         let config = Config {
@@ -2766,6 +2774,45 @@ mod runner_client_tests {
         server.join().unwrap();
         assert_eq!(app.board.task(1).unwrap().title, "old task");
         assert!(app.messages.iter().any(|message| message.text == "Task 1 deleted."));
+    }
+}
+
+#[cfg(test)]
+mod theme_picker_tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::from(code)
+    }
+
+    #[test]
+    fn highlighted_theme_previews_across_providers_and_esc_restores() {
+        for provider in ProviderId::ALL {
+            let mut app = App::new();
+            app.provider = provider;
+            app.theme_choice = 1;
+            app.open_theme_picker();
+            assert_eq!(app.theme_picker.as_ref().unwrap().selected, 1);
+
+            app.handle_key(key(KeyCode::Down));
+            assert_eq!(app.active_theme_choice(), 2, "{provider:?}");
+            assert_eq!(app.theme_choice, 1, "{provider:?}: preview committed early");
+
+            app.handle_key(key(KeyCode::Char('j')));
+            assert_eq!(app.active_theme_choice(), 3, "{provider:?}");
+            app.handle_key(key(KeyCode::Up));
+            assert_eq!(app.active_theme_choice(), 2, "{provider:?}");
+
+            app.handle_key(key(KeyCode::Esc));
+            assert!(app.theme_picker.is_none(), "{provider:?}");
+            assert_eq!(app.theme_choice, 1, "{provider:?}");
+            assert_eq!(app.active_theme_choice(), 1, "{provider:?}");
+            assert_eq!(
+                theme::active(provider, app.active_theme_choice()),
+                theme::active(provider, 1),
+                "{provider:?}"
+            );
+        }
     }
 }
 

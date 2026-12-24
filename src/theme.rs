@@ -83,16 +83,16 @@ const CLAUDE_LIGHT: Theme = Theme {
     bg: Color::Rgb(250, 249, 246),
     panel: Color::Rgb(240, 238, 233),
     fg: Color::Rgb(40, 38, 34),
-    muted: Color::Rgb(118, 114, 106),
-    border: Color::Rgb(198, 194, 186),
-    accent: Color::Rgb(193, 95, 60),
-    accent2: Color::Rgb(150, 80, 45),
-    path: Color::Rgb(30, 90, 200),
-    effort: Color::Rgb(180, 40, 120),
-    quota: Color::Rgb(30, 90, 200),
-    code: Color::Rgb(87, 105, 247),
-    ok: Color::Rgb(30, 130, 60),
-    warn: Color::Rgb(190, 50, 50),
+    muted: Color::Rgb(76, 73, 67),
+    border: Color::Rgb(110, 108, 104),
+    accent: Color::Rgb(166, 72, 40),
+    accent2: Color::Rgb(126, 62, 32),
+    path: Color::Rgb(24, 78, 178),
+    effort: Color::Rgb(150, 28, 95),
+    quota: Color::Rgb(24, 78, 178),
+    code: Color::Rgb(44, 66, 190),
+    ok: Color::Rgb(18, 108, 44),
+    warn: Color::Rgb(160, 34, 34),
     selection: Some(Color::Rgb(180, 213, 255)),
     prompt: "❯",
 };
@@ -119,16 +119,16 @@ const CLAUDE_LIGHT_COLORBLIND: Theme = Theme {
     bg: Color::Rgb(250, 249, 246),
     panel: Color::Rgb(240, 238, 233),
     fg: Color::Rgb(40, 38, 34),
-    muted: Color::Rgb(118, 114, 106),
-    border: Color::Rgb(198, 194, 186),
-    accent: Color::Rgb(40, 110, 190),
-    accent2: Color::Rgb(200, 120, 20),
-    path: Color::Rgb(30, 90, 200),
-    effort: Color::Rgb(160, 60, 160),
-    quota: Color::Rgb(30, 90, 200),
-    code: Color::Rgb(87, 105, 247),
-    ok: Color::Rgb(30, 130, 60),
-    warn: Color::Rgb(190, 120, 20),
+    muted: Color::Rgb(76, 73, 67),
+    border: Color::Rgb(110, 108, 104),
+    accent: Color::Rgb(24, 88, 160),
+    accent2: Color::Rgb(150, 86, 0),
+    path: Color::Rgb(24, 78, 178),
+    effort: Color::Rgb(130, 42, 130),
+    quota: Color::Rgb(24, 78, 178),
+    code: Color::Rgb(44, 66, 190),
+    ok: Color::Rgb(18, 108, 44),
+    warn: Color::Rgb(128, 64, 0),
     selection: Some(Color::Rgb(180, 213, 255)),
     prompt: "❯",
 };
@@ -156,7 +156,7 @@ const CLAUDE_LIGHT_ANSI: Theme = Theme {
     panel: Color::White,
     fg: Color::Black,
     muted: Color::DarkGray,
-    border: Color::Gray,
+    border: Color::DarkGray,
     accent: Color::Blue,
     accent2: Color::Magenta,
     path: Color::Blue,
@@ -173,16 +173,16 @@ const OPENCODE_LIGHT: Theme = Theme {
     bg: Color::Rgb(248, 250, 255),
     panel: Color::Rgb(236, 241, 252),
     fg: Color::Rgb(26, 31, 48),
-    muted: Color::Rgb(104, 112, 138),
-    border: Color::Rgb(188, 197, 220),
-    accent: Color::Rgb(35, 105, 220),
-    accent2: Color::Rgb(140, 80, 210),
-    path: Color::Rgb(30, 110, 215),
-    effort: Color::Rgb(190, 120, 20),
-    quota: Color::Rgb(35, 105, 220),
-    code: Color::Rgb(70, 95, 220),
-    ok: Color::Rgb(30, 140, 80),
-    warn: Color::Rgb(200, 60, 60),
+    muted: Color::Rgb(70, 78, 106),
+    border: Color::Rgb(102, 108, 119),
+    accent: Color::Rgb(20, 84, 190),
+    accent2: Color::Rgb(112, 52, 180),
+    path: Color::Rgb(20, 88, 190),
+    effort: Color::Rgb(132, 82, 0),
+    quota: Color::Rgb(20, 84, 190),
+    code: Color::Rgb(42, 70, 190),
+    ok: Color::Rgb(14, 108, 54),
+    warn: Color::Rgb(165, 32, 32),
     selection: Some(Color::Rgb(185, 213, 250)),
     prompt: ">",
 };
@@ -209,16 +209,16 @@ const OPENCODE_LIGHT_COLORBLIND: Theme = Theme {
     bg: Color::Rgb(250, 250, 252),
     panel: Color::Rgb(238, 240, 246),
     fg: Color::Rgb(26, 30, 42),
-    muted: Color::Rgb(105, 112, 130),
-    border: Color::Rgb(188, 193, 210),
-    accent: Color::Rgb(0, 114, 178),
-    accent2: Color::Rgb(204, 121, 167),
-    path: Color::Rgb(0, 114, 178),
-    effort: Color::Rgb(200, 130, 10),
-    quota: Color::Rgb(0, 114, 178),
-    code: Color::Rgb(40, 90, 200),
-    ok: Color::Rgb(0, 145, 105),
-    warn: Color::Rgb(200, 80, 10),
+    muted: Color::Rgb(70, 77, 98),
+    border: Color::Rgb(103, 105, 111),
+    accent: Color::Rgb(0, 92, 152),
+    accent2: Color::Rgb(148, 62, 112),
+    path: Color::Rgb(0, 92, 152),
+    effort: Color::Rgb(136, 82, 0),
+    quota: Color::Rgb(0, 92, 152),
+    code: Color::Rgb(24, 72, 176),
+    ok: Color::Rgb(0, 112, 78),
+    warn: Color::Rgb(156, 58, 0),
     selection: Some(Color::Rgb(185, 215, 250)),
     prompt: ">",
 };
@@ -246,11 +246,11 @@ const OPENCODE_LIGHT_ANSI: Theme = Theme {
     panel: Color::White,
     fg: Color::Black,
     muted: Color::DarkGray,
-    border: Color::Gray,
+    border: Color::DarkGray,
     accent: Color::Blue,
     accent2: Color::Magenta,
     path: Color::Blue,
-    effort: Color::Yellow,
+    effort: Color::Magenta,
     quota: Color::Blue,
     code: Color::Blue,
     ok: Color::Green,
@@ -263,16 +263,16 @@ const ANTIGRAVITY_LIGHT: Theme = Theme {
     bg: Color::Rgb(247, 252, 251),
     panel: Color::Rgb(235, 246, 244),
     fg: Color::Rgb(22, 40, 40),
-    muted: Color::Rgb(100, 130, 128),
-    border: Color::Rgb(183, 213, 208),
-    accent: Color::Rgb(0, 140, 130),
-    accent2: Color::Rgb(40, 120, 210),
-    path: Color::Rgb(20, 140, 160),
-    effort: Color::Rgb(190, 120, 30),
-    quota: Color::Rgb(40, 120, 210),
-    code: Color::Rgb(60, 95, 215),
-    ok: Color::Rgb(30, 145, 100),
-    warn: Color::Rgb(200, 60, 60),
+    muted: Color::Rgb(58, 88, 86),
+    border: Color::Rgb(100, 110, 108),
+    accent: Color::Rgb(0, 108, 100),
+    accent2: Color::Rgb(20, 88, 176),
+    path: Color::Rgb(0, 102, 122),
+    effort: Color::Rgb(132, 82, 0),
+    quota: Color::Rgb(20, 88, 176),
+    code: Color::Rgb(38, 72, 190),
+    ok: Color::Rgb(14, 108, 68),
+    warn: Color::Rgb(165, 32, 32),
     selection: Some(Color::Rgb(185, 230, 224)),
     prompt: "✦",
 };
@@ -299,16 +299,16 @@ const ANTIGRAVITY_LIGHT_COLORBLIND: Theme = Theme {
     bg: Color::Rgb(248, 252, 251),
     panel: Color::Rgb(235, 245, 243),
     fg: Color::Rgb(22, 38, 38),
-    muted: Color::Rgb(102, 128, 126),
-    border: Color::Rgb(182, 210, 206),
-    accent: Color::Rgb(0, 145, 105),
-    accent2: Color::Rgb(0, 114, 178),
-    path: Color::Rgb(0, 114, 178),
-    effort: Color::Rgb(200, 130, 10),
-    quota: Color::Rgb(0, 114, 178),
-    code: Color::Rgb(0, 114, 178),
-    ok: Color::Rgb(0, 145, 105),
-    warn: Color::Rgb(200, 80, 10),
+    muted: Color::Rgb(58, 86, 84),
+    border: Color::Rgb(100, 110, 108),
+    accent: Color::Rgb(0, 110, 78),
+    accent2: Color::Rgb(0, 90, 152),
+    path: Color::Rgb(0, 90, 152),
+    effort: Color::Rgb(136, 82, 0),
+    quota: Color::Rgb(0, 90, 152),
+    code: Color::Rgb(0, 90, 152),
+    ok: Color::Rgb(0, 110, 78),
+    warn: Color::Rgb(156, 58, 0),
     selection: Some(Color::Rgb(185, 225, 222)),
     prompt: "✦",
 };
@@ -336,11 +336,11 @@ const ANTIGRAVITY_LIGHT_ANSI: Theme = Theme {
     panel: Color::White,
     fg: Color::Black,
     muted: Color::DarkGray,
-    border: Color::Gray,
+    border: Color::DarkGray,
     accent: Color::Green,
     accent2: Color::Blue,
-    path: Color::Cyan,
-    effort: Color::Yellow,
+    path: Color::Blue,
+    effort: Color::Magenta,
     quota: Color::Blue,
     code: Color::Blue,
     ok: Color::Green,
@@ -459,6 +459,90 @@ mod tests {
             assert_eq!(active(ProviderId::Claude, choice).prompt, "❯");
             assert_eq!(active(ProviderId::OpencodeGo, choice).prompt, ">");
             assert_eq!(active(ProviderId::Antigravity, choice).prompt, "✦");
+        }
+    }
+
+    fn rgb(color: Color) -> (u8, u8, u8) {
+        match color {
+            Color::Rgb(r, g, b) => (r, g, b),
+            Color::Black => (0, 0, 0),
+            Color::Red => (128, 0, 0),
+            Color::Green => (0, 128, 0),
+            Color::Yellow => (128, 128, 0),
+            Color::Blue => (0, 0, 128),
+            Color::Magenta => (128, 0, 128),
+            Color::Cyan => (0, 128, 128),
+            Color::Gray => (128, 128, 128),
+            Color::DarkGray => (64, 64, 64),
+            Color::White => (255, 255, 255),
+            other => panic!("no RGB value for {other:?}"),
+        }
+    }
+
+    fn luminance(color: Color) -> f64 {
+        let channel = |value: u8| {
+            let c = value as f64 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let (r, g, b) = rgb(color);
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+
+    fn contrast(first: Color, second: Color) -> f64 {
+        let a = luminance(first);
+        let b = luminance(second);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn light_themes_have_dark_readable_text() {
+        for provider in ProviderId::ALL {
+            for choice in [2, 4, 6] {
+                let theme = active(provider, choice);
+                assert!(
+                    luminance(theme.fg) < luminance(theme.bg),
+                    "{provider:?} choice {choice}: fg is not darker than bg"
+                );
+                assert!(
+                    luminance(theme.muted) < luminance(theme.bg),
+                    "{provider:?} choice {choice}: muted is not darker than bg"
+                );
+                if choice == 6 {
+                    // ANSI light themes keep ANSI colours, with dark variants
+                    // for text and borders.
+                    assert_eq!(theme.fg, Color::Black, "{provider:?}");
+                    assert_eq!(theme.muted, Color::DarkGray, "{provider:?}");
+                    assert_eq!(theme.border, Color::DarkGray, "{provider:?}");
+                }
+                let fields = [
+                    ("fg", theme.fg),
+                    ("muted", theme.muted),
+                    ("border", theme.border),
+                    ("code", theme.code),
+                    ("ok", theme.ok),
+                    ("warn", theme.warn),
+                    ("accent", theme.accent),
+                    ("path", theme.path),
+                    ("effort", theme.effort),
+                    ("quota", theme.quota),
+                ];
+                for (name, color) in fields {
+                    assert!(
+                        contrast(color, theme.bg) >= 4.5,
+                        "{provider:?} choice {choice} {name} on bg: {:.2}",
+                        contrast(color, theme.bg)
+                    );
+                    assert!(
+                        contrast(color, theme.panel) >= 4.5,
+                        "{provider:?} choice {choice} {name} on panel: {:.2}",
+                        contrast(color, theme.panel)
+                    );
+                }
+            }
         }
     }
 }
