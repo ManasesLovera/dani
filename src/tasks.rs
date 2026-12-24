@@ -2,16 +2,19 @@
 //! step itself, so hand-offs are immediate and need no model.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use regex::Regex;
+
 use crate::agents::{AgentDef, AgentRole};
-use crate::app::{Role, timestamp};
+use crate::app::{ChatMessage, Role, timestamp};
 use crate::auth;
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::conversation::Conversation;
-use crate::tools::{TaskSpec, ToolCall};
+use crate::tools::{self, TaskSpec, ToolCall};
 use crate::workspace::{self, Changes, Workspace};
 
 /// Times a review can send a task back before the user has to look.
@@ -90,6 +93,8 @@ pub struct Task {
     pub after: Option<usize>,
     pub workspace: Option<Workspace>,
     pub changes: Changes,
+    /// The GitHub pull request it opened, if any.
+    pub pr: Option<u32>,
     /// Why it needs attention.
     pub note: String,
     phase: Phase,
@@ -405,6 +410,47 @@ fn cut(text: &str) -> String {
     format!("{}\n… (cut)", text[..end].trim())
 }
 
+/// The number of the last GitHub pull request URL in `text`; None when there
+/// is none, so issue, commit or prose numbers do not count.
+pub fn pr_number(text: &str) -> Option<u32> {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:https?://)?(?:www\.)?github\.com/[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*/pull/([0-9]+)\b",
+        )
+        .expect("valid PR URL regex")
+    });
+    URL.captures_iter(text)
+        .filter(|found| {
+            let at = found.get(0).map_or(0, |whole| whole.start());
+            !text[..at].chars().next_back().is_some_and(|prev| prev.is_ascii_alphanumeric() || matches!(prev, '.' | '-' | '_'))
+        })
+        .filter_map(|found| found.get(1)?.as_str().parse().ok())
+        .last()
+}
+
+/// An assistant message without any inline tool-call markup.
+fn assistant_prose(message: &ChatMessage) -> &str {
+    if !message.calls.is_empty() {
+        return &message.text;
+    }
+    match tools::call_marker(&message.text) {
+        Some(at) => &message.text[..at],
+        None => &message.text,
+    }
+}
+
+/// True when a bash command runs `gh pr create`.
+fn opens_pr(call: &ToolCall) -> bool {
+    let ToolCall::Bash { command } = call else { return false };
+    static CREATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[;&|()\n`$])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh\s+pr\s+create(?:\s|$)",
+        )
+        .expect("valid gh pr create regex")
+    });
+    CREATE.is_match(command)
+}
+
 /// Reads the last verdict line; None when the reviewer gave none.
 fn verdict(report: &str) -> Option<bool> {
     report.lines().rev().find_map(|line| {
@@ -608,6 +654,7 @@ impl Board {
                 after,
                 workspace: None,
                 changes: Changes::default(),
+                pr: None,
                 note: String::new(),
                 phase: Phase::Idle,
                 urgent: false,
@@ -1005,11 +1052,20 @@ impl Board {
                     }
                     return;
                 }
-                let failed = {
+                let (failed, created) = {
                     let Some(chat) = step.chat.as_mut() else { return };
                     chat.mode_override = Some(main.mode());
                     chat.poll_llm();
+                    let before = chat.messages.len();
+                    let running = chat.running_tool.clone();
                     chat.poll_tool();
+                    let created = if chat.messages.len() > before
+                        && running.as_ref().is_some_and(opens_pr)
+                    {
+                        pr_number(&chat.messages[before].text)
+                    } else {
+                        None
+                    };
                     let failed = chat.failure.clone().map(|err| {
                         (err.clone(), chat.failure_kind.unwrap_or_else(|| crate::llm::classify_error(&err)))
                     });
@@ -1017,8 +1073,13 @@ impl Board {
                     if succeeded {
                         step.retries = 0;
                     }
-                    failed
+                    (failed, created)
                 };
+                if task.pr.is_none()
+                    && let Some(found) = created
+                {
+                    task.pr = Some(found);
+                }
                 if let Some((err, kind)) = failed {
                     return self.handle_failure(index, kind, err);
                 }
@@ -1030,12 +1091,20 @@ impl Board {
                     let text = std::mem::take(&mut step.inbox).join("\n\n");
                     return chat.send_prompt(text, Vec::new(), timestamp());
                 }
-                step.report = chat
+                let report = chat
                     .messages
                     .iter()
                     .rev()
-                    .find(|message| message.role == Role::Assistant)
-                    .map(|message| message.text.trim().to_string());
+                    .find(|message| message.role == Role::Assistant);
+                let report_pr = if task.pr.is_none() {
+                    report.and_then(|message| pr_number(assistant_prose(message)))
+                } else {
+                    None
+                };
+                step.report = report.map(|message| message.text.trim().to_string());
+                if let Some(found) = report_pr {
+                    task.pr = Some(found);
+                }
                 match &task.workspace {
                     Some(space) if step.def.worktree => {
                         let (tx, rx) = channel();
@@ -2677,6 +2746,188 @@ pub mod tests {
         app.board.stop(2).unwrap();
         let done = app.board.delete(&[1, 2], &app.chat.cwd)();
         assert_eq!(done, "Task 1 deleted.\nTask 2 deleted.");
+    }
+
+    fn gh_pr_create(number: u32) -> String {
+        canonical_block(
+            "bash",
+            &json!({"command": format!("gh() {{ echo https://github.com/acme/dani/pull/{number}; }}; gh pr create --fill")}),
+        )
+    }
+
+    #[test]
+    fn pull_request_numbers_come_only_from_github_pr_urls() {
+        assert_eq!(pr_number("https://github.com/acme/dani/pull/6"), Some(6));
+        assert_eq!(
+            pr_number("Creating pull request for feat/x into main in acme/dani\n\nhttps://github.com/acme/dani/pull/6\n"),
+            Some(6)
+        );
+        assert_eq!(pr_number("github.com/acme/dani/pull/12/files"), Some(12));
+        assert_eq!(pr_number("https://www.github.com/acme/dani/pull/7#discussion"), Some(7));
+        assert_eq!(
+            pr_number("old https://github.com/acme/dani/pull/2 then https://github.com/acme/dani/pull/9"),
+            Some(9)
+        );
+        for text in [
+            "fixed #6",
+            "closes https://github.com/acme/dani/issues/6",
+            "commit https://github.com/acme/dani/commit/6",
+            "https://github.com/acme/dani/pull/not-a-number",
+            "https://notgithub.com/acme/dani/pull/6",
+            "https://github.com.evil/acme/dani/pull/6",
+            "diff --git a/x.rs b/x.rs\n+#6",
+        ] {
+            assert_eq!(pr_number(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_keeps_the_pr_number_it_opened_through_later_steps() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => gh_pr_create(6),
+                "coder" => "done".to_string(),
+                "reviewer" => {
+                    thread::sleep(Duration::from_millis(20));
+                    "VERDICT: APPROVE".to_string()
+                }
+                _ => "ok".to_string(),
+            })
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, |app| {
+            let task = &app.board.tasks[0];
+            task.state == State::Running && task.current == 1
+        });
+        assert_eq!(app.board.tasks[0].pr, Some(6));
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(6));
+    }
+
+    #[test]
+    fn prose_and_issue_numbers_are_not_pr_numbers() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who == "coder" {
+                "Fixes #6; see https://github.com/acme/dani/issues/6"
+            } else {
+                "VERDICT: APPROVE"
+            }
+            .to_string())
+        });
+        create(&mut app, &[("two", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].pr, None);
+    }
+
+    #[test]
+    fn a_pr_url_in_the_prompt_is_not_a_pull_request() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who == "coder" { "no changes" } else { "VERDICT: APPROVE" }.to_string())
+        });
+        create(&mut app, &[("follow https://github.com/acme/dani/pull/5", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, None);
+    }
+
+    #[test]
+    fn a_pr_url_in_a_written_file_is_not_a_pull_request() {
+        let dir = crate::workspace::tests::repo("prnotes");
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => canonical_block(
+                    "write_file",
+                    &json!({"path": "NOTES.md", "content": "https://github.com/acme/dani/pull/42\n"}),
+                ),
+                "coder" => "wrote notes".to_string(),
+                "reviewer" => "VERDICT: APPROVE".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        create(&mut app, &[("notes", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arbitrary_tool_output_does_not_replace_an_opened_pr() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => gh_pr_create(6),
+                "coder" if message.contains("pull/6") => {
+                    canonical_block("bash", &json!({"command": "echo https://github.com/acme/dani/pull/5"}))
+                }
+                "coder" if message.contains("pull/5") => "done".to_string(),
+                "coder" => "done".to_string(),
+                "reviewer" => "VERDICT: APPROVE".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        create(&mut app, &[("follow https://github.com/other/repo/pull/1", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(6));
+    }
+
+    #[test]
+    fn later_steps_do_not_replace_an_opened_pr() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => gh_pr_create(6),
+                "coder" => "Opened https://github.com/acme/dani/pull/6".to_string(),
+                "reviewer" if message.starts_with("Task:") => {
+                    canonical_block("bash", &json!({"command": "echo https://github.com/acme/dani/pull/42"}))
+                }
+                "reviewer" => "Saw https://github.com/acme/dani/pull/43\n\nVERDICT: APPROVE".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(6));
+    }
+
+    #[test]
+    fn a_step_report_with_a_pr_url_is_recorded() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who == "coder" {
+                "Opened https://github.com/acme/dani/pull/8"
+            } else {
+                "VERDICT: APPROVE"
+            }
+            .to_string())
+        });
+        create(&mut app, &[("report", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].pr, Some(8));
+    }
+
+    #[test]
+    fn ordinary_tool_urls_and_view_commands_are_not_pr_creation() {
+        let (mut app, _) = app(|who, message| {
+            Ok(if who == "coder" {
+                if message.starts_with("Task:") {
+                    canonical_block(
+                        "bash",
+                        &json!({"command": "echo gh pr create https://github.com/acme/dani/pull/9"}),
+                    )
+                } else {
+                    "echoed".to_string()
+                }
+            } else {
+                "VERDICT: APPROVE".to_string()
+            })
+        });
+        create(&mut app, &[("quiet", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, None);
     }
 
     /// Three tasks: one done, one being reviewed, one the coder works on.

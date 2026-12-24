@@ -424,7 +424,9 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
         }
         let selected = app.sidebar.focused && nth == app.sidebar.selected;
         let time = task.elapsed().map(duration).unwrap_or_default();
-        let room = width.saturating_sub(4 + time.len() + 1);
+        let pr = task.pr.map(|number| format!("#{number}"));
+        let pr_width = pr.as_ref().map_or(0, |label| label.len() + 1);
+        let room = width.saturating_sub(4 + pr_width + time.len() + 1);
         let title = fit(&format!("{}. {}", task.id, task.title), room);
         let pad = room.saturating_sub(unicode_width::UnicodeWidthStr::width(title.as_str()));
         let mut style = fg(theme.fg);
@@ -438,15 +440,20 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
             format!(" · {}", state_text(app, task)),
             fg(if loud { theme.warn } else { theme.muted }),
         ));
-        let lines = vec![
-            Line::from(vec![
-                Span::styled(if selected { "❯ " } else { "  " }, fg(theme.path)),
-                glyph(app, task, theme),
-                Span::styled(title, style),
-                Span::styled(format!("{} {time}", " ".repeat(pad)), fg(theme.muted)),
-            ]),
-            Line::from(detail),
+        let mut headline = vec![
+            Span::styled(if selected { "❯ " } else { "  " }, fg(theme.path)),
+            glyph(app, task, theme),
+            Span::styled(title, style),
+            Span::styled(" ".repeat(pad), fg(theme.muted)),
         ];
+        if let Some(pr) = pr {
+            headline.push(Span::styled(
+                format!(" {pr}"),
+                fg(theme.path).add_modifier(Modifier::BOLD),
+            ));
+        }
+        headline.push(Span::styled(format!(" {time}"), fg(theme.muted)));
+        let lines = vec![Line::from(headline), Line::from(detail)];
         let row = Rect::new(list.x, y, list.width, 2);
         frame.render_widget(Paragraph::new(lines), row);
         rows.push((row, task.id));
@@ -475,6 +482,9 @@ fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
         head.push(Line::from(Span::styled(row, title_style(app, theme))));
     }
     let mut status = vec![glyph(app, task, theme), Span::styled(state_text(app, task), fg(theme.fg))];
+    if let Some(pr) = task.pr {
+        status.push(Span::styled(format!(" · #{pr}"), fg(theme.path).add_modifier(Modifier::BOLD)));
+    }
     if let Some(elapsed) = task.elapsed() {
         status.push(Span::styled(format!(" · {}", duration(elapsed)), muted));
     }
@@ -784,6 +794,40 @@ mod tests {
             assert!(app.board.tasks.is_empty() && !app.sidebar.focused);
             screen(&mut app, 140, 34);
             press(&mut app, KeyCode::Down);
+        }
+    }
+
+    #[test]
+    fn task_rows_show_a_pr_number_only_when_there_is_one() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            let text = screen(&mut app, 140, 34);
+            assert!(!text.contains('#'), "{provider:?}: {text}");
+
+            app.board.tasks[0].pr = Some(6);
+            let text = screen(&mut app, 140, 34);
+            let row = text.lines().find(|line| line.contains("1. One")).expect(&text);
+            has(row, &["1. One", "#6"]);
+            assert_eq!(text.matches("#6").count(), 1, "{provider:?}: {text}");
+            assert!(!text.lines().find(|line| line.contains("2. Two")).unwrap().contains('#'));
+
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Enter);
+            has(&screen(&mut app, 140, 34), &["‹ All tasks", "1. One", " · #6"]);
+        }
+    }
+
+    #[test]
+    fn a_pr_number_fits_on_a_narrow_row_without_moving_the_time() {
+        let mut app = busy_board(ProviderId::Claude);
+        app.board.tasks[0].pr = Some(6);
+        ctrl(&mut app, 't');
+        for width in [40, 60, 100] {
+            let text = screen(&mut app, width, 24);
+            let row = text.lines().find(|line| line.contains("1. One")).expect(&text);
+            has(row, &["1. One", "#6"]);
+            assert!(row.chars().count() <= width as usize, "{width}: {row:?}");
+            has(&text, &["coder → reviewer", "running"]);
         }
     }
 
