@@ -137,8 +137,10 @@ impl App {
                 }
                 _ if ctrl_x => self.stop_task(selected),
                 _ => {
-                    // Typing goes to the main chat.
-                    if matches!(key.code, KeyCode::Char(_)) && key.modifiers.is_empty() {
+                    // Typing goes to the main chat. Shift is part of typing:
+                    // modifyOtherKeys reports shifted printable characters with
+                    // KeyModifiers::SHIFT.
+                    if matches!(key.code, KeyCode::Char(_)) && plain {
                         self.sidebar.focused = false;
                     }
                     return false;
@@ -714,6 +716,29 @@ mod tests {
                 KeyModifiers::CONTROL,
             )));
             assert_eq!(app.scroll, u16::MAX, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn shifted_typing_leaves_the_focused_task_list() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            assert!(app.sidebar.focused);
+
+            app.handle_input(InputEvent::Key(KeyEvent::new(
+                KeyCode::Char('!'),
+                KeyModifiers::SHIFT,
+            )));
+            assert!(!app.sidebar.focused, "{provider:?}");
+            assert_eq!(app.input, "!", "{provider:?}");
+
+            app.input.clear();
+            app.handle_input(InputEvent::Key(KeyEvent::new(
+                KeyCode::Char('H'),
+                KeyModifiers::SHIFT,
+            )));
+            assert_eq!(app.input, "H", "{provider:?}");
         }
     }
 
