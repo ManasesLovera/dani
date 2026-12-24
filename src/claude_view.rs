@@ -88,23 +88,27 @@ fn duration(elapsed: Duration) -> String {
 
 fn header(app: &App, theme: Theme) -> Vec<Line<'static>> {
     let body = Style::default().fg(theme.accent);
+    // Pure black: terminal themes often draw ANSI black as grey.
+    let filled = body.bg(Color::Rgb(0, 0, 0));
     let muted = Style::default().fg(theme.muted);
     vec![
         Line::from(""),
         Line::from(vec![
             Span::styled(" ▐", body),
             // The gaps in these glyphs are the eyes.
-            Span::styled("▛███▜", body.bg(Color::Black)),
-            Span::styled("▌   ", body),
+            Span::styled("▛███▛█", filled),
+            Span::raw("   "),
             Span::styled("dani", Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)),
             Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), muted),
         ]),
         Line::from(vec![
-            Span::styled("▝▜█████▛▘  ", body),
+            Span::styled("▝▜", body),
+            Span::styled("█████", filled),
+            Span::styled("█▀  ", body),
             Span::styled(format!("{} · Claude", ui::model_short(app)), muted),
         ]),
         Line::from(vec![
-            Span::styled("  ▘▘ ▝▝    ", body),
+            Span::styled(" ▝▝   ▝▝   ", body),
             Span::styled(app.path.clone(), muted),
         ]),
         Line::from(""),
