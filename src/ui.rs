@@ -201,8 +201,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     app.input_area = input_row;
     let fresh = !app.messages.iter().any(|message| message.role == Role::User);
     let placeholder = if fresh { "Try \"fix typecheck errors\"" } else { "" };
-    let input = input_lines(app, theme, placeholder, width);
-    frame.render_widget(Paragraph::new(input), input_row);
+    draw_input(frame, app, theme, placeholder, input_row);
 
     for area in [top_rule, rule] {
         frame.render_widget(
@@ -278,10 +277,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     }
 
     app.input_area = inner_chunks[2];
-    frame.render_widget(
-        Paragraph::new(input_lines(app, theme, "\"fix typecheck errors\"", inner_chunks[2].width)),
-        inner_chunks[2],
-    );
+    draw_input(frame, app, theme, "\"fix typecheck errors\"", inner_chunks[2]);
 
     let model = model_short(app);
     let mode_color = mode_color(app.provider, app.mode());
@@ -379,10 +375,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     }
 
     app.input_area = input_row;
-    frame.render_widget(
-        Paragraph::new(input_lines(app, theme, "\"Ask anything\"", frame.area().width)),
-        input_row,
-    );
+    draw_input(frame, app, theme, "\"Ask anything\"", input_row);
 
     frame.render_widget(
         Block::default()
@@ -1137,24 +1130,50 @@ const MAX_INPUT_LINES: usize = 8;
 const PROMPT_WIDTH: usize = 2;
 
 /// Splits the input into visual rows that fit `width`, reserving one column for the cursor.
-fn wrap_input(input: &str, width: u16) -> Vec<String> {
+/// Also returns the visual row and cell column of `cursor`, a byte index into `input`.
+fn layout_input(input: &str, width: u16, cursor: usize) -> (Vec<String>, usize, usize) {
     let avail = (width as usize).saturating_sub(PROMPT_WIDTH + 1).max(1);
     let mut rows = Vec::new();
-    for line in input.split('\n') {
-        let mut row = String::new();
-        let mut used = 0;
-        for ch in line.chars() {
-            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if used + w > avail && !row.is_empty() {
-                rows.push(std::mem::take(&mut row));
-                used = 0;
+    let mut row = String::new();
+    let mut used = 0usize;
+    let mut at = 0usize;
+    let mut cursor_at = None;
+    for ch in input.chars() {
+        if ch == '\n' {
+            if at == cursor && cursor_at.is_none() {
+                cursor_at = Some((rows.len(), used));
             }
-            row.push(ch);
-            used += w;
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+            at += ch.len_utf8();
+            continue;
         }
-        rows.push(row);
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > avail && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        if at == cursor && cursor_at.is_none() {
+            cursor_at = Some((rows.len(), used));
+        }
+        row.push(ch);
+        used += w;
+        at += ch.len_utf8();
     }
-    rows
+    rows.push(row);
+    let (cursor_row, cursor_col) = cursor_at.unwrap_or_else(|| {
+        let last = rows.len() - 1;
+        let col = rows[last]
+            .chars()
+            .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+            .sum();
+        (last, col)
+    });
+    (rows, cursor_row, cursor_col)
+}
+
+fn wrap_input(input: &str, width: u16) -> Vec<String> {
+    layout_input(input, width, 0).0
 }
 
 fn input_height(app: &App, width: u16) -> u16 {
@@ -1163,13 +1182,30 @@ fn input_height(app: &App, width: u16) -> u16 {
         .clamp(1, MAX_INPUT_LINES) as u16
 }
 
+/// Draws the prompt and places the terminal cursor where typing continues.
+fn draw_input(
+    frame: &mut Frame,
+    app: &App,
+    theme: Theme,
+    placeholder: &'static str,
+    area: Rect,
+) {
+    let (lines, (cursor_x, cursor_y)) = input_lines(app, theme, placeholder, area.width);
+    frame.render_widget(Paragraph::new(lines), area);
+    if app.cursor_visible() && area.width > 0 && area.height > 0 {
+        frame.set_cursor_position((
+            (area.x + cursor_x).min(area.right() - 1),
+            (area.y + cursor_y).min(area.bottom() - 1),
+        ));
+    }
+}
+
 fn input_lines(
     app: &App,
     theme: Theme,
     placeholder: &'static str,
     width: u16,
-) -> Vec<Line<'static>> {
-    let cursor = if app.cursor_visible() { "▌" } else { " " };
+) -> (Vec<Line<'static>>, (u16, u16)) {
     let claude = app.provider == ProviderId::Claude;
     let prompt = || {
         let style = if claude {
@@ -1190,25 +1226,29 @@ fn input_lines(
         } else {
             "add a message or press Enter to send".to_string()
         };
-        return vec![Line::from(vec![
-            prompt(),
-            Span::styled(format!("{cursor} "), Style::default().fg(theme.accent)),
-            Span::styled(
-                hint,
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-        ])];
+        return (
+            vec![Line::from(vec![
+                prompt(),
+                Span::raw(" "),
+                Span::styled(
+                    hint,
+                    Style::default()
+                        .fg(theme.muted)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ])],
+            (PROMPT_WIDTH as u16, 0),
+        );
     }
 
-    let all = wrap_input(&app.input, width);
-    // Show the tail when the input is taller than the box.
-    let skip = all.len().saturating_sub(MAX_INPUT_LINES);
-    let last = all.len() - 1;
+    let (all, cursor_row, cursor_col) = layout_input(&app.input, width, app.input.cursor());
+    // Show the tail, or the window around the cursor while editing earlier rows.
+    let tail = all.len().saturating_sub(MAX_INPUT_LINES);
+    let skip = if cursor_row < tail { cursor_row } else { tail };
     let indent = " ".repeat(PROMPT_WIDTH);
 
-    all.into_iter()
+    let lines = all
+        .into_iter()
         .enumerate()
         .skip(skip)
         .map(|(index, text)| {
@@ -1218,12 +1258,14 @@ fn input_lines(
                 Span::raw(indent.clone())
             }];
             spans.push(Span::raw(text));
-            if index == last {
-                spans.push(Span::styled(cursor, Style::default().fg(theme.accent)));
-            }
             Line::from(spans)
         })
-        .collect()
+        .collect();
+    let cursor = (
+        PROMPT_WIDTH as u16 + cursor_col as u16,
+        cursor_row.saturating_sub(skip) as u16,
+    );
+    (lines, cursor)
 }
 
 fn status_line(app: &App, _theme: Theme) -> Line<'static> {
@@ -2269,6 +2311,62 @@ mod layout_tests {
             let prompt = find("newest prompt").expect("prompt visible");
             let queued = find("queued second thing").expect("queue visible");
             assert!(queued > prompt + 1, "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn input_cursor_is_drawn_at_the_text_position_in_every_layout() {
+        for provider in ProviderId::ALL {
+            let mut terminal = Terminal::new(TestBackend::new(24, 20)).unwrap();
+            let mut app = chat(provider, "hi");
+
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let area = app.input_area;
+            assert_eq!(
+                terminal.backend().cursor_position(),
+                (area.x + 2, area.y).into(),
+                "{provider:?}"
+            );
+
+            app.input = "abc\ndef".into();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let area = app.input_area;
+            assert_eq!(
+                terminal.backend().cursor_position(),
+                (area.x + 5, area.y + 1).into(),
+                "{provider:?}"
+            );
+
+            app.input.home();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert_eq!(
+                terminal.backend().cursor_position(),
+                (area.x + 2, area.y + 1).into(),
+                "{provider:?}"
+            );
+
+            // A row longer than the box soft-wraps and the cursor follows it.
+            let avail = (area.width as usize).saturating_sub(3).max(1);
+            app.input = "x".repeat(avail + 2).into();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let area = app.input_area;
+            assert_eq!(
+                terminal.backend().cursor_position(),
+                (area.x + 4, area.y + 1).into(),
+                "{provider:?}"
+            );
+
+            // Just before the character that wraps, the cursor starts the next row.
+            app.input.home();
+            for _ in 0..avail {
+                app.input.right();
+            }
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert_eq!(
+                terminal.backend().cursor_position(),
+                (area.x + 2, area.y + 1).into(),
+                "{provider:?}"
+            );
         }
     }
 
