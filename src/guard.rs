@@ -760,7 +760,10 @@ fn split_segments(command: &str) -> Vec<String> {
             index += 1;
             continue;
         }
-        if depth == 0 && matches!(ch, ';' | '\n' | '|' | '&' | '(' | ')') {
+        let redirection_amp = ch == '&'
+            && ((index > 0 && matches!(chars[index - 1], '>' | '<'))
+                || (index + 1 < chars.len() && chars[index + 1] == '>'));
+        if depth == 0 && !redirection_amp && matches!(ch, ';' | '\n' | '|' | '&' | '(' | ')') {
             if !current.trim().is_empty() {
                 segments.push(std::mem::take(&mut current));
             } else {
@@ -1005,6 +1008,16 @@ mod tests {
             "sh -c 'pkill 2>/dev/null dani'".to_string(),
             "bash -c -- 'pkill 2>/dev/null dani'".to_string(),
             "kill -9 > /dev/null $PPID".to_string(),
+            "kill 2>&1 -9 $PPID".to_string(),
+            "kill -9 2>&1 $PPID".to_string(),
+            "kill >/dev/null 2>&1 -9 $PPID".to_string(),
+            "sh -c 'kill 2>&1 $PPID'".to_string(),
+            "pkill 2>&1 dani".to_string(),
+            "pkill 2>&1 -f dani".to_string(),
+            "pkill &>/dev/null dani".to_string(),
+            "pkill >/dev/null 2>&1 dani".to_string(),
+            "pkill -9 >/dev/null 2>&1 dani".to_string(),
+            "killall >/dev/null 2>&1 dani".to_string(),
         ] {
             assert!(blocked(&command), "should be refused: {command}");
         }
