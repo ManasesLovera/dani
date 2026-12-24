@@ -48,7 +48,12 @@ const GIT_WORKFLOW: &str = "Git workflow (default harness convention; the projec
      conventional branch (`type/slug`, such as `feat/jump-to-bottom` or `fix/login`); \
      commits follow Conventional Commits (`type(scope): summary`, such as \
      `feat(tui): add jump to bottom`, imperative mood, lowercase summary, no trailing \
-     period); never push, merge or switch branches unless the user asks.\n";
+     period); never push, merge or switch branches unless the user asks. When you open \
+     a pull request, write its body as Markdown into a temporary file and pass it with \
+     `gh pr create --body-file <file>` (or a quoted heredoc piped in), never rely on \
+     `$'...'` or escaped `\\n` inside `--body` (the bash tool runs `sh -c`, and \
+     `/bin/sh` may be dash); then check with `gh pr view` that the body renders as \
+     intended.\n";
 
 /// Answers a request with events. Tests replace it with a script.
 pub type Backend = Arc<dyn Fn(ChatRequest, Sender<LlmEvent>, Arc<AtomicBool>) + Send + Sync>;
@@ -1297,6 +1302,8 @@ mod tests {
                 "Conventional Commits",
                 "type(scope): summary",
                 "never push, merge or switch branches",
+                "gh pr create --body-file",
+                "gh pr view",
                 "AGENTS.md overrides",
                 "Project rule: keep diffs small.",
                 "Project instructions",
@@ -1307,6 +1314,22 @@ mod tests {
         assert!(agent_prompt.contains("Make the change and report."), "{agent_prompt}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_git_workflow_teaches_pr_body_creation() {
+        for needle in [
+            "gh pr create --body-file",
+            "quoted heredoc",
+            "$'...'",
+            "escaped `\\n` inside `--body`",
+            "gh pr view",
+        ] {
+            assert!(
+                GIT_WORKFLOW.contains(needle),
+                "GIT_WORKFLOW lacks {needle:?}: {GIT_WORKFLOW}"
+            );
+        }
     }
 
     fn settle_chat(chat: &mut Conversation) {
