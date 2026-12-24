@@ -38,6 +38,15 @@ const TOOL_DOCS: [(&str, &str); 14] = [
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
 ];
 
+/// Default git workflow sent to every chat and agent. A project's `AGENTS.md`
+/// overrides it.
+const GIT_WORKFLOW: &str = "Git workflow (default harness convention; the project's AGENTS.md \
+     overrides it): background coding tasks work in their own git worktree on a \
+     conventional branch (`type/slug`, such as `feat/jump-to-bottom` or `fix/login`); \
+     commits follow Conventional Commits (`type(scope): summary`, such as \
+     `feat(tui): add jump to bottom`, imperative mood, lowercase summary, no trailing \
+     period); never push, merge or switch branches unless the user asks.\n";
+
 /// Answers a request with events. Tests replace it with a script.
 pub type Backend = Arc<dyn Fn(ChatRequest, Sender<LlmEvent>, Arc<AtomicBool>) + Send + Sync>;
 
@@ -717,7 +726,7 @@ impl Conversation {
             self.model,
             self.provider.label(),
         );
-        let project = project_instructions(&self.cwd);
+        let project = format!("{GIT_WORKFLOW}{}", project_instructions(&self.cwd));
         // Keep this prompt identical between requests: anything that changes, such
         // as a clock, stops providers from reusing their prompt cache.
         let harness = "Harness: the user can switch provider (Ctrl+O: OpenCode Go, Claude, \
@@ -981,6 +990,48 @@ mod tests {
         let text = project_instructions(&nested);
         assert!(text.contains("Use conventional commits."), "{text}");
         assert!(text.contains("Project instructions"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_git_workflow_is_in_main_and_agent_prompts() {
+        let dir = std::env::temp_dir().join(format!("dani-git-workflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Project rule: keep diffs small.\n").unwrap();
+
+        let mut main = Conversation::new(ProviderId::OpencodeGo, "deepseek-v4.1-flash", "high");
+        main.cwd = dir.clone();
+        let main_prompt = main.system_prompt();
+
+        let mut agent = Conversation::new(ProviderId::OpencodeGo, "deepseek-v4.1-flash", "high");
+        agent.cwd = dir.clone();
+        agent.agent = Some(crate::agents::AgentRole {
+            name: "coder".to_string(),
+            prompt: "Make the change and report.".to_string(),
+            tools: vec![
+                "bash", "read_file", "write_file", "edit_file", "glob", "grep",
+            ],
+        });
+        let agent_prompt = agent.system_prompt();
+
+        for (label, prompt) in [("main", &main_prompt), ("agent", &agent_prompt)] {
+            for needle in [
+                "git worktree",
+                "conventional branch",
+                "type/slug",
+                "Conventional Commits",
+                "type(scope): summary",
+                "never push, merge or switch branches",
+                "AGENTS.md overrides",
+                "Project rule: keep diffs small.",
+                "Project instructions",
+            ] {
+                assert!(prompt.contains(needle), "{label} prompt lacks {needle:?}: {prompt}");
+            }
+        }
+        assert!(agent_prompt.contains("Make the change and report."), "{agent_prompt}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

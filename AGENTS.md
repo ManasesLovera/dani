@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Instructions for agents working in this repository. dani loads this file into
-the system prompt of the main chat and every sub-agent.
+the system prompt of the main chat and every sub-agent. Project conventions
+here override the harness defaults where they differ.
 
 ## Project
 
@@ -70,20 +71,3 @@ Do not reformat unrelated files; keep diffs minimal.
   code you change. `cargo build` must stay clean.
 - Prefer minimal, idiomatic changes; match the style of the surrounding code.
 - Don't mention internal message `[tags]` unless asked.
-
-## Git workflow
-
-- Every coding task runs in its **own git worktree** created from the last
-  commit, so the user's checkout and uncommitted edits are untouched. Worktrees
-  live under `~/dev/worktrees/<project>/<branch>`.
-- **Branch names are conventional**: `type/slug` where `type` is a Conventional
-  Commits type (`feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `style`,
-  `chore`, `ci`) and `slug` is a short lowercase description, e.g.
-  `feat/jump-to-bottom` or `fix/login-timeout`. The first word of the task title
-  selects the type (e.g. "Fix ..." → `fix/...`, "Add ..." → `feat/...`).
-- **Commits follow Conventional Commits**: `type(scope): summary` — e.g.
-  `feat(tui): add jump to bottom`, `fix(tasks): retry failed review`. Use the
-  imperative mood, lowercase summary, no trailing period; body optional.
-- Commits must be made **on the task's own branch** in its worktree. Never push,
-  merge, rebase onto, or switch branches; dani never merges for you — the user
-  reviews and merges.
