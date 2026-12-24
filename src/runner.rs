@@ -373,7 +373,7 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     main.path = crate::display_path(&cwd);
 
     let (defs, _problems) = agents::load(&cwd, provider);
-    let mut board = Board::new(defs, saved_config.max_agents.unwrap_or(4), saved_config.worktree_home());
+    let mut board = Board::new(defs, saved_config.worktree_home());
     if let Some(state) = load_state(state_dir) {
         board.apply_state(state);
     }
@@ -702,7 +702,7 @@ mod tests {
 
     fn board_for(dir: &Path) -> Board {
         let (defs, _) = agents::load(dir, ProviderId::Claude);
-        let mut board = Board::new(defs, 4, dir.join("trees"));
+        let mut board = Board::new(defs, dir.join("trees"));
         board.ready = |_| true;
         board
     }

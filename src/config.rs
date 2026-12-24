@@ -12,8 +12,6 @@ pub struct Config {
     pub theme: Option<String>,
     /// Folder for the git worktrees of agents; `~/dev/worktrees` by default.
     pub worktrees: Option<String>,
-    /// Most agents working at once; 4 by default.
-    pub max_agents: Option<usize>,
 }
 
 impl Config {

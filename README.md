@@ -187,11 +187,13 @@ chatting. It works the same with every provider. Just ask:
 Fix these four bugs. Use a coder, and have a reviewer check each fix.
 ```
 
-Each task passes through its agents in order. An agent works on one task at a
-time and takes the next as soon as it hands one over, so the coder starts on the
-second bug while the reviewer checks the first. A rejected task goes back to the
-coder ahead of new work; after two rounds it is marked "needs you". When a task
-ends, the main agent is told and lets you know.
+Each task passes through its agents in order. Coders and reviewers run in
+parallel per provider: up to five code and five review agents on OpenCode Go,
+three and three on Antigravity, and one and one on Claude. The coder can start
+on the second bug while a reviewer checks the first. Other agents run one task
+at a time and take the next as soon as they hand one over. A rejected task goes
+back to the coder ahead of new work; after two rounds it is marked "needs you".
+When a task ends, the main agent is told and lets you know.
 
 | Agent | Work | Tools | Own branch |
 | --- | --- | --- | --- |
@@ -222,8 +224,10 @@ own start on the one the main chat uses.
 - Ask for finished tasks to be deleted to clear them from the panel. Their
   branches stay, and so does a worktree with uncommitted changes; a clean one is
   removed. A task that another has yet to build on is kept.
-- Up to four agents work at once. Tasks are not kept after quitting, so `/quit`
-  asks a second time while some are unfinished.
+- Up to 18 agents work at once: five code and five review agents on OpenCode Go,
+  three and three on Antigravity, and one and one on Claude. Other agents work on
+  one task at a time. Tasks are not kept after quitting, so `/quit` asks a second
+  time while some are unfinished.
 
 ### Task panel
 
@@ -309,7 +313,6 @@ provider = "claude"
 model = "claude-sonnet-5-6"
 theme = "dark"
 worktrees = "~/dev/worktrees" # where agents get their git worktrees
-max_agents = 4                 # most agents working at once
 ```
 
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
