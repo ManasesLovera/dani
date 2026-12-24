@@ -142,6 +142,20 @@ impl Workspace {
         }
     }
 
+    /// Takes away the worktree but not its branch, or says why it has to stay.
+    pub fn remove(&self, dir: &Path) -> Result<(), String> {
+        if !self.root.exists() {
+            return Ok(());
+        }
+        // Commits outside any branch would be lost with the worktree.
+        git(&self.root, &["symbolic-ref", "--quiet", "HEAD"]).map_err(|_| "it is not on a branch")?;
+        // git checks this too, but the user's config can hide untracked files from it.
+        if !git(&self.root, &["status", "--porcelain", "--untracked-files=normal"])?.trim().is_empty() {
+            return Err("it has uncommitted changes".to_string());
+        }
+        git(dir, &["worktree", "remove", &self.root.to_string_lossy()]).map(drop)
+    }
+
     /// Commits what the agent left uncommitted, so later work can build on the
     /// branch, and collects everything the branch changed.
     pub fn settle(&self, id: usize) -> Changes {
@@ -226,6 +240,32 @@ pub mod tests {
         assert_eq!(std::fs::read_to_string(second.cwd.join("sub/a.txt")).unwrap(), "two\n");
         second.discard(&project);
         assert!(!second.root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worktree_is_removed_only_when_nothing_is_lost() {
+        let dir = repo("remove");
+        let project = dir.join("project");
+        let space = create(&project, &dir.join("trees"), "Fix it", None).unwrap();
+
+        // Even when git is told not to mention untracked files.
+        git(&project, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+        std::fs::write(space.root.join("new.txt"), "new\n").unwrap();
+        assert!(space.remove(&project).unwrap_err().contains("uncommitted"));
+        assert!(space.root.join("new.txt").exists());
+
+        git(&space.root, &["add", "-A"]).unwrap();
+        git(&space.root, &["commit", "-qm", "feat: new"]).unwrap();
+        git(&space.root, &["checkout", "-q", "--detach"]).unwrap();
+        assert!(space.remove(&project).unwrap_err().contains("not on a branch"));
+
+        git(&space.root, &["checkout", "-q", &space.branch]).unwrap();
+        space.remove(&project).unwrap();
+        assert!(!space.root.exists());
+        assert_eq!(git(&project, &["show", "fix/it:new.txt"]).unwrap(), "new\n");
+        // Gone already, which is fine.
+        space.remove(&project).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
