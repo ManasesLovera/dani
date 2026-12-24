@@ -495,6 +495,73 @@ pub fn models_matching(id: &str) -> impl Iterator<Item = &'static ModelInfo> {
     MODELS.iter().filter(move |model| model.id == id)
 }
 
+/// Finds the model a person or another model means: `glm-5.4`,
+/// `opencode/deepseek`, `opus 5.6`, or just a provider for its default model.
+/// The `main` provider wins when several offer a match.
+pub fn resolve(query: &str, main: ProviderId) -> Result<&'static ModelInfo, String> {
+    let query = query.trim().to_lowercase();
+    if let Some(provider) = ProviderId::from_slug(&query) {
+        return Ok(default_model(provider));
+    }
+    let plain = |text: &str| -> String {
+        text.to_lowercase().chars().filter(|ch| ch.is_alphanumeric()).collect()
+    };
+    let matching = |wanted: &str, provider: Option<ProviderId>| -> Vec<&'static ModelInfo> {
+        let words: Vec<String> =
+            wanted.split_whitespace().map(plain).filter(|word| !word.is_empty()).collect();
+        MODELS
+            .iter()
+            .filter(|model| provider.is_none_or(|provider| model.provider == provider))
+            .filter(|model| {
+                let (id, name) = (plain(model.id), plain(model.name));
+                !words.is_empty() && words.iter().all(|word| id.contains(word) || name.contains(word))
+            })
+            .collect()
+    };
+    let scoped = query
+        .split_once(['/', ':', ' '])
+        .and_then(|(provider, rest)| Some((ProviderId::from_slug(provider)?, rest.trim())));
+    let (provider, wanted) = match scoped {
+        Some((provider, "" | "default")) => return Ok(default_model(provider)),
+        Some((provider, rest)) => (Some(provider), rest),
+        None => (None, query.as_str()),
+    };
+
+    let mut found = matching(wanted, provider);
+    if found.is_empty() {
+        // "claude opus 5.5" may be a model name rather than a provider.
+        found = matching(&query, None);
+    }
+    let exact = |model: &&&ModelInfo| plain(model.id) == plain(wanted) || plain(model.name) == plain(wanted);
+    if let Some(model) = found.iter().find(exact) {
+        return Ok(model);
+    }
+    let own: Vec<_> = found.iter().filter(|model| model.provider == main).collect();
+    match (found.as_slice(), own.as_slice()) {
+        ([only], _) => Ok(only),
+        (_, [only]) => Ok(only),
+        ([], _) => Err(format!("there is no model {query:?}; available: {}", list(|_| true))),
+        (several, _) => {
+            let ids: Vec<String> =
+                several.iter().map(|model| format!("{}/{}", model.provider.slug(), model.id)).collect();
+            Err(format!("{query:?} fits several models, pick one: {}", ids.join(", ")))
+        }
+    }
+}
+
+/// Model ids by provider, on one line.
+pub fn list(wanted: impl Fn(ProviderId) -> bool) -> String {
+    let groups: Vec<String> = ProviderId::ALL
+        .into_iter()
+        .filter(|provider| wanted(*provider))
+        .map(|provider| {
+            let ids: Vec<&str> = models_for(provider).map(|model| model.id).collect();
+            format!("{}: {}", provider.slug(), ids.join(", "))
+        })
+        .collect();
+    groups.join("; ")
+}
+
 pub fn search_models(provider: ProviderId, query: &str) -> Vec<&'static ModelInfo> {
     let query = query.trim().to_lowercase();
 
@@ -537,6 +604,27 @@ mod tests {
         }
         for (id, _) in PRICING {
             assert!(find_model(ProviderId::OpencodeGo, id).is_some(), "no model: {id}");
+        }
+    }
+
+    #[test]
+    fn models_are_found_by_how_people_call_them() {
+        let id = |query: &str| resolve(query, ProviderId::Claude).map(|model| (model.provider, model.id));
+        for query in ["opencode/deepseek", "opencode-go/deepseek-v4.1-flash", "DeepSeek", "opencode deepseek", "go"] {
+            assert_eq!(id(query), Ok((ProviderId::OpencodeGo, "deepseek-v4.1-flash")), "{query}");
+        }
+        // Exact ids win over longer ones that contain them.
+        assert_eq!(id("glm-5.3"), Ok((ProviderId::OpencodeGo, "glm-5.3")));
+        // The main provider wins, unless another one is named.
+        assert_eq!(id("opus"), Ok((ProviderId::Claude, "claude-opus-5-6")));
+        assert_eq!(id("antigravity/opus"), Ok((ProviderId::Antigravity, "claude-opus-5-5")));
+        assert_eq!(id("claude opus 5.5"), Ok((ProviderId::Antigravity, "claude-opus-5-5")));
+        assert!(id("qwen").unwrap_err().contains("opencode-go/qwen4-max"));
+        assert!(id("nope").unwrap_err().contains("claude-haiku-5-5"));
+        for model in MODELS {
+            let query = format!("{}/{}", model.provider.slug(), model.id);
+            assert_eq!(id(&query), Ok((model.provider, model.id)));
+            assert_eq!(id(model.id), Ok((model.provider, model.id)));
         }
     }
 

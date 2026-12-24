@@ -1,0 +1,908 @@
+//! One chat with a model: its history, the reply being streamed and the tools
+//! it runs. The main chat and every agent each have their own.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::thread;
+use std::time::Instant;
+
+use crate::agents::AgentRole;
+use crate::app::{ChatMessage, ClaudeSession, Role, timestamp};
+use crate::catalog::ProviderId;
+use crate::images::ImageAttachment;
+use crate::llm::{
+    self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, NativeReply, TurnRole,
+};
+use crate::question;
+use crate::tools::{self, ToolCall};
+
+/// Tools as explained to the CLI providers, which lack native function calling.
+const TOOL_DOCS: [(&str, &str); 14] = [
+    ("bash", "{\"command\": string} run a shell command"),
+    ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
+    ("write_file", "{\"path\": string, \"content\": string} write a file"),
+    ("edit_file", "{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool} replace text in a file (old_string must be unique unless replace_all is true)"),
+    ("search_web", "{\"query\": string, \"num_results\": number} search the web with Exa (works without a key)"),
+    ("fetch_web", "{\"url\": string} fetch a web page and return it as markdown"),
+    ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
+    ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
+    ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; you get a notice when it ends"),
+    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
+    ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string} send a message about a task; one that has ended starts again with it"),
+    ("list_tasks", "{} show every task and its status"),
+    ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
+];
+
+/// Answers a request with events. Tests replace it with a script.
+pub type Backend = Arc<dyn Fn(ChatRequest, Sender<LlmEvent>, Arc<AtomicBool>) + Send + Sync>;
+
+pub struct Conversation {
+    pub messages: Vec<ChatMessage>,
+    pub provider: ProviderId,
+    pub model: &'static str,
+    pub effort: &'static str,
+    pub mode_index: [usize; 3],
+    /// Where its tools and CLIs run.
+    pub cwd: PathBuf,
+    /// `cwd` as shown to people and models.
+    pub path: String,
+    pub scroll: u16,
+    pub streaming: bool,
+    pub stream_rx: Option<Receiver<LlmEvent>>,
+    pub stream_cancel: Option<Arc<AtomicBool>>,
+    pub pending_tool: Option<ToolCall>,
+    /// The Claude approval sheet has "No" highlighted instead of "Yes".
+    pub deny_selected: bool,
+    /// Questions from the model that the user is answering.
+    pub question: Option<question::Prompt>,
+    /// When the current turn's prompt was sent.
+    pub turn_started: Option<Instant>,
+    /// Tokens generated this turn, as reported by the provider.
+    turn_tokens: u64,
+    /// The provider already reported the tokens of the current reply.
+    reply_counted: bool,
+    /// Calls from the current reply still waiting their turn, in order.
+    pub tool_queue: VecDeque<tools::Block>,
+    pub running_tool: Option<ToolCall>,
+    pub tool_rx: Option<Receiver<String>>,
+    tool_cancel: Option<Arc<AtomicBool>>,
+    pub context_used_pct: Option<f32>,
+    pub context_tokens: Option<u64>,
+    /// USD spent in this session, accumulated across turns.
+    pub session_cost_usd: f64,
+    pub five_hour_used_pct: Option<f32>,
+    pub five_hour_resets_at: Option<u64>,
+    pub seven_day_used_pct: Option<f32>,
+    pub claude_session: Option<ClaudeSession>,
+    /// Sent to OpenCode Go with every request of this chat.
+    opencode_session: String,
+    claude_inflight: bool,
+    /// The error that ended the latest request, if one did.
+    pub failure: Option<String>,
+    pub backend: Backend,
+    /// Replies in a row that called tools in a format dani cannot run.
+    foreign_calls: u8,
+    /// Set in an agent's chat; None in the one with the user.
+    pub agent: Option<AgentRole>,
+    /// The agents the main chat can start, as told to the model.
+    pub agent_catalog: String,
+    /// The main chat's permission mode, which its agents follow.
+    pub mode_override: Option<&'static str>,
+    /// A call that waits for the task board.
+    pub board_call: Option<ToolCall>,
+}
+
+impl Conversation {
+    pub fn new(provider: ProviderId, model: &'static str, effort: &'static str) -> Self {
+        Self {
+            messages: Vec::new(),
+            provider,
+            model,
+            effort,
+            mode_index: [0; 3],
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            path: "~/".to_string(),
+            scroll: 0,
+            streaming: false,
+            stream_rx: None,
+            stream_cancel: None,
+            pending_tool: None,
+            deny_selected: false,
+            question: None,
+            turn_started: None,
+            turn_tokens: 0,
+            reply_counted: false,
+            tool_queue: VecDeque::new(),
+            running_tool: None,
+            tool_rx: None,
+            tool_cancel: None,
+            context_used_pct: None,
+            context_tokens: None,
+            session_cost_usd: 0.0,
+            five_hour_used_pct: None,
+            five_hour_resets_at: None,
+            seven_day_used_pct: None,
+            claude_session: None,
+            opencode_session: new_opencode_session(),
+            claude_inflight: false,
+            failure: None,
+            backend: Arc::new(llm::run),
+            foreign_calls: 0,
+            agent: None,
+            agent_catalog: String::new(),
+            mode_override: None,
+            board_call: None,
+        }
+    }
+
+    /// Ends whatever is running, including its processes, and drops its result.
+    pub fn stop(&mut self) {
+        for cancel in [self.stream_cancel.take(), self.tool_cancel.take()].into_iter().flatten() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.stream_rx = None;
+        self.streaming = false;
+        self.tool_rx = None;
+        self.running_tool = None;
+        self.pending_tool = None;
+        self.question = None;
+        self.board_call = None;
+        self.tool_queue.clear();
+        if std::mem::take(&mut self.claude_inflight) {
+            self.claude_session = None;
+        }
+    }
+
+    /// Forgets the whole chat but keeps its settings.
+    pub fn reset(&mut self) {
+        self.stop();
+        self.claude_session = None;
+        self.opencode_session = new_opencode_session();
+        self.messages.clear();
+        self.scroll = 0;
+        self.context_used_pct = None;
+        self.context_tokens = None;
+        self.session_cost_usd = 0.0;
+    }
+
+    /// Tokens generated this turn; the reply still streaming is estimated.
+    pub fn output_tokens(&self) -> u64 {
+        let live = self
+            .messages
+            .last()
+            .filter(|_| self.streaming && !self.reply_counted)
+            .map_or(0, |message| message.text.len() as u64 / 4);
+        self.turn_tokens + live
+    }
+
+    pub fn mode(&self) -> &'static str {
+        if let Some(mode) = self.mode_override {
+            return mode;
+        }
+        let modes = self.provider.modes();
+        modes[self.mode_index[self.provider.index()] % modes.len()]
+    }
+
+    pub fn send_prompt(&mut self, text: String, images: Vec<ImageAttachment>, at: String) {
+        self.messages.push(ChatMessage {
+            role: Role::User,
+            text,
+            images,
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: Some(at),
+            by: Some(self.model_tag()),
+        });
+
+        self.begin_turn();
+    }
+
+    /// Passes notices about tasks to the model as a turn of their own.
+    pub fn send_notices(&mut self, notices: Vec<String>) {
+        for text in notices {
+            self.messages.push(ChatMessage {
+                role: Role::Notice,
+                text,
+                images: Vec::new(),
+                reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
+                finish_reason: None,
+                at: Some(timestamp()),
+                by: None,
+            });
+        }
+        self.begin_turn();
+    }
+
+    fn begin_turn(&mut self) {
+        self.pending_tool = None;
+        self.question = None;
+        self.board_call = None;
+        self.tool_queue.clear();
+        self.turn_started = Some(Instant::now());
+        self.turn_tokens = 0;
+        self.send_request();
+    }
+
+    pub fn send_request(&mut self) {
+        self.failure = None;
+        let messages = self.chat_history();
+        let claude = if self.provider == ProviderId::Claude {
+            let session = self.claude_session.get_or_insert_with(|| ClaudeSession {
+                id: llm::new_session_id(),
+                started: false,
+                synced: 0,
+                cost_usd: 0.0,
+            });
+            self.claude_inflight = true;
+            Some(ClaudeResume {
+                id: session.id.clone(),
+                resume: session.started,
+                skip: session.synced.min(messages.len()),
+            })
+        } else {
+            None
+        };
+        let request = ChatRequest {
+            provider: self.provider,
+            model: self.model.to_string(),
+            effort: self.effort.to_string(),
+            system: self.system_prompt(),
+            messages,
+            session: self.opencode_session.clone(),
+            tools: self.agent.as_ref().map(|agent| agent.tools.clone()),
+            cwd: self.cwd.clone(),
+            claude,
+        };
+
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        self.stream_rx = Some(rx);
+        self.stream_cancel = Some(cancel);
+        self.streaming = true;
+        self.reply_counted = false;
+        self.messages.push(ChatMessage {
+            role: Role::Assistant,
+            text: String::new(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: self.provider == ProviderId::OpencodeGo,
+            finish_reason: None,
+            at: None,
+            by: Some(self.model_tag()),
+        });
+
+        let backend = self.backend.clone();
+        thread::spawn(move || backend(request, tx, worker_cancel));
+    }
+
+    /// True while a response is streaming or a tool is executing.
+    pub fn busy(&self) -> bool {
+        self.streaming || self.running_tool.is_some()
+    }
+
+    /// The current turn is still going, or waits for the user.
+    pub fn awaiting(&self) -> bool {
+        self.busy()
+            || self.pending_tool.is_some()
+            || self.question.is_some()
+            || self.board_call.is_some()
+    }
+
+    pub fn interrupt(&mut self) {
+        if self.running_tool.take().is_some() {
+            if let Some(cancel) = self.tool_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.tool_rx = None;
+            self.tool_queue.clear();
+            self.push_tool_result("Interrupted.".to_string());
+            return;
+        }
+
+        if let Some(cancel) = self.stream_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.stream_rx = None;
+        self.streaming = false;
+        if std::mem::take(&mut self.claude_inflight) {
+            self.claude_session = None;
+        }
+
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            if message.text.is_empty() {
+                message.text = "Interrupted.".to_string();
+            } else {
+                message.text.push_str("\n\nInterrupted.");
+            }
+            message.at.get_or_insert_with(timestamp);
+        }
+    }
+
+    pub fn run_tool(&mut self, call: ToolCall) {
+        let (tx, rx) = channel();
+        let worker_call = call.clone();
+        let cwd = self.cwd.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tool_cancel = Some(cancel.clone());
+        self.running_tool = Some(call);
+        self.tool_rx = Some(rx);
+        self.scroll = 0;
+
+        thread::spawn(move || {
+            let _ = tx.send(tools::execute(&worker_call, &cwd, &cancel));
+        });
+    }
+
+    pub fn poll_tool(&mut self) {
+        let Some(rx) = &self.tool_rx else {
+            return;
+        };
+
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => "Tool stopped unexpectedly.".to_string(),
+        };
+
+        self.tool_rx = None;
+        self.tool_cancel = None;
+        self.running_tool = None;
+        self.push_tool_result(result);
+        self.advance_tools();
+    }
+
+    pub fn push_tool_result(&mut self, text: String) {
+        self.messages.push(ChatMessage {
+            role: Role::Tool,
+            text,
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: Some(timestamp()),
+            by: None,
+        });
+    }
+
+    pub fn continue_after_tool(&mut self) {
+        self.scroll = 0;
+        self.send_request();
+    }
+
+    pub fn finish_response(&mut self) {
+        self.finish_assistant();
+
+        let Some(index) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant)
+        else {
+            return;
+        };
+
+        let message = &self.messages[index];
+        let Some(parsed) = message.parsed() else {
+            // Nobody watches an agent, so markup of another tool format would
+            // pass for its report.
+            let foreign = self.agent.is_some() && tools::has_foreign_call(&message.text);
+            self.foreign_calls = if foreign { self.foreign_calls + 1 } else { 0 };
+            if message.broken_call().is_some() || (foreign && self.foreign_calls <= 3) {
+                let problem = match self.provider {
+                    _ if !foreign => tools::UNREADABLE_CALL,
+                    ProviderId::OpencodeGo => tools::FOREIGN_CALL,
+                    _ => tools::FOREIGN_CALL_CLI,
+                };
+                self.push_tool_result(problem.to_string());
+                self.continue_after_tool();
+            }
+            return;
+        };
+
+        self.foreign_calls = 0;
+        self.tool_queue = parsed.calls.into();
+        self.advance_tools();
+    }
+
+    /// Works through the queued calls until one has to run or be approved;
+    /// once none are left, the results go back to the model together.
+    pub fn advance_tools(&mut self) {
+        while let Some(block) = self.tool_queue.pop_front() {
+            let call = match block.call {
+                Ok(call) => call,
+                Err(problem) => {
+                    self.push_tool_result(problem);
+                    continue;
+                }
+            };
+            if let Some(agent) = &self.agent
+                && !agent.tools.contains(&call.name())
+            {
+                self.push_tool_result(format!(
+                    "Tool {} is not available to you. Work without it, and put questions in \
+                     your report.",
+                    call.name()
+                ));
+                continue;
+            }
+            if call.for_board() {
+                self.board_call = Some(call);
+                return;
+            }
+            if let ToolCall::AskUser { questions } = call {
+                self.question = Some(question::Prompt::new(questions));
+                self.scroll = 0;
+                return;
+            }
+            match tools::decision(self.mode(), &call) {
+                tools::ToolDecision::Allow => return self.run_tool(call),
+                tools::ToolDecision::Confirm => {
+                    self.deny_selected = false;
+                    self.pending_tool = Some(call);
+                    return;
+                }
+                tools::ToolDecision::Block => {
+                    let name = call.name();
+                    self.push_tool_result(format!(
+                        "Tool {name} is blocked in {} mode. Do not retry it; answer without it.",
+                        self.mode()
+                    ));
+                }
+            }
+        }
+        self.continue_after_tool();
+    }
+
+    pub fn poll_llm(&mut self) {
+        let Some(rx) = self.stream_rx.take() else {
+            return;
+        };
+
+        let mut keep = true;
+        loop {
+            match rx.try_recv() {
+                Ok(LlmEvent::Delta(text)) => self.append_assistant(&text),
+                Ok(LlmEvent::Reasoning(text)) => self.append_reasoning(&text),
+                Ok(LlmEvent::FinishReason(reason)) => self.set_finish_reason(&reason),
+                Ok(LlmEvent::ToolCall { name, arguments }) => {
+                    self.append_call(&name, &arguments);
+                }
+                Ok(LlmEvent::Usage(usage)) => self.apply_usage_update(usage),
+                Ok(LlmEvent::Error(err)) => {
+                    self.set_assistant_error(&err);
+                    self.failure = Some(err);
+                }
+                Ok(LlmEvent::Done) => {
+                    keep = false;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+
+        if keep {
+            self.stream_rx = Some(rx);
+        } else {
+            self.streaming = false;
+            self.stream_cancel = None;
+            self.settle_claude_session();
+            self.finish_response();
+        }
+    }
+
+    pub fn apply_usage_update(&mut self, usage: llm::UsageUpdate) {
+        if let Some(value) = usage.context_used_pct {
+            self.context_used_pct = Some(value);
+        }
+        if let Some(value) = usage.context_tokens {
+            self.context_tokens = Some(value);
+        }
+        if let Some(value) = usage.output_tokens {
+            self.turn_tokens += value;
+            self.reply_counted = true;
+        }
+        if let Some(value) = usage.cost_usd {
+            self.session_cost_usd += value;
+        }
+        if let Some(total) = usage.claude_total_usd {
+            let before = self
+                .claude_session
+                .as_mut()
+                .map_or(0.0, |session| std::mem::replace(&mut session.cost_usd, total));
+            self.session_cost_usd += (total - before).max(0.0);
+        }
+        if let Some(value) = usage.five_hour_used_pct {
+            self.five_hour_used_pct = Some(value);
+        }
+        if let Some(value) = usage.five_hour_resets_at {
+            self.five_hour_resets_at = Some(value);
+        }
+        if let Some(value) = usage.seven_day_used_pct {
+            self.seven_day_used_pct = Some(value);
+        }
+    }
+
+    /// Records what the Claude session now holds after a Claude request ends.
+    /// A failed call may leave the session half-written, so it is dropped and
+    /// the next Claude call starts a fresh one from the full history.
+    pub fn settle_claude_session(&mut self) {
+        if !std::mem::take(&mut self.claude_inflight) {
+            return;
+        }
+        if self.failure.is_some() {
+            self.claude_session = None;
+            return;
+        }
+        let synced = self.chat_history().len();
+        if let Some(session) = &mut self.claude_session {
+            session.started = true;
+            session.synced = synced;
+        }
+    }
+
+    pub fn chat_history(&self) -> Vec<ChatTurn> {
+        let mut turns = Vec::new();
+        // Calls of the latest reply that have no result yet, with the model
+        // that made each call.
+        let mut open: VecDeque<(String, Option<String>)> = VecDeque::new();
+
+        for (index, message) in self.messages.iter().enumerate() {
+            match message.role {
+                Role::User => {
+                    close_calls(&mut turns, &mut open);
+                    turns.push(ChatTurn {
+                        role: TurnRole::User,
+                        text: message.text.clone(),
+                        images: message.images.clone(),
+                        reasoning: String::new(),
+                        native: None,
+                        tool_call_id: None,
+                        at: message.at.clone(),
+                        by: message.by.clone(),
+                    });
+                }
+                Role::Assistant if !message.text.is_empty() || !message.calls.is_empty() => {
+                    close_calls(&mut turns, &mut open);
+                    let native = message.parsed().map(|parsed| NativeReply {
+                        prose: parsed.text,
+                        calls: parsed
+                            .calls
+                            .into_iter()
+                            .enumerate()
+                            .map(|(nth, block)| NativeCall {
+                                id: format!("call_{index}_{nth}"),
+                                name: block.name,
+                                arguments: block.args.to_string(),
+                            })
+                            .collect(),
+                    });
+                    if let Some(reply) = &native {
+                        open.extend(
+                            reply
+                                .calls
+                                .iter()
+                                .map(|call| (call.id.clone(), message.by.clone())),
+                        );
+                    }
+                    // The CLI providers read calls from the text itself.
+                    let mut text = message.text.clone();
+                    for block in &message.calls {
+                        text.push('\n');
+                        text.push_str(&tools::canonical_block(&block.name, &block.args));
+                    }
+                    turns.push(ChatTurn {
+                        role: TurnRole::Assistant,
+                        text,
+                        images: Vec::new(),
+                        reasoning: message.reasoning.clone(),
+                        native,
+                        tool_call_id: None,
+                        at: message.at.clone(),
+                        by: message.by.clone(),
+                    });
+                }
+                Role::Notice => {
+                    close_calls(&mut turns, &mut open);
+                    turns.push(ChatTurn {
+                        role: TurnRole::User,
+                        text: format!(
+                            "[dani notice · {} · not typed by the user]\n{}\n\nTell the user in a \
+                             few words how it went. Do not redo or check the work unless asked.",
+                            message.at.as_deref().unwrap_or_default(),
+                            message.text
+                        ),
+                        images: Vec::new(),
+                        reasoning: String::new(),
+                        native: None,
+                        tool_call_id: None,
+                        at: None,
+                        by: None,
+                    });
+                }
+                Role::Tool => {
+                    let (id, by) = open
+                        .pop_front()
+                        .map_or((None, None), |(id, by)| (Some(id), by));
+                    turns.push(tool_turn(
+                        &message.text,
+                        id,
+                        by,
+                        message.at.clone(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        turns
+    }
+
+    /// The provider and model that tag messages, e.g. "Claude (claude-sonnet-5-6)".
+    pub fn model_tag(&self) -> String {
+        format!("{} ({})", self.provider.label(), self.model)
+    }
+
+    pub fn system_prompt(&self) -> String {
+        let who = match &self.agent {
+            Some(agent) => format!(
+                "You are {}, an agent of dani, a coding assistant running in a terminal.",
+                agent.name
+            ),
+            None => "You are dani, a concise coding assistant running in a terminal.".to_string(),
+        };
+        let intro = format!(
+            "{who}\n\
+             Working directory: {}\n\
+             The latest message was sent to you, model {} via {}. If asked what model \
+             you are, answer with that.\n\
+             You can use tools to inspect and modify this computer.\n",
+            self.path,
+            self.model,
+            self.provider.label(),
+        );
+        // Keep this prompt identical between requests: anything that changes, such
+        // as a clock, stops providers from reusing their prompt cache.
+        let harness = "Harness: the user can switch provider (Ctrl+O: OpenCode Go, Claude, \
+             Antigravity), model (/model), permission mode (Shift+Tab) and effort (/effort) \
+             at any time, attach images (Ctrl+V, drag-and-drop, /attach), queue messages \
+             while you work, interrupt (Esc) and /clear. You have no MCP servers or \
+             memory across sessions.\n";
+        let agents = format!(
+            "You can hand work to agents that run in the background while you talk to the \
+             user: spawn_agent for one piece of work, create_tasks for several tasks or \
+             ones that pass from agent to agent. Use them when the user asks for agents or \
+             parallel work. {}\n",
+            self.agent_catalog
+        );
+        let tags = "Messages carry internal [tags]: user turns name the model they were sent to \
+             and when; assistant turns the model that wrote them; tool results the model \
+             that called. Trust them to say which model handled each message. Do not \
+             mention tags unless asked. The newest tag is about the current time.\n";
+        let context = match &self.agent {
+            Some(agent) => format!(
+                "The main agent gave you a task and reads your last message as your report, so \
+                 end with what it needs to know. Nobody can answer questions while you work: \
+                 pick the sensible option and mention it in the report. Stay in the working \
+                 directory.\n{}\n{tags}",
+                agent.prompt
+            ),
+            None => format!("{harness}{agents}{tags}"),
+        };
+        if self.agent.is_some() {
+            return self.with_tools(
+                &format!("{intro}{context}"),
+                "Do exactly what the task asks and nothing more. Keep the report brief.",
+            );
+        }
+        let outro = format!(
+            "Stay strictly within the user's request: do exactly what was asked and \
+             nothing more. Reading, listing and searching are always fine, including \
+             read-only shell commands. Do not run builds, tests or commands that change \
+             anything, or reformat code, unless asked to.\n\
+             When asked for a change, gather only the context it needs and then make it \
+             with edit_file or write_file. Do not re-read what you already have or \
+             reopen decisions you already made. If a small detail is unclear, pick the \
+             sensible option and mention it at the end. Use ask_user only when a decision \
+             is the user's to make and you cannot go on without it.\n\
+             Current permission mode is {}. Respect it and keep answers brief.",
+            self.mode()
+        );
+
+        self.with_tools(&format!("{intro}{context}"), &outro)
+    }
+
+    /// Adds how to call tools to a system prompt.
+    fn with_tools(&self, intro: &str, outro: &str) -> String {
+        // OpenCode Go gets native function calling (see llm::opencode_go), so
+        // the model needs no home-made protocol. The CLI providers do.
+        if self.provider == ProviderId::OpencodeGo {
+            return format!(
+                "{intro}Call independent tools together, such as several file reads. \
+                 Wait for the result when a call depends on it.\n{outro}"
+            );
+        }
+
+        let tools: Vec<String> = TOOL_DOCS
+            .iter()
+            .filter(|(name, _)| self.agent.as_ref().is_none_or(|agent| agent.tools.contains(name)))
+            .map(|(name, usage)| format!("- {name}: {usage}"))
+            .collect();
+        let tools = tools.join("\n");
+        format!(
+            "{intro}\
+             To call tools, end your reply with one block per call and nothing after them. \
+             Put independent calls together, such as several file reads, and wait for \
+             the results when a call depends on them. Each block looks like this:\n\
+             <tool_call>\n\
+             {{\"name\": \"bash\", \"arguments\": {{\"command\": \"ls -la\"}}}}\n\
+             </tool_call>\n\
+             Available tools:\n\
+             {tools}\n\
+             After your tools run you receive one \"Tool result:\" message per call, \
+             in order, and should continue.\n{outro}"
+        )
+    }
+
+    pub fn append_assistant(&mut self, text: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            message.text.push_str(text);
+        }
+    }
+
+    pub fn append_call(&mut self, name: &str, arguments: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            // The finish reason always arrives before the calls.
+            let cut_off = message.finish_reason.as_deref() == Some("length");
+            message
+                .calls
+                .push(tools::Block::native(name, arguments, cut_off));
+        }
+    }
+
+    pub fn append_reasoning(&mut self, text: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            message.reasoning.push_str(text);
+        }
+    }
+
+    pub fn set_finish_reason(&mut self, reason: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            message.finish_reason = Some(reason.to_string());
+        }
+    }
+
+    pub fn set_assistant_error(&mut self, error: &str) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            if message.text.is_empty() {
+                message.text = format!("Error: {error}");
+            } else {
+                message.text.push_str(&format!("\n\nError: {error}"));
+            }
+        }
+    }
+
+    pub fn finish_assistant(&mut self) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+        {
+            message.at.get_or_insert_with(timestamp);
+            if message.text.is_empty() && message.calls.is_empty() {
+                let thought = !message.reasoning.trim().is_empty();
+                message.text = match (message.finish_reason.as_deref(), thought) {
+                    (Some("length"), true) => {
+                        "The model hit the output token limit while reasoning and did not produce an answer."
+                            .to_string()
+                    }
+                    (Some("length"), false) => {
+                        "The model hit the output token limit and did not produce an answer."
+                            .to_string()
+                    }
+                    (Some(reason), true) => format!(
+                        "The model stopped after reasoning without producing an answer (finish_reason: {reason})."
+                    ),
+                    (Some(reason), false) => {
+                        format!("No response text was returned (finish_reason: {reason}).")
+                    }
+                    (None, true) => {
+                        "The model returned reasoning but no response text.".to_string()
+                    }
+                    (None, false) => "No response text was returned.".to_string(),
+                };
+            }
+        }
+    }
+
+    pub fn system(&mut self, text: String) {
+        self.messages.push(ChatMessage {
+            role: Role::System,
+            text,
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+        });
+    }
+}
+
+fn tool_turn(
+    result: &str,
+    id: Option<String>,
+    by: Option<String>,
+    at: Option<String>,
+) -> ChatTurn {
+    ChatTurn {
+        role: TurnRole::User,
+        text: format!("Tool result:\n{result}"),
+        images: Vec::new(),
+        reasoning: String::new(),
+        native: None,
+        tool_call_id: id,
+        at,
+        by,
+    }
+}
+
+/// Native function calling rejects a history with unanswered calls, which an
+/// interrupted reply or batch leaves behind.
+fn close_calls(
+    turns: &mut Vec<ChatTurn>,
+    open: &mut VecDeque<(String, Option<String>)>,
+) {
+    while let Some((id, by)) = open.pop_front() {
+        turns.push(tool_turn("Not run.", Some(id), by, None));
+    }
+}
+
+fn new_opencode_session() -> String {
+    format!("dani-{}", llm::new_session_id())
+}

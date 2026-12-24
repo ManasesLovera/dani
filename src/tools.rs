@@ -2,12 +2,14 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use regex::Regex;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
+use crate::process;
 use crate::question::{self, Question};
 
 const MAX_OUTPUT: usize = 20_000;
@@ -48,6 +50,30 @@ pub enum ToolCall {
     },
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
+    // The task board carries out the ones below.
+    SpawnAgent {
+        agent: String,
+        title: String,
+        prompt: String,
+        /// None uses the model of the agent, or else of the main chat.
+        model: Option<String>,
+    },
+    CreateTasks { tasks: Vec<TaskSpec> },
+    MessageAgent { task: usize, agent: Option<String>, message: String },
+    ListTasks,
+    StopTask { task: usize },
+}
+
+/// A task as the main agent asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSpec {
+    pub title: String,
+    pub prompt: String,
+    /// The agents that work on it, in order, such as `coder`, `coder#2` or
+    /// `coder@model`.
+    pub steps: Vec<String>,
+    /// Title or number of a task that has to finish first.
+    pub after: Option<String>,
 }
 
 impl ToolCall {
@@ -62,7 +88,24 @@ impl ToolCall {
             ToolCall::Glob { .. } => "glob",
             ToolCall::Grep { .. } => "grep",
             ToolCall::AskUser { .. } => "ask_user",
+            ToolCall::SpawnAgent { .. } => "spawn_agent",
+            ToolCall::CreateTasks { .. } => "create_tasks",
+            ToolCall::MessageAgent { .. } => "message_agent",
+            ToolCall::ListTasks => "list_tasks",
+            ToolCall::StopTask { .. } => "stop_task",
         }
+    }
+
+    /// Handled by the task board instead of `execute`.
+    pub fn for_board(&self) -> bool {
+        matches!(
+            self,
+            ToolCall::SpawnAgent { .. }
+                | ToolCall::CreateTasks { .. }
+                | ToolCall::MessageAgent { .. }
+                | ToolCall::ListTasks
+                | ToolCall::StopTask { .. }
+        )
     }
 
     pub fn summary(&self) -> String {
@@ -124,6 +167,19 @@ impl ToolCall {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
             }
+            ToolCall::SpawnAgent { agent, title, model, .. } => {
+                let model = model.as_ref().map(|model| format!(", {model}")).unwrap_or_default();
+                format!("spawn_agent: {title} ({agent}{model})")
+            }
+            ToolCall::CreateTasks { tasks } => {
+                let titles: Vec<&str> = tasks.iter().map(|task| task.title.as_str()).collect();
+                format!("create_tasks: {}", titles.join(", "))
+            }
+            ToolCall::MessageAgent { task, message, .. } => {
+                format!("message_agent: task {task}: {}", brief(message))
+            }
+            ToolCall::ListTasks => "list_tasks".to_string(),
+            ToolCall::StopTask { task } => format!("stop_task: {task}"),
         }
     }
 }
@@ -143,7 +199,8 @@ pub fn decision(mode: &str, call: &ToolCall) -> ToolDecision {
 
     match mode {
         "plan" if writes => ToolDecision::Block,
-        "manual" if writes => ToolDecision::Confirm,
+        // "ask" is the same mode under OpenCode Go's and Antigravity's name.
+        "manual" | "ask" if writes => ToolDecision::Confirm,
         "acceptEdits" if matches!(call, ToolCall::Bash { .. }) => ToolDecision::Confirm,
         _ => ToolDecision::Allow,
     }
@@ -203,9 +260,15 @@ impl Block {
 pub const UNREADABLE_CALL: &str = "The tool call was not run: its block is incomplete or not \
     valid JSON. Send one complete block per call; if it was very long, split it into smaller calls.";
 
+pub const FOREIGN_CALL: &str = "Nothing was run: the calls were written as text. Use function calling.";
+
+pub const FOREIGN_CALL_CLI: &str = "Nothing was run: `<invoke>` markup does not work here. End \
+    your reply with one block per call, exactly like this:\n<tool_call>\n{\"name\": \"bash\", \
+    \"arguments\": {\"command\": \"ls\"}}\n</tool_call>";
+
 /// Explains why `build_call` rejected a call.
 fn describe_bad_call(name: &str, args: &Value) -> String {
-    let schemas = schemas();
+    let schemas = all_schemas();
     let tools = schemas.as_array().map(Vec::as_slice).unwrap_or_default();
     let named = |tool: &&Value| tool.pointer("/function/name").and_then(Value::as_str) == Some(name);
     let list = |values: Vec<&str>| values.join(", ");
@@ -277,6 +340,11 @@ pub fn call_marker(text: &str) -> Option<usize> {
 /// True when a reply holds DeepSeek's markup, which is never ordinary prose.
 pub fn has_dsml_marker(text: &str) -> bool {
     DSML_OPEN.is_match(text)
+}
+
+/// Tool calls in the markup some models fall back to, on lines of their own.
+pub fn has_foreign_call(text: &str) -> bool {
+    text.lines().any(|line| line.trim_start().starts_with("<invoke name="))
 }
 
 /// Canonical text form of a call, as stored in the assistant message.
@@ -466,13 +534,62 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
         "ask_user" | "question" => ToolCall::AskUser {
             questions: question::from_args(args)?,
         },
+        "spawn_agent" => ToolCall::SpawnAgent {
+            agent: opt_str(args, "agent").unwrap_or_else(|| "general".to_string()),
+            title: line(args, "title")?,
+            prompt: opt_str(args, "prompt")?,
+            model: line(args, "model"),
+        },
+        "create_tasks" => ToolCall::CreateTasks {
+            tasks: args
+                .get("tasks")?
+                .as_array()?
+                .iter()
+                .map(|task| {
+                    Some(TaskSpec {
+                        title: line(task, "title")?,
+                        prompt: opt_str(task, "prompt")?,
+                        steps: task
+                            .get("steps")?
+                            .as_array()?
+                            .iter()
+                            .map(|step| step.as_str().map(|step| step.trim().to_string()))
+                            .collect::<Option<_>>()?,
+                        after: match task.get("after") {
+                            Some(Value::Number(id)) => Some(id.to_string()),
+                            _ => line(task, "after"),
+                        },
+                    })
+                })
+                .collect::<Option<_>>()?,
+        },
+        "message_agent" => ToolCall::MessageAgent {
+            task: opt_usize(args, "task")?,
+            agent: opt_str(args, "agent"),
+            message: opt_str(args, "message")?,
+        },
+        "list_tasks" => ToolCall::ListTasks,
+        "stop_task" => ToolCall::StopTask { task: opt_usize(args, "task")? },
         _ => return None,
     };
     Some(call)
 }
 
-/// JSON schemas for native (OpenAI-style) function calling.
-pub fn schemas() -> Value {
+/// JSON schemas for native (OpenAI-style) function calling. `only` limits them
+/// to what an agent may use.
+pub fn schemas(only: Option<&[&str]>) -> Value {
+    let mut all = all_schemas();
+    if let (Some(only), Some(list)) = (only, all.as_array_mut()) {
+        list.retain(|tool| {
+            tool.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| only.contains(&name))
+        });
+    }
+    all
+}
+
+fn all_schemas() -> Value {
     fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
         json!({
             "type": "function",
@@ -563,37 +680,70 @@ pub fn schemas() -> Value {
                 },
             }),
             &["questions"]),
+        tool("spawn_agent",
+            "Start an agent in the background on one piece of work. It cannot see this chat, so \
+             the prompt must hold everything it needs. You get a notice when it ends.",
+            json!({
+                "agent": {"type": "string"},
+                "title": {"type": "string", "description": "A few words."},
+                "prompt": {"type": "string"},
+                "model": {"type": "string", "description": "Any listed model, of any provider. Leave out for the default."},
+            }),
+            &["agent", "title", "prompt"]),
+        tool("create_tasks",
+            "Queue several tasks, each passing through one or more agents in order, such as \
+             [\"coder\", \"reviewer\"]. An agent works on one task at a time and takes the next as \
+             soon as it hands one over; `coder#2` is a second coder, and \
+             `coder@deepseek-v4.1-flash` one on that model. A reviewer sends a task \
+             back when it needs changes. You get a notice when each task ends.",
+            json!({
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "A few words."},
+                            "prompt": {"type": "string", "description": "Everything the agents need; they cannot see this chat."},
+                            "steps": {"type": "array", "items": {"type": "string"}, "description": "Agents, in order."},
+                            "after": {"type": "string", "description": "Title or number of a task this one builds on. Leave out when independent."},
+                        },
+                        "required": ["title", "prompt", "steps"],
+                    },
+                },
+            }),
+            &["tasks"]),
+        tool("message_agent",
+            "Send a message about a task. A task that has ended starts again with it.",
+            json!({
+                "task": {"type": "integer"},
+                "agent": {"type": "string", "description": "Which of its agents; by default the one working."},
+                "message": {"type": "string"},
+            }),
+            &["task", "message"]),
+        tool("list_tasks", "Show every task and its status.", json!({}), &[]),
+        tool("stop_task", "Stop a task. Its work so far is kept.",
+            json!({"task": {"type": "integer"}}), &["task"]),
     ])
 }
 
-pub fn execute(call: &ToolCall) -> String {
+/// Runs a call in `cwd`. Setting `cancel` kills a command that is still going.
+pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
     match call {
-        ToolCall::Bash { command } => run_bash(command),
-        ToolCall::ReadFile {
-            path,
-            offset,
-            limit,
-        } => run_read(path, *offset, *limit),
-        ToolCall::WriteFile { path, content } => run_write(path, content),
-        ToolCall::EditFile {
-            path,
-            old_string,
-            new_string,
-            replace_all,
-        } => run_edit(path, old_string, new_string, *replace_all),
-        ToolCall::SearchWeb {
-            query,
-            num_results,
-        } => run_search(query, *num_results),
+        ToolCall::Bash { command } => run_bash(command, cwd, cancel),
+        ToolCall::ReadFile { path, offset, limit } => run_read(cwd, path, *offset, *limit),
+        ToolCall::WriteFile { path, content } => run_write(cwd, path, content),
+        ToolCall::EditFile { path, old_string, new_string, replace_all } => {
+            run_edit(cwd, path, old_string, new_string, *replace_all)
+        }
+        ToolCall::SearchWeb { query, num_results } => run_search(query, *num_results),
         ToolCall::FetchWeb { url } => run_fetch(url),
-        ToolCall::Glob { pattern, path } => run_glob(pattern, path.as_deref()),
-        ToolCall::Grep {
-            pattern,
-            path,
-            glob,
-            ignore_case,
-        } => run_grep(pattern, path.as_deref(), glob.as_deref(), *ignore_case),
+        ToolCall::Glob { pattern, path } => run_glob(cwd, pattern, path.as_deref()),
+        ToolCall::Grep { pattern, path, glob, ignore_case } => {
+            run_grep(cwd, pattern, path.as_deref(), glob.as_deref(), *ignore_case)
+        }
         ToolCall::AskUser { .. } => question::DECLINED.to_string(),
+        _ => format!("{} is not available here.", call.name()),
     }
 }
 
@@ -602,6 +752,12 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// A string argument on one line, for titles.
+fn line(args: &Value, key: &str) -> Option<String> {
+    let text = args.get(key)?.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
 }
 
 /// Some models send numbers as strings.
@@ -618,7 +774,7 @@ const MAX_GREP_MATCHES: usize = 200;
 const MAX_GREP_FILE_BYTES: u64 = 2_000_000;
 
 /// Walks `root` honoring `.gitignore`, optionally restricted by a glob.
-fn walker(root: &str, glob: Option<&str>) -> Result<ignore::Walk, String> {
+fn walker(root: &Path, glob: Option<&str>) -> Result<ignore::Walk, String> {
     let mut builder = ignore::WalkBuilder::new(root);
     if let Some(glob) = glob {
         let mut overrides = ignore::overrides::OverrideBuilder::new(root);
@@ -634,9 +790,15 @@ fn walker(root: &str, glob: Option<&str>) -> Result<ignore::Walk, String> {
     Ok(builder.build())
 }
 
-fn run_glob(pattern: &str, path: Option<&str>) -> String {
+/// Files in the working directory are listed relative to it.
+fn shown_path(cwd: &Path, path: &Path) -> String {
+    let path = path.strip_prefix(cwd).unwrap_or(path);
+    path.strip_prefix(".").unwrap_or(path).display().to_string()
+}
+
+fn run_glob(cwd: &Path, pattern: &str, path: Option<&str>) -> String {
     let root = path.unwrap_or(".");
-    let walk = match walker(root, Some(pattern)) {
+    let walk = match walker(&cwd.join(root), Some(pattern)) {
         Ok(walk) => walk,
         Err(err) => return err,
     };
@@ -651,7 +813,7 @@ fn run_glob(pattern: &str, path: Option<&str>) -> String {
             .ok()
             .and_then(|meta| meta.modified().ok())
             .unwrap_or(std::time::UNIX_EPOCH);
-        files.push((modified, entry.path().display().to_string()));
+        files.push((modified, shown_path(cwd, entry.path())));
     }
 
     if files.is_empty() {
@@ -672,7 +834,13 @@ fn run_glob(pattern: &str, path: Option<&str>) -> String {
     truncate(lines.join("\n"))
 }
 
-fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: bool) -> String {
+fn run_grep(
+    cwd: &Path,
+    pattern: &str,
+    path: Option<&str>,
+    glob: Option<&str>,
+    ignore_case: bool,
+) -> String {
     let regex = match regex::RegexBuilder::new(pattern)
         .case_insensitive(ignore_case)
         .build()
@@ -682,7 +850,7 @@ fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: 
     };
 
     let root = path.unwrap_or(".");
-    let walk = match walker(root, glob) {
+    let walk = match walker(&cwd.join(root), glob) {
         Ok(walk) => walk,
         Err(err) => return err,
     };
@@ -711,7 +879,7 @@ fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: 
                 }
                 matches += 1;
                 let shown: String = line.trim().chars().take(300).collect();
-                lines.push(format!("{}:{}: {shown}", entry.path().display(), index + 1));
+                lines.push(format!("{}:{}: {shown}", shown_path(cwd, entry.path()), index + 1));
             }
         }
     }
@@ -722,22 +890,11 @@ fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: 
     truncate(lines.join("\n"))
 }
 
-fn run_bash(command: &str) -> String {
-    let output = Command::new("timeout")
-        .arg("120")
-        .arg("sh")
-        .arg("-c")
-        .arg(command)
-        .output();
-
-    let output = match output {
+fn run_bash(command: &str, cwd: &Path, cancel: &AtomicBool) -> String {
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(command).current_dir(cwd);
+    let output = match process::output(&mut shell, Duration::from_secs(120), cancel) {
         Ok(output) => output,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            match Command::new("sh").arg("-c").arg(command).output() {
-                Ok(output) => output,
-                Err(err) => return format!("Failed to run command: {err}"),
-            }
-        }
         Err(err) => return format!("Failed to run command: {err}"),
     };
 
@@ -757,15 +914,14 @@ fn run_bash(command: &str) -> String {
         text = "(no output)".to_string();
     }
     let code = output
-        .status
-        .code()
+        .code
         .map(|code| code.to_string())
         .unwrap_or_else(|| "signal".to_string());
     truncate(format!("exit {code}\n{text}"))
 }
 
-fn run_read(path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
-    match fs::read_to_string(path) {
+fn run_read(cwd: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
+    match fs::read_to_string(cwd.join(path)) {
         Ok(text) => page(&text, offset, limit),
         Err(err) => format!("Error reading {path}: {err}"),
     }
@@ -814,25 +970,33 @@ fn page(text: &str, offset: Option<usize>, limit: Option<usize>) -> String {
     out
 }
 
-fn run_write(path: &str, content: &str) -> String {
-    if let Some(parent) = Path::new(path).parent()
+fn run_write(cwd: &Path, path: &str, content: &str) -> String {
+    let file = cwd.join(path);
+    if let Some(parent) = file.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = fs::create_dir_all(parent);
     }
 
-    match fs::write(path, content) {
+    match fs::write(&file, content) {
         Ok(()) => format!("Wrote {} bytes to {path}", content.len()),
         Err(err) => format!("Error writing {path}: {err}"),
     }
 }
 
-fn run_edit(path: &str, old_string: &str, new_string: &str, replace_all: bool) -> String {
+fn run_edit(
+    cwd: &Path,
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> String {
+    let file = cwd.join(path);
     if old_string.is_empty() {
         return "Error: old_string must not be empty.".to_string();
     }
 
-    let content = match fs::read_to_string(path) {
+    let content = match fs::read_to_string(&file) {
         Ok(content) => content,
         Err(err) => return format!("Error reading {path}: {err}"),
     };
@@ -853,7 +1017,7 @@ fn run_edit(path: &str, old_string: &str, new_string: &str, replace_all: bool) -
         content.replacen(old_string, new_string, 1)
     };
 
-    match fs::write(path, &updated) {
+    match fs::write(&file, &updated) {
         Ok(()) => {
             let replaced = if replace_all { matches } else { 1 };
             format!("Replaced {replaced} occurrence(s) in {path}.")
@@ -1281,6 +1445,33 @@ mod tests {
     }
 
     #[test]
+    fn ask_mode_asks_before_changing_anything() {
+        let bash = ToolCall::Bash { command: "ls".into() };
+        let read = ToolCall::ReadFile { path: "a".into(), offset: None, limit: None };
+        assert_eq!(decision("ask", &bash), ToolDecision::Confirm);
+        assert_eq!(decision("ask", &read), ToolDecision::Allow);
+    }
+
+    #[test]
+    fn calls_run_in_the_given_folder() {
+        let dir = std::env::temp_dir().join(format!("dani-cwd-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let run = |call: ToolCall| execute(&call, &dir, &AtomicBool::new(false));
+        run(ToolCall::WriteFile { path: "sub/a.txt".into(), content: "one".into() });
+        assert!(dir.join("sub/a.txt").exists());
+        let edit = ToolCall::EditFile {
+            path: "sub/a.txt".into(),
+            old_string: "one".into(),
+            new_string: "two".into(),
+            replace_all: false,
+        };
+        assert!(run(edit).starts_with("Replaced 1"));
+        assert_eq!(run(ToolCall::Bash { command: "cat sub/a.txt".into() }), "exit 0\ntwo");
+        assert_eq!(run(ToolCall::Glob { pattern: "**/*.txt".into(), path: None }), "sub/a.txt");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn parses_search_call() {
         let text = "<tool_call>\n{\"name\":\"search_web\",\"arguments\":{\"query\":\"rust async\",\"num_results\":3}}\n</tool_call>";
         let parsed = parse(text).expect("parses");
@@ -1334,10 +1525,10 @@ mod tests {
         fs::write(&path, "red red blue").unwrap();
         let path_str = path.to_string_lossy().to_string();
 
-        let non_unique = run_edit(&path_str, "red", "green", false);
+        let non_unique = run_edit(Path::new("/"), &path_str, "red", "green", false);
         assert!(non_unique.contains("matches 2 times"));
 
-        let replaced = run_edit(&path_str, "red", "green", true);
+        let replaced = run_edit(Path::new("/"), &path_str, "red", "green", true);
         assert!(replaced.contains("Replaced 2"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "green green blue");
 
@@ -1377,16 +1568,16 @@ mod tests {
         fs::write(dir.join("c.txt"), "fn gamma\n").unwrap();
         let root = dir.to_string_lossy().to_string();
 
-        let globbed = run_glob("**/*.rs", Some(&root));
+        let globbed = run_glob(Path::new("/"), "**/*.rs", Some(&root));
         assert!(globbed.contains("a.rs") && globbed.contains("b.rs"));
         assert!(!globbed.contains("c.txt"));
 
-        let hits = run_grep("fn beta", Some(&root), Some("*.rs"), true);
+        let hits = run_grep(Path::new("/"), "fn beta", Some(&root), Some("*.rs"), true);
         assert!(hits.contains("b.rs:1:"));
         assert!(!hits.contains("a.rs"));
 
-        assert!(run_grep("nomatch", Some(&root), None, false).starts_with("No matches"));
-        assert!(run_grep("(", Some(&root), None, false).starts_with("Invalid regex"));
+        assert!(run_grep(Path::new("/"), "nomatch", Some(&root), None, false).starts_with("No matches"));
+        assert!(run_grep(Path::new("/"), "(", Some(&root), None, false).starts_with("Invalid regex"));
 
         let _ = fs::remove_dir_all(&dir);
     }

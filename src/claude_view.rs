@@ -128,7 +128,7 @@ pub fn transcript_lines(
     theme: Theme,
     width: u16,
 ) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
-    let mut lines = header(app, theme);
+    let mut lines = if app.agent.is_some() { Vec::new() } else { header(app, theme) };
     let mut links = Vec::new();
     let mut group = Group::default();
     let last = app
@@ -150,6 +150,11 @@ pub fn transcript_lines(
                         Style::default().fg(theme.muted),
                     )));
                 }
+                lines.push(Line::from(""));
+            }
+            Role::Notice => {
+                group.flush(&mut lines, app.tick, theme, width);
+                lines.push(ui::notice_line(&message.text, theme));
                 lines.push(Line::from(""));
             }
             Role::User => {
@@ -248,7 +253,10 @@ fn reply<'a>(
                     question_view::claude_result(view.lines, questions, result, theme, width);
                 }
             }
-            Ok(call) if !matches!(call, ToolCall::WriteFile { .. } | ToolCall::EditFile { .. }) => {
+            Ok(call)
+                if !call.for_board()
+                    && !matches!(call, ToolCall::WriteFile { .. } | ToolCall::EditFile { .. }) =>
+            {
                 view.group.add(call.clone(), state);
             }
             _ => {
@@ -434,6 +442,11 @@ fn tool_call(
     let (name, path) = match &block.call {
         Ok(call @ ToolCall::EditFile { .. }) => ("Update", detail(call)),
         Ok(call @ ToolCall::WriteFile { .. }) => ("Write", detail(call)),
+        Ok(call @ ToolCall::SpawnAgent { .. }) => ("Agent", detail(call)),
+        Ok(call @ ToolCall::CreateTasks { .. }) => ("Tasks", detail(call)),
+        Ok(call @ ToolCall::MessageAgent { .. }) => ("Message", detail(call)),
+        Ok(ToolCall::ListTasks) => ("List tasks", String::new()),
+        Ok(call @ ToolCall::StopTask { .. }) => ("Stop", detail(call)),
         _ => (block.name.as_str(), String::new()),
     };
     let error = match (&state, &block.call) {
@@ -483,6 +496,7 @@ fn tool_call(
             output(lines, &summary, theme.fg, theme, width);
             diff_rows(lines, &diff, DIFF_LINES, theme, width);
         }
+        Ok(call) if call.for_board() => output(lines, result, theme.muted, theme, width),
         _ => {}
     }
 }
@@ -498,7 +512,15 @@ fn detail(call: &ToolCall) -> String {
         ToolCall::FetchWeb { url } => url.clone(),
         ToolCall::Glob { pattern, path } => search_args(pattern, path, &None),
         ToolCall::Grep { pattern, path, glob, .. } => search_args(pattern, path, glob),
-        ToolCall::AskUser { .. } => call.summary(),
+        ToolCall::AskUser { .. } | ToolCall::ListTasks => call.summary(),
+        ToolCall::SpawnAgent { agent, title, model, .. } => {
+            let model = model.as_ref().map(|model| format!(" · {model}")).unwrap_or_default();
+            format!("{title} · {agent}{model}")
+        }
+        ToolCall::CreateTasks { tasks } => {
+            tasks.iter().map(|task| task.title.as_str()).collect::<Vec<_>>().join(", ")
+        }
+        ToolCall::MessageAgent { task, .. } | ToolCall::StopTask { task } => format!("task {task}"),
     }
 }
 
@@ -551,6 +573,7 @@ fn failed(call: &ToolCall, text: &str) -> bool {
                     || (text.starts_with("HTTP ") && text.contains(&format!(" for {url}: ")))
             }
             ToolCall::AskUser { .. } => false,
+            _ => starts(&["Error: "]),
         }
 }
 
@@ -714,7 +737,14 @@ pub fn wrap(text: &str, first: usize, rest: usize, max: usize) -> Vec<String> {
     rows
 }
 
-pub fn draw_tool_prompt(frame: &mut Frame, app: &App, call: &ToolCall, theme: Theme) {
+pub fn draw_tool_prompt(
+    frame: &mut Frame,
+    app: &App,
+    call: &ToolCall,
+    deny_selected: bool,
+    who: Option<String>,
+    theme: Theme,
+) {
     let area = frame.area();
     let width = area.width.saturating_sub(2);
     let fg = Style::default().fg(theme.fg);
@@ -763,18 +793,21 @@ pub fn draw_tool_prompt(frame: &mut Frame, app: &App, call: &ToolCall, theme: Th
         ))
     };
     let mut lines = vec![
-        Line::from(Span::styled(
-            heading,
-            Style::default().fg(theme.quota).add_modifier(Modifier::BOLD),
-        )),
+        Line::from(vec![
+            Span::styled(
+                heading,
+                Style::default().fg(theme.quota).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(who.map(|who| format!("  {who}")).unwrap_or_default(), muted),
+        ]),
         Line::from(""),
     ];
     lines.append(&mut body);
     lines.extend([
         Line::from(""),
         Line::from(Span::styled(question, fg)),
-        option("1. Yes", !app.deny_selected),
-        option("2. No", app.deny_selected),
+        option("1. Yes", !deny_selected),
+        option("2. No", deny_selected),
         Line::from(""),
         Line::from(Span::styled("Esc to cancel", muted)),
     ]);

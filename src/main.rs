@@ -1,19 +1,25 @@
+mod agents;
 mod app;
 mod auth;
 mod catalog;
 mod claude_view;
 mod config;
+mod conversation;
 mod images;
 mod input;
 mod llm;
 mod logo;
 mod markdown;
+mod process;
 mod question;
 mod question_view;
 mod selection;
+mod sidebar;
+mod tasks;
 mod theme;
 mod tools;
 mod ui;
+mod workspace;
 
 use std::io::{self, Stdout, Write, stdout};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -66,7 +72,10 @@ fn main() -> io::Result<()> {
         match std::fs::canonicalize(dir)
             .and_then(|abs| std::env::set_current_dir(&abs).map(|_| abs))
         {
-            Ok(abs) => app.path = display_path(&abs),
+            Ok(abs) => {
+                app.path = display_path(&abs);
+                app.cwd = abs;
+            }
             Err(err) => {
                 eprintln!("dani: cannot use {}: {err}", dir.display());
                 std::process::exit(2);
@@ -78,6 +87,8 @@ fn main() -> io::Result<()> {
         eprintln!("Try `dani --list-models`.");
         std::process::exit(2);
     }
+
+    app.load_agents();
 
     install_panic_hook();
 
@@ -100,6 +111,7 @@ fn main() -> io::Result<()> {
 
     let keys = input::spawn_key_reader();
     let result = run(&mut terminal, &mut app, &keys);
+    process::kill_all();
 
     let _ = terminal
         .backend_mut()
@@ -117,7 +129,7 @@ fn main() -> io::Result<()> {
 }
 
 /// Shortens the home directory prefix to `~` for display.
-fn display_path(abs: &std::path::Path) -> String {
+pub fn display_path(abs: &std::path::Path) -> String {
     if let Some(home) = std::env::var_os("HOME") {
         if let Ok(rest) = abs.strip_prefix(&home) {
             return if rest.as_os_str().is_empty() {
@@ -142,7 +154,7 @@ fn run(
             terminal.draw(|frame| ui::draw(frame, app))?;
         }
 
-        let timeout = if app.busy() {
+        let timeout = if app.busy() || app.board.active() > 0 {
             Duration::from_millis(40)
         } else {
             Duration::from_millis(100)
@@ -173,6 +185,7 @@ fn run(
         app.poll_usage();
         app.poll_tool();
         app.poll_queue();
+        app.poll_tasks();
         app.tick = app.tick.wrapping_add(1);
 
         if app.should_quit {

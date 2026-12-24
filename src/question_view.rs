@@ -12,6 +12,7 @@ use crate::app::App;
 use crate::catalog::ProviderId;
 use crate::claude_view::{GUTTER, INDENT, fit, wrap};
 use crate::question::{Prompt, Question, read_answers};
+use crate::sidebar;
 use crate::theme::Theme;
 use crate::ui;
 
@@ -73,7 +74,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, theme: Theme) {
     let below = Rect::new(area.x, area.y + top, area.width, height);
 
     app.notice_row = top.saturating_sub(1);
-    ui::draw_transcript(frame, app, above, theme);
+    let chat = Rect { width: sidebar::chat_width(app, above.width), ..above };
+    ui::draw_transcript(frame, app, chat, theme);
+    sidebar::draw(frame, app, above, theme);
     frame.render_widget(Clear, below);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), below);
     if app.provider == ProviderId::OpencodeGo {
