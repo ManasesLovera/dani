@@ -1726,6 +1726,7 @@ impl Board {
                     failed,
                     retries: step.retries,
                     retry_at: None,
+                    slot_provider: None,
                 });
             }
             let ended = saved.ended;
@@ -3635,7 +3636,7 @@ pub mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (defs, _) = crate::agents::load(&dir, ProviderId::Claude);
         let defs_for_restore = defs.clone();
-        let mut board = Board::new(defs, 4, dir.join("trees"));
+        let mut board = Board::new(defs, dir.join("trees"));
         board.ready = |_| true;
         let mut main = Conversation::new(
             ProviderId::Claude,
@@ -3673,7 +3674,7 @@ pub mod tests {
 
         let encoded = serde_json::to_string(&board.to_state()).unwrap();
         let decoded: BoardState = serde_json::from_str(&encoded).unwrap();
-        let mut restored = Board::new(defs_for_restore, 4, dir.join("trees"));
+        let mut restored = Board::new(defs_for_restore, dir.join("trees"));
         restored.ready = |_| true;
         restored.apply_state(decoded);
         assert_eq!(restored.tasks.len(), 2);
