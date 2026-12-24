@@ -240,8 +240,6 @@ pub struct App {
     pub transcript_cache: RefCell<Option<crate::ui::TranscriptCache>>,
     /// Wrapped row count of rendered lines, keyed by width and content hash.
     pub line_rows: RefCell<std::collections::HashMap<(u16, u64), usize>>,
-    /// Parsed tool-call replies per message, so frames do not re-parse them.
-    pub parsed_cache: RefCell<Vec<Option<ParsedEntry>>>,
 }
 
 pub struct ParsedEntry {
@@ -383,7 +381,6 @@ impl App {
             next_usage_refresh: None,
             transcript_cache: RefCell::new(None),
             line_rows: RefCell::new(std::collections::HashMap::new()),
-            parsed_cache: RefCell::new(Vec::new()),
         }
     }
 
@@ -1514,7 +1511,6 @@ impl App {
         self.next_image_id = 1;
         self.notice = None;
         self.queue.clear();
-        self.parsed_cache.borrow_mut().clear();
     }
 
     fn cleanup_temp_images(&self) {
@@ -1717,6 +1713,47 @@ mod tool_batch_tests {
             });
         }
         assert_eq!(app.session_cost_usd, 0.75);
+    }
+
+    #[test]
+    fn chats_of_equal_length_do_not_share_parsed_replies() {
+        let reply = |command: &str| {
+            tools::canonical_block("bash", &serde_json::json!({"command": command}))
+        };
+        let mut app = app_with_reply(&reply("cat a.txt"));
+        let mut agent = app_with_reply(&reply("cat b.txt"));
+        let shown = |app: &App| {
+            let (parsed, _) = app.parsed_reply(0, &app.messages[0]);
+            parsed.unwrap().calls[0].call.as_ref().unwrap().summary()
+        };
+        assert_eq!(shown(&app), "bash: cat a.txt");
+        // The task panel swaps an agent's chat in to draw it.
+        std::mem::swap(&mut app.chat, &mut agent.chat);
+        assert_eq!(shown(&app), "bash: cat b.txt");
+        std::mem::swap(&mut app.chat, &mut agent.chat);
+        assert_eq!(shown(&app), "bash: cat a.txt");
+    }
+
+    #[test]
+    fn counted_turns_match_the_history() {
+        let mut app = app_with_reply(&two_commands());
+        assert_eq!(app.chat_turn_count(), app.chat_history().len());
+        app.push_tool_result("exit 0".into());
+        assert_eq!(app.chat_turn_count(), app.chat_history().len());
+        // A notice closes the call that never got a result.
+        app.messages.push(ChatMessage {
+            role: Role::Notice,
+            text: "Task 1 \"x\" finished".into(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+        });
+        assert_eq!(app.chat_history().len(), 4);
+        assert_eq!(app.chat_turn_count(), 4);
     }
 
     #[test]
