@@ -22,8 +22,9 @@ mod tools;
 mod ui;
 mod workspace;
 
-use std::io::{self, Stdout, Write, stdout};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::io::{self, Write, stdout};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
@@ -33,7 +34,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 
 use app::App;
 use input::{InputEvent, MouseInput, MouseKind};
@@ -111,7 +112,19 @@ fn main() -> io::Result<()> {
     terminal.clear()?;
 
     let keys = input::spawn_key_reader();
-    let result = run(&mut terminal, &mut app, &keys);
+    let (events_tx, events_rx) = channel();
+    let key_tx = events_tx.clone();
+    thread::spawn(move || relay_keys(keys, key_tx));
+    let (wake_tx, wake_rx) = channel();
+    llm::set_waker(wake_tx);
+    thread::spawn(move || {
+        for () in wake_rx {
+            if events_tx.send(LoopEvent::Wake).is_err() {
+                break;
+            }
+        }
+    });
+    let result = run(&mut terminal, &mut app, &events_rx);
     process::kill_all();
 
     let _ = terminal
@@ -143,42 +156,90 @@ pub fn display_path(abs: &std::path::Path) -> String {
     abs.display().to_string()
 }
 
-fn run(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+/// What the event loop waits for.
+#[derive(Debug)]
+enum LoopEvent {
+    Input(InputEvent),
+    /// Something finished in the background; poll the chats and tasks now.
+    Wake,
+    /// The key reader reached EOF or failed; restore the terminal and exit.
+    Close,
+}
+
+fn relay_keys(keys: Receiver<InputEvent>, events: Sender<LoopEvent>) {
+    for event in keys {
+        if events.send(LoopEvent::Input(event)).is_err() {
+            return;
+        }
+    }
+    let _ = events.send(LoopEvent::Close);
+}
+
+fn event_timeout(busy: bool) -> Duration {
+    if busy {
+        Duration::from_millis(40)
+    } else {
+        Duration::from_millis(100)
+    }
+}
+
+fn next_event(
+    events: &Receiver<LoopEvent>,
+    timeout: Duration,
+) -> Result<LoopEvent, RecvTimeoutError> {
+    events.recv_timeout(timeout)
+}
+
+fn run<B: Backend>(
+    terminal: &mut Terminal<B>,
     app: &mut App,
-    keys: &Receiver<InputEvent>,
+    events: &Receiver<LoopEvent>,
 ) -> io::Result<()> {
     loop {
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        terminal
+            .draw(|frame| ui::draw(frame, app))
+            .map_err(|err| io::Error::other(err.to_string()))?;
         if app.copy_selection() {
             // Show the notice right away.
-            terminal.draw(|frame| ui::draw(frame, app))?;
+            terminal
+                .draw(|frame| ui::draw(frame, app))
+                .map_err(|err| io::Error::other(err.to_string()))?;
         }
 
-        let timeout = if app.busy() || app.board.active() > 0 {
-            Duration::from_millis(40)
-        } else {
-            Duration::from_millis(100)
-        };
+        let timeout = event_timeout(app.busy() || app.board.active() > 0);
 
-        match keys.recv_timeout(timeout) {
-            Ok(mut event) => loop {
-                // Drags come in bursts; draw once for all that are waiting.
-                let drag = matches!(
-                    event,
-                    InputEvent::Mouse(MouseInput { kind: MouseKind::Drag, .. })
-                );
-                app.handle_input(event);
-                if !drag {
-                    break;
+        let mut closed = false;
+        match next_event(events, timeout) {
+            Ok(LoopEvent::Input(input)) => {
+                let mut pending = Some(input);
+                while let Some(input) = pending.take() {
+                    // Drags come in bursts; draw once for all that are waiting.
+                    let drag = matches!(
+                        input,
+                        InputEvent::Mouse(MouseInput { kind: MouseKind::Drag, .. })
+                    );
+                    app.handle_input(input);
+                    if !drag {
+                        break;
+                    }
+                    match events.try_recv() {
+                        Ok(LoopEvent::Input(next)) => pending = Some(next),
+                        Ok(LoopEvent::Wake) => llm::clear_wake(),
+                        Ok(LoopEvent::Close) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
-                let Ok(next) = keys.try_recv() else {
-                    break;
-                };
-                event = next;
-            },
+            }
+            Ok(LoopEvent::Wake) => llm::clear_wake(),
+            Ok(LoopEvent::Close) => closed = true,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => closed = true,
+        }
+        if closed {
+            break;
         }
 
         app.drag_scroll();
@@ -196,6 +257,64 @@ fn run(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use std::time::Instant;
+
+    #[test]
+    fn busy_and_idle_poll_timeouts_are_kept() {
+        assert_eq!(event_timeout(true), Duration::from_millis(40));
+        assert_eq!(event_timeout(false), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn wake_returns_immediately_without_waiting_for_the_timeout() {
+        let (tx, rx) = channel();
+        tx.send(LoopEvent::Wake).unwrap();
+        let started = Instant::now();
+        assert!(matches!(
+            next_event(&rx, Duration::from_secs(5)).unwrap(),
+            LoopEvent::Wake
+        ));
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn llm_wake_delivers_a_wake_event() {
+        let (wake_tx, wake_rx) = channel();
+        llm::set_waker(wake_tx);
+        let (tx, rx) = channel();
+        let relay = thread::spawn(move || {
+            let () = wake_rx.recv().unwrap();
+            let _ = tx.send(LoopEvent::Wake);
+        });
+        llm::wake();
+        let event = next_event(&rx, Duration::from_secs(1)).unwrap();
+        assert!(matches!(event, LoopEvent::Wake));
+        llm::clear_wake();
+        relay.join().unwrap();
+    }
+
+    #[test]
+    fn key_reader_close_ends_the_event_loop() {
+        let (key_tx, keys) = channel();
+        let (events_tx, events) = channel();
+        let relay = thread::spawn(move || relay_keys(keys, events_tx));
+        drop(key_tx);
+        assert!(matches!(events.recv().unwrap(), LoopEvent::Close));
+        relay.join().unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+        let mut app = App::new();
+        let (tx, rx) = channel();
+        tx.send(LoopEvent::Close).unwrap();
+        drop(tx);
+        run(&mut terminal, &mut app, &rx).unwrap();
+    }
 }
 
 fn install_panic_hook() {

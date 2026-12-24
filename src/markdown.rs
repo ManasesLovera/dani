@@ -110,6 +110,74 @@ pub fn render_uncached(text: &str, theme: Theme, width: usize) -> Rendered {
     extract(lines, &mut urls, theme)
 }
 
+/// Renders a reply that is still streaming. Complete paragraphs (split at
+/// blank lines outside fenced code blocks) are cached, so each chunk only
+/// re-parses the tail instead of the whole reply. The parser treats a blank
+/// line as a hard block break, so concatenating the rendered pieces yields the
+/// same lines and links as rendering the whole text at once.
+pub fn render_streaming(text: &str, theme: Theme, width: usize) -> Rendered {
+    let splits = streaming_splits(text);
+    if splits.is_empty() {
+        return render_uncached(text, theme, width);
+    }
+    let mut lines = Vec::new();
+    let mut links = Vec::new();
+    let mut start = 0usize;
+    for end in splits.iter().chain(std::iter::once(&text.len())) {
+        let chunk = &text[start..*end];
+        let last = *end == text.len();
+        let rendered = if last {
+            render_uncached(chunk, theme, width)
+        } else {
+            render(chunk, theme, width)
+        };
+        let offset = lines.len();
+        lines.extend(rendered.lines);
+        links.extend(rendered.links.into_iter().map(|mut link| {
+            link.line += offset;
+            link
+        }));
+        start = *end;
+    }
+    Rendered { lines, links }
+}
+
+/// Byte offsets where stable chunks of a streaming reply start: the beginning
+/// of a blank line outside a fenced code block, after some content.
+fn streaming_splits(text: &str) -> Vec<usize> {
+    let mut splits = Vec::new();
+    let mut in_code = false;
+    let mut has_content = false;
+    let mut at = 0usize;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = body.trim();
+        if in_code {
+            if trimmed.starts_with("```") && trimmed[3..].trim().is_empty() {
+                in_code = false;
+            }
+            has_content = true;
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_code = true;
+            has_content = true;
+            continue;
+        }
+        if trimmed.is_empty() {
+            if has_content && start > 0 {
+                splits.push(start);
+            }
+            has_content = false;
+        } else {
+            has_content = true;
+        }
+    }
+    splits
+}
+
 /// Only plain web and mail links are ever made clickable. Control characters
 /// are rejected so model output can never smuggle terminal escapes into the
 /// hyperlink sequence.
@@ -531,5 +599,32 @@ mod tests {
         apply_links(&mut buf, area, &[(0, 1, 4, "https://a.io")]);
         let updates = Buffer::empty(area).diff(&buf);
         assert_eq!(updates.len(), 10, "every cell must be redrawn exactly once");
+    }
+
+    #[test]
+    fn streaming_markdown_matches_full_render_for_long_messages() {
+        let samples = [
+            "First paragraph with **bold** and `code`.\n\nSecond [link](https://example.com/a).\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nlet x = 1;\n\nlet y = 2;\n```\n\nAfter the fence.\n",
+            "Line one\nline two\n\n\n\n### Heading\n\n> quote\n> more\n\nEnd https://example.com/x_y.\n\n\n",
+            "Only one paragraph.\n",
+            "",
+            "\n\nStart with blanks\n\n```\nunclosed fence\n",
+        ];
+        for sample in samples {
+            let full = render_uncached(sample, theme(), 42);
+            let full_text = plain(&full.lines);
+            assert_eq!(plain(&render_streaming(sample, theme(), 42).lines), full_text);
+            assert_eq!(render_streaming(sample, theme(), 42).links, full.links);
+            for split in 1..=sample.len() {
+                if !sample.is_char_boundary(split) {
+                    continue;
+                }
+                let piece = &sample[..split];
+                let streamed = render_streaming(piece, theme(), 42);
+                let whole = render_uncached(piece, theme(), 42);
+                assert_eq!(plain(&streamed.lines), plain(&whole.lines), "at {split}: {piece:?}");
+                assert_eq!(streamed.links, whole.links, "at {split}: {piece:?}");
+            }
+        }
     }
 }

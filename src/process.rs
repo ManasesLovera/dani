@@ -82,6 +82,15 @@ impl Group {
         self.release();
         self.child.wait()
     }
+
+    /// Returns the exit status without waiting; releases the group once it ends.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.release();
+        }
+        Ok(status)
+    }
 }
 
 impl Deref for Group {
