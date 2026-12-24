@@ -627,6 +627,27 @@ mod tests {
     }
 
     #[test]
+    fn clicks_on_the_slash_list_do_not_reach_the_panel_below() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            app.input = "/".into();
+            let mut covered = 0;
+            for height in 12..30 {
+                screen(&mut app, 140, height);
+                let list = app.overlay.get();
+                for (row, _) in app.sidebar.rows.clone() {
+                    if list.contains(row.as_position()) {
+                        covered += 1;
+                        app.handle_input(InputEvent::Mouse(MouseInput { kind: MouseKind::Down, x: row.x, y: row.y }));
+                        assert!(app.sidebar.open.is_none(), "{provider:?}");
+                    }
+                }
+            }
+            assert!(covered > 0, "{provider:?}");
+        }
+    }
+
+    #[test]
     fn clicks_open_close_and_go_back() {
         let mut app = busy_board(ProviderId::Claude);
         let click = |app: &mut App, area: Rect| {
