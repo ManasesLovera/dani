@@ -197,7 +197,7 @@ pub struct ClaudeSession {
 /// Opening messages; the Claude view shows its own header instead.
 pub const INTRO_STATUS: &str =
     "Chat is live. Streaming responses come from the selected provider.";
-pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands.";
+pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands, Ctrl+Enter jumps to bottom.";
 
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
@@ -1182,6 +1182,9 @@ impl App {
                 {
                     self.paste_from_clipboard();
                 }
+                KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.scroll = 0;
+                }
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     self.input.insert_char('\n');
                 }
@@ -1207,6 +1210,12 @@ impl App {
                 KeyCode::Down => self.input.down(),
                 KeyCode::Left => self.input.left(),
                 KeyCode::Right => self.input.right(),
+                KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.scroll = u16::MAX;
+                }
+                KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.scroll = 0;
+                }
                 KeyCode::Home => self.input.home(),
                 KeyCode::End => self.input.end(),
                 KeyCode::Delete => {
@@ -1269,7 +1278,11 @@ impl App {
                 });
                 self.slash_selected = 0;
             }
-            KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+            KeyCode::Enter
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
                 self.input.set(matches[selected].name);
                 self.slash_selected = 0;
                 self.submit();
@@ -1879,7 +1892,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /attach <path>, /model, /mode, /effort, /agents, /theme, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /attach <path>, /model, /mode, /effort, /agents, /theme, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2753,5 +2766,83 @@ mod runner_client_tests {
         server.join().unwrap();
         assert_eq!(app.board.task(1).unwrap().title, "old task");
         assert!(app.messages.iter().any(|message| message.text == "Task 1 deleted."));
+    }
+}
+
+#[cfg(test)]
+mod jump_to_bottom_tests {
+    use super::*;
+
+    fn ctrl_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    fn scrolled_app() -> App {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.input = "still typing".into();
+        app.scroll = 5;
+        app
+    }
+
+    #[test]
+    fn ctrl_enter_jumps_to_bottom_without_submitting_or_editing() {
+        for provider in ProviderId::ALL {
+            let mut app = scrolled_app();
+            app.provider = provider;
+            let messages = app.messages.len();
+
+            app.handle_key(ctrl_key(KeyCode::Enter));
+
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert_eq!(app.input, "still typing", "{provider:?}");
+            assert_eq!(app.messages.len(), messages, "{provider:?}");
+            assert!(app.queue.is_empty(), "{provider:?}");
+            assert!(!app.streaming, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_enter_does_not_insert_a_newline_like_shift_enter() {
+        let mut app = scrolled_app();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.input, "still typing\n");
+
+        let mut app = scrolled_app();
+        app.handle_key(ctrl_key(KeyCode::Enter));
+        assert_eq!(app.input, "still typing");
+    }
+
+    #[test]
+    fn ctrl_end_jumps_to_bottom_and_ctrl_home_to_top() {
+        let mut app = scrolled_app();
+        app.handle_key(ctrl_key(KeyCode::End));
+        assert_eq!(app.scroll, 0);
+
+        let mut app = scrolled_app();
+        app.handle_key(ctrl_key(KeyCode::Home));
+        assert_eq!(app.scroll, u16::MAX);
+    }
+
+    #[test]
+    fn plain_home_and_end_still_move_the_input_cursor() {
+        let mut app = scrolled_app();
+        app.input = "abc".into();
+        app.scroll = 5;
+
+        app.handle_key(KeyEvent::from(KeyCode::Home));
+        assert_eq!((app.input.cursor(), app.scroll), (0, 5));
+        app.handle_key(KeyEvent::from(KeyCode::End));
+        assert_eq!((app.input.cursor(), app.scroll), (3, 5));
+    }
+
+    #[test]
+    fn ctrl_enter_with_open_slash_popup_jumps_without_running_it() {
+        let mut app = scrolled_app();
+        app.input = "/mod".into();
+        app.handle_key(ctrl_key(KeyCode::Enter));
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.input, "/mod");
+        assert!(app.picker.is_none());
     }
 }

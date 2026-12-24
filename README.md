@@ -61,8 +61,10 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `Left` / `Right` | Move the input cursor one character |
 | `Up` / `Down` | Move the input cursor one line |
 | `Home` / `End` | Move the input cursor to the start / end of the current line |
+| `Ctrl+Enter` / `Ctrl+End` | Jump to the bottom of the transcript (`Ctrl+Enter` needs a terminal with kitty keyboard protocol support) |
+| `Ctrl+Home` | Jump to the top of the transcript |
 | `Delete` | Delete the character after the input cursor |
-| `Alt+Enter`, `Ctrl+Enter` (or `Enter` while dani is working) | Queue the message; it is sent when the current turn ends, or right away if dani is idle (`Ctrl+Enter` needs kitty keyboard protocol support) |
+| `Alt+Enter` (or `Enter` while dani is working) | Queue the message; it is sent when the current turn ends, or right away if dani is idle |
 | `Ctrl+O` | Switch provider |
 | `PageUp` / `PageDown` | Scroll the transcript by a page |
 | `Ctrl+Up` / `Ctrl+Down` | Scroll the transcript by one line |

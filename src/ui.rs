@@ -751,6 +751,25 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
         })
         .collect();
     markdown::apply_links(frame.buffer_mut(), area, &visible);
+    draw_jump_to_bottom(frame, app, area, theme);
+}
+
+const JUMP_TO_BOTTOM: &str = " Jump to bottom (ctrl+enter) ↓ ";
+
+/// A Claude Code style pill over the bottom of the transcript while scrolled up.
+fn draw_jump_to_bottom(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
+    if app.scroll == 0 || area.height == 0 {
+        return;
+    }
+    let width = JUMP_TO_BOTTOM.chars().count() as u16;
+    if area.width < width {
+        return;
+    }
+    let x = area.x + (area.width - width) / 2;
+    let pill = Rect::new(x, area.bottom() - 1, width, 1);
+    let style = Style::default().fg(theme.muted).bg(theme.panel);
+    frame.render_widget(Clear, pill);
+    frame.render_widget(Paragraph::new(Span::styled(JUMP_TO_BOTTOM, style)), pill);
 }
 
 const MAX_QUEUE_LINES: usize = 5;
@@ -2447,6 +2466,35 @@ mod layout_tests {
                 }
                 assert_eq!(app.slash_selected, 0);
             }
+        }
+    }
+
+    #[test]
+    fn jump_to_bottom_pill_shows_only_while_scrolled_up() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            let rows = screen(&mut app);
+            assert!(
+                !rows.iter().any(|row| row.contains("Jump to bottom")),
+                "{provider:?}: {rows:#?}"
+            );
+
+            app.scroll = 10;
+            let rows = screen(&mut app);
+            let pill = rows
+                .iter()
+                .position(|row| row.contains("Jump to bottom (ctrl+enter) ↓"))
+                .unwrap_or_else(|| panic!("{provider:?}: {rows:#?}"));
+            // Near the bottom of the transcript, not over the input or footer.
+            assert!(pill >= 10 && pill < 20, "{provider:?}: {pill}\n{rows:#?}");
+
+            app.scroll = 0;
+            let rows = screen(&mut app);
+            assert!(
+                !rows.iter().any(|row| row.contains("Jump to bottom")),
+                "{provider:?}: {rows:#?}"
+            );
         }
     }
 
