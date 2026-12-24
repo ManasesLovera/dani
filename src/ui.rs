@@ -7,7 +7,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Screen, SlashCommand, ThemePicker,
+    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Screen, Settings, SlashCommand,
+    ThemePicker,
 };
 use crate::catalog::{self, ProviderId};
 use crate::claude_view;
@@ -67,6 +68,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         } else {
             draw_tool_prompt(frame, app, call, who, theme);
         }
+    } else if let Some(settings) = &app.settings
+        && app.open_question().is_none()
+    {
+        draw_settings(frame, app, settings, theme);
     } else if let Some(theme_picker) = &app.theme_picker {
         draw_theme_picker(frame, app, theme_picker, theme);
     } else if let Some(picker) = &app.picker {
@@ -1940,6 +1945,70 @@ fn draw_antigravity_picker(frame: &mut Frame, app: &App, picker: &Picker, theme:
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme) {
+    let screen = frame.area();
+    let width = screen.width.min(72);
+    let height = screen.height.min(12);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    app.overlay.set(area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Settings ")
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.panel));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // One bullet per character, scrolled so that the cursor stays in view.
+    let count = settings.input.chars().count();
+    let cursor = settings.input[..settings.input.cursor()].chars().count();
+    let room = (inner.width as usize).saturating_sub(3).max(1);
+    let start = (cursor + 1).saturating_sub(room);
+    let bullets = |from: usize, to: usize| "•".repeat(to.saturating_sub(from));
+    let end = count.min(start + room);
+    let field = Line::from(vec![
+        Span::styled("› ", Style::default().fg(theme.accent)),
+        Span::styled(bullets(start, cursor), Style::default().fg(theme.fg)),
+        Span::styled(
+            if cursor < count { "•" } else { " " },
+            Style::default().fg(theme.fg).add_modifier(Modifier::REVERSED),
+        ),
+        Span::styled(bullets(cursor + 1, end), Style::default().fg(theme.fg)),
+    ]);
+
+    let muted = Style::default().fg(theme.muted);
+    let path = settings
+        .path
+        .as_deref()
+        .map_or_else(|| "no config directory".to_string(), crate::display_path);
+    let lines = vec![
+        Line::from(Span::styled(
+            "OpenRouter API key",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(format!("In use: {}", settings.source), muted)),
+        Line::from(Span::styled(format!("File: {path}"), muted)),
+        Line::from(""),
+        field,
+        Line::from(""),
+        Line::from(Span::styled(
+            settings.result.clone().unwrap_or_default(),
+            Style::default().fg(theme.accent2),
+        )),
+        Line::from(Span::styled("enter save · esc cancel", muted)),
+        Line::from(Span::styled("ctrl+u clear · ctrl+t test", muted)),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette, theme: Theme) {
     let area = centered_rect(62, 45, frame.area());
     frame.render_widget(Clear, area);
@@ -2140,6 +2209,7 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
         || app.picker.is_some()
         || app.commands.is_some()
         || app.theme_picker.is_some()
+        || app.settings.is_some()
     {
         return;
     }
@@ -2466,6 +2536,21 @@ mod layout_tests {
                 }
                 assert_eq!(app.slash_selected, 0);
             }
+        }
+    }
+
+    #[test]
+    fn settings_popup_never_shows_the_key() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            let env = Some("sk-or-v1-testsecret0000wxyz".to_string());
+            let mut settings = Settings::new(None, env);
+            settings.input = "sk-or-v1-testdraft".into();
+            app.settings = Some(settings);
+            let rows = screen(&mut app).join("\n");
+            assert!(rows.contains("env (sk-or-v1-…wxyz)"), "{rows}");
+            assert!(rows.contains(&"•".repeat(18)), "{rows}");
+            assert!(!rows.contains("secret") && !rows.contains("draft"), "{rows}");
         }
     }
 

@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::catalog::ProviderId;
+use crate::config;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthStatus {
@@ -98,6 +99,47 @@ pub fn claude_access_token() -> Option<String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .filter(|token| !token.is_empty())
+}
+
+/// Where the OpenRouter key in use comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Env,
+    File,
+}
+
+/// The OpenRouter key: `OPENROUTER_API_KEY`, else the credentials file.
+/// OpenRouter is not a chat provider; live transcripts will use this.
+#[allow(dead_code)]
+pub fn openrouter_key() -> Option<String> {
+    let path = config::credentials_path();
+    resolve_openrouter_key(openrouter_env_key(), path.as_deref()).map(|(key, _)| key)
+}
+
+pub fn openrouter_env_key() -> Option<String> {
+    std::env::var("OPENROUTER_API_KEY").ok()
+}
+
+pub fn resolve_openrouter_key(
+    env: Option<String>,
+    path: Option<&Path>,
+) -> Option<(String, KeySource)> {
+    env.map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .map(|key| (key, KeySource::Env))
+        .or_else(|| Some((config::load_openrouter_key(path?)?, KeySource::File)))
+}
+
+/// A key fit to show: its first 9 and last 4 characters, or only dots when
+/// that would give away most of it.
+pub fn mask_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() < 20 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..9].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 fn claude_status() -> AuthStatus {
@@ -210,4 +252,30 @@ fn data_home() -> Option<PathBuf> {
 fn read_json(path: PathBuf) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_beats_the_file_and_empty_values_are_unset() {
+        let dir = std::env::temp_dir().join(format!("dani-auth-{}", std::process::id()));
+        let path = dir.join("credentials.toml");
+        config::save_openrouter_key(&path, "sk-or-v1-testfile").unwrap();
+        let resolve = |env: &str| resolve_openrouter_key(Some(env.to_string()), Some(&path));
+
+        assert_eq!(resolve(" sk-or-v1-testenv\n"), Some(("sk-or-v1-testenv".into(), KeySource::Env)));
+        assert_eq!(resolve("  "), Some(("sk-or-v1-testfile".into(), KeySource::File)));
+        config::save_openrouter_key(&path, "").unwrap();
+        assert_eq!(resolve(""), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn masking_shows_only_the_ends_of_long_keys() {
+        assert_eq!(mask_key("sk-or-v1-test0000000abcd"), "sk-or-v1-…abcd");
+        assert_eq!(mask_key("sk-or-v1-test"), "••••••••");
+        assert_eq!(mask_key(""), "••••••••");
+    }
 }
