@@ -80,6 +80,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `/mode` | Cycle the provider agent mode |
 | `/effort` | Cycle effort through low, medium, high and xhigh |
 | `/theme` | Open the Claude theme picker |
+| `/settings` | Set and test the OpenRouter API key, saved in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
 | `/commands` | Open the command palette |
 | `/help` | Show commands |
 | `Esc` / `Ctrl-C` | Interrupt the current response (clears input when idle) |
