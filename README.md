@@ -228,7 +228,8 @@ terminal has 110 columns or more; a narrower one shows counts at the bottom.
 | Key | Action |
 | --- | --- |
 | `Ctrl+T` or `/agents` | show the panel, move to it, hide it |
-| `Up` / `Down`, `Enter` | pick a task and open it |
+| `Up` / `Down` or `k` / `j`, `Enter` | pick a task and open it |
+| `Up` / `Down` or `Shift+K` / `Shift+J` | scroll an open task; the letters only while the message is empty |
 | `Esc` | back to the list, then back to the chat |
 | `Tab` | switch between the agents of an open task |
 | `Ctrl+X` | stop the task |

@@ -95,10 +95,22 @@ impl App {
         let wheel = key.modifiers.contains(KeyModifiers::ALT);
         let last = self.board.tasks.len() - 1;
         self.sidebar.selected = self.sidebar.selected.min(last);
+        // j and k stand in for the arrows. An open task has a message field, so
+        // there they take shift, and only until something is typed.
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        let listing = self.displayed().is_none();
+        let scrolling = !listing && self.input.is_empty();
+        let code = match key.code {
+            KeyCode::Char('j') if plain && listing => KeyCode::Down,
+            KeyCode::Char('k') if plain && listing => KeyCode::Up,
+            KeyCode::Char('J') if plain && scrolling => KeyCode::Down,
+            KeyCode::Char('K') if plain && scrolling => KeyCode::Up,
+            code => code,
+        };
 
         let Some((task, step)) = self.displayed() else {
             let selected = self.board.tasks[self.sidebar.selected].id;
-            match key.code {
+            match code {
                 KeyCode::Up => self.sidebar.selected = self.sidebar.selected.saturating_sub(1),
                 KeyCode::Down => self.sidebar.selected = (self.sidebar.selected + 1).min(last),
                 KeyCode::Home => self.sidebar.selected = 0,
@@ -127,7 +139,7 @@ impl App {
         let mut scroll = |delta: i32| {
             self.sidebar.scroll = (i32::from(self.sidebar.scroll) + delta).clamp(0, u16::MAX.into()) as u16;
         };
-        match key.code {
+        match code {
             KeyCode::Up => scroll(1),
             KeyCode::Down => scroll(-1),
             KeyCode::Char('w') if wheel => scroll(3),
@@ -525,9 +537,9 @@ fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
     } else if !app.input.is_empty() {
         footer("Send", &["enter to send", "esc to clear"], area.width, theme)
     } else if active {
-        footer("", &["esc to go back", "ctrl+x to stop", "↑↓ to scroll"], area.width, theme)
+        footer("", &["esc to go back", "ctrl+x to stop", "↑↓/JK to scroll"], area.width, theme)
     } else {
-        footer("", &["esc to go back", "↑↓ to scroll"], area.width, theme)
+        footer("", &["esc to go back", "↑↓/JK to scroll"], area.width, theme)
     }
 }
 
@@ -624,6 +636,51 @@ mod tests {
 
         ctrl(&mut app, 'x');
         assert_eq!(app.board.task(2).unwrap().state, State::Stopped);
+    }
+
+    #[test]
+    fn j_and_k_pick_a_task_like_the_arrows() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            let last = app.board.tasks.len() - 1;
+            for _ in 0..=last {
+                press(&mut app, KeyCode::Char('j'));
+            }
+            assert_eq!(app.sidebar.selected, last);
+            press(&mut app, KeyCode::Char('k'));
+            assert_eq!(app.sidebar.selected, last - 1);
+            assert!(app.sidebar.focused && app.input.is_empty());
+        }
+    }
+
+    #[test]
+    fn shift_j_and_k_scroll_an_open_task_until_a_message_is_typed() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Char('K'));
+            press(&mut app, KeyCode::Char('K'));
+            press(&mut app, KeyCode::Char('J'));
+            assert_eq!((app.sidebar.scroll, app.input.as_str()), (1, ""));
+
+            for ch in "jkJK".chars() {
+                press(&mut app, KeyCode::Char(ch));
+            }
+            assert_eq!((app.sidebar.scroll, app.input.as_str()), (1, "jkJK"));
+        }
+    }
+
+    #[test]
+    fn j_and_k_type_without_focus() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            for ch in "jkJK".chars() {
+                press(&mut app, KeyCode::Char(ch));
+            }
+            assert_eq!((app.sidebar.selected, app.input.as_str()), (0, "jkJK"));
+        }
     }
 
     #[test]
