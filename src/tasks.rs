@@ -1,0 +1,1003 @@
+//! The task board: which agent works on what. dani moves tasks from step to
+//! step itself, so hand-offs are immediate and need no model.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::agents::{AgentDef, AgentRole};
+use crate::app::{Role, timestamp};
+use crate::conversation::Conversation;
+use crate::tools::{TaskSpec, ToolCall};
+use crate::workspace::{self, Changes, Workspace};
+
+/// Times a review can send a task back before the user has to look.
+const MAX_ROUNDS: usize = 2;
+const MAX_REPORT: usize = 6_000;
+const MAX_TASKS: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Queued,
+    Running,
+    /// Reviews keep rejecting it, or a verdict is missing.
+    NeedsYou,
+    Done,
+    Failed,
+    Stopped,
+}
+
+enum Phase {
+    Idle,
+    /// Its worktree is being made.
+    Preparing(Receiver<Result<Workspace, String>>),
+    Working,
+    /// Its changes are being committed and collected.
+    Settling(Receiver<Changes>),
+}
+
+pub struct Step {
+    /// Who does it. Steps of the same worker run one at a time; `coder#2` is a
+    /// second worker that follows the `coder` definition.
+    pub worker: String,
+    def: AgentDef,
+    pub chat: Option<Conversation>,
+    pub report: Option<String>,
+    /// Messages to deliver when the current turn ends.
+    inbox: Vec<String>,
+}
+
+pub struct Task {
+    pub id: usize,
+    pub title: String,
+    pub prompt: String,
+    pub steps: Vec<Step>,
+    pub current: usize,
+    pub state: State,
+    pub rounds: usize,
+    /// The task that has to finish first.
+    pub after: Option<usize>,
+    pub workspace: Option<Workspace>,
+    pub changes: Changes,
+    /// Why it needs attention.
+    pub note: String,
+    phase: Phase,
+    /// Goes ahead of tasks that have not started.
+    urgent: bool,
+    /// What to tell the agent when the current step starts again.
+    outbox: Option<String>,
+    asked_verdict: bool,
+    started: Option<Instant>,
+    ended: Option<Instant>,
+}
+
+impl Task {
+    pub fn elapsed(&self) -> Option<Duration> {
+        Some(self.ended.unwrap_or_else(Instant::now) - self.started?)
+    }
+
+    pub fn step(&self) -> &Step {
+        &self.steps[self.current]
+    }
+
+    fn chat_mut(&mut self) -> Option<&mut Conversation> {
+        self.steps[self.current].chat.as_mut()
+    }
+
+    /// The agent waits for the user to approve a tool.
+    pub fn needs_approval(&self) -> bool {
+        self.state == State::Running
+            && self.step().chat.as_ref().is_some_and(|chat| chat.pending_tool.is_some())
+    }
+
+    pub fn cost_usd(&self) -> f64 {
+        self.steps.iter().flat_map(|step| &step.chat).map(|chat| chat.session_cost_usd).sum()
+    }
+
+    fn end(&mut self, state: State, note: String) {
+        self.state = state;
+        self.note = note;
+        self.phase = Phase::Idle;
+        self.ended = Some(Instant::now());
+    }
+
+    fn stop(&mut self) {
+        if let Some(chat) = self.chat_mut() {
+            chat.stop();
+        }
+        self.end(State::Stopped, String::new());
+    }
+
+    /// The first message of a step, or what changed since the agent last saw it.
+    fn briefing(&self) -> String {
+        let seen = self.step().chat.is_some();
+        let mut text = if seen {
+            "The task came back to you after more work.".to_string()
+        } else {
+            format!("Task: {}\n\n{}", self.title, self.prompt)
+        };
+        for step in &self.steps[..self.current] {
+            if let Some(report) = &step.report {
+                text.push_str(&format!("\n\nReport from {}:\n{}", step.worker, cut(report)));
+            }
+        }
+        if self.step().def.review {
+            if let Some(space) = &self.workspace {
+                let diff = if self.changes.diff.trim().is_empty() {
+                    "(no changes)"
+                } else {
+                    self.changes.diff.trim_end()
+                };
+                text.push_str(&format!(
+                    "\n\nChanges on branch {} since {}:\n{diff}",
+                    space.branch, space.base
+                ));
+            }
+            text.push_str(
+                "\n\nEnd your report with a line that says exactly `VERDICT: APPROVE` or \
+                 `VERDICT: CHANGES`. Ask for changes only for problems that must be fixed.",
+            );
+        }
+        text
+    }
+
+    fn begin(&mut self, main: &Conversation) {
+        let text = match self.outbox.take() {
+            Some(text) if self.step().chat.is_some() => text,
+            Some(text) => format!("{}\n\n{text}", self.briefing()),
+            None => self.briefing(),
+        };
+        let cwd = self.workspace.as_ref().map(|space| space.cwd.clone());
+        let step = &mut self.steps[self.current];
+        let chat = step.chat.get_or_insert_with(|| {
+            let def = &step.def;
+            let (provider, model) =
+                def.model.map_or((main.provider, main.model), |model| (model.provider, model.id));
+            let mut chat = Conversation::new(provider, model, def.effort.unwrap_or(main.effort));
+            chat.path = cwd.as_ref().map_or_else(|| main.path.clone(), |cwd| crate::display_path(cwd));
+            chat.cwd = cwd.unwrap_or_else(|| main.cwd.clone());
+            chat.backend = main.backend.clone();
+            chat.agent = Some(AgentRole {
+                name: step.worker.clone(),
+                prompt: def.prompt.clone(),
+                tools: def.tools.clone(),
+            });
+            chat
+        });
+        chat.mode_override = Some(main.mode());
+        chat.send_prompt(text, Vec::new(), timestamp());
+        self.phase = Phase::Working;
+    }
+}
+
+fn cut(text: &str) -> String {
+    if text.len() <= MAX_REPORT {
+        return text.trim().to_string();
+    }
+    let end = (0..=MAX_REPORT).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+    format!("{}\n… (cut)", text[..end].trim())
+}
+
+/// Reads the last verdict line; None when the reviewer gave none.
+fn verdict(report: &str) -> Option<bool> {
+    report.lines().rev().find_map(|line| {
+        let line = line.to_uppercase();
+        let word = line.split_once("VERDICT:")?.1.trim_matches(|ch: char| !ch.is_alphanumeric()).to_string();
+        match word.as_str() {
+            "APPROVE" | "APPROVED" => Some(true),
+            "CHANGES" | "CHANGES REQUESTED" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+pub struct Board {
+    pub tasks: Vec<Task>,
+    pub defs: Vec<AgentDef>,
+    /// What to tell the main agent once it is free.
+    pub notices: Vec<String>,
+    next_id: usize,
+    /// Most agents working at once.
+    pub limit: usize,
+    /// Where worktrees go.
+    pub home: PathBuf,
+}
+
+impl Board {
+    pub fn new(defs: Vec<AgentDef>, limit: usize, home: PathBuf) -> Self {
+        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, limit: limit.max(1), home }
+    }
+
+    pub fn task(&self, id: usize) -> Option<&Task> {
+        self.tasks.iter().find(|task| task.id == id)
+    }
+
+    fn index(&self, id: usize) -> Option<usize> {
+        self.tasks.iter().position(|task| task.id == id)
+    }
+
+    pub fn chat_mut(&mut self, id: usize) -> Option<&mut Conversation> {
+        let index = self.index(id)?;
+        self.tasks[index].chat_mut()
+    }
+
+    pub fn count(&self, state: State) -> usize {
+        self.tasks.iter().filter(|task| task.state == state).count()
+    }
+
+    /// Tasks not finished yet, for the prompt when quitting.
+    pub fn active(&self) -> usize {
+        self.count(State::Running) + self.count(State::Queued)
+    }
+
+    pub fn needs_approval(&self) -> Option<usize> {
+        self.tasks.iter().find(|task| task.needs_approval()).map(|task| task.id)
+    }
+
+    /// The task whose result this one still waits for.
+    pub fn waits_for(&self, task: &Task) -> Option<usize> {
+        task.after.filter(|id| self.task(*id).is_some_and(|other| other.state != State::Done))
+    }
+
+    /// Drops finished tasks that nothing depends on.
+    pub fn forget_finished(&mut self) {
+        let needed: Vec<usize> = self.tasks.iter().filter_map(|task| task.after).collect();
+        self.tasks.retain(|task| {
+            !matches!(task.state, State::Done | State::Failed | State::Stopped) || needed.contains(&task.id)
+        });
+    }
+
+    /// Describes the agents to the main model.
+    pub fn catalog(&self) -> String {
+        let agents: Vec<String> =
+            self.defs.iter().map(|def| format!("{} ({})", def.name, def.description)).collect();
+        agents.join("; ")
+    }
+
+    /// Carries out a call of the main agent.
+    pub fn handle(&mut self, call: &ToolCall, main: &Conversation) -> String {
+        let done = match call {
+            ToolCall::SpawnAgent { agent, title, prompt } => {
+                // Every spawned agent is a worker of its own, so they run side by side.
+                let worker = if agent.contains('#') {
+                    agent.clone()
+                } else {
+                    format!("{agent}#{}", self.next_id)
+                };
+                let spec = TaskSpec {
+                    title: title.clone(),
+                    prompt: prompt.clone(),
+                    steps: vec![worker],
+                    after: None,
+                };
+                self.create(&[spec], main)
+            }
+            ToolCall::CreateTasks { tasks } => self.create(tasks, main),
+            ToolCall::MessageAgent { task, agent, message } => self.message(*task, agent.as_deref(), message),
+            ToolCall::ListTasks => Ok(self.list()),
+            ToolCall::StopTask { task } => self.stop(*task),
+            _ => Err("this call is not about tasks".to_string()),
+        };
+        done.unwrap_or_else(|err| format!("Error: {err}"))
+    }
+
+    fn create(&mut self, specs: &[TaskSpec], main: &Conversation) -> Result<String, String> {
+        if specs.is_empty() || specs.len() > MAX_TASKS {
+            return Err(format!("give 1 to {MAX_TASKS} tasks"));
+        }
+        // Check everything first, so a mistake creates nothing.
+        let mut tasks: Vec<Task> = Vec::new();
+        for (nth, spec) in specs.iter().enumerate() {
+            if spec.steps.is_empty() {
+                return Err(format!("task {:?} has no steps", spec.title));
+            }
+            let steps = spec
+                .steps
+                .iter()
+                .map(|worker| {
+                    let name = worker.split('#').next().unwrap_or_default();
+                    let def = self.defs.iter().find(|def| def.name == name).ok_or_else(|| {
+                        format!("there is no agent {name:?}; available: {}", self.catalog())
+                    })?;
+                    Ok(Step {
+                        worker: worker.clone(),
+                        def: def.clone(),
+                        chat: None,
+                        report: None,
+                        inbox: Vec::new(),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let after = match &spec.after {
+                None => None,
+                Some(name) => Some(
+                    tasks
+                        .iter()
+                        .chain(&self.tasks)
+                        .find(|task| task.title == *name || task.id.to_string() == *name)
+                        .map(|task| task.id)
+                        .ok_or_else(|| {
+                            format!("{:?} comes after {name:?}, which is not an earlier task", spec.title)
+                        })?,
+                ),
+            };
+            tasks.push(Task {
+                id: self.next_id + nth,
+                title: spec.title.clone(),
+                prompt: spec.prompt.clone(),
+                steps,
+                current: 0,
+                state: State::Queued,
+                rounds: 0,
+                after,
+                workspace: None,
+                changes: Changes::default(),
+                note: String::new(),
+                phase: Phase::Idle,
+                urgent: false,
+                outbox: None,
+                asked_verdict: false,
+                started: None,
+                ended: None,
+            });
+        }
+
+        let isolated = tasks.iter().any(|task| task.steps.iter().any(|step| step.def.worktree));
+        if isolated && main.mode() == "plan" {
+            return Err("plan mode does not allow changes, so no agent can write code; plan with \
+                        the user until they switch mode"
+                .to_string());
+        }
+        let mut text = String::from("Started in the background:");
+        for task in &tasks {
+            let steps: Vec<&str> = task.steps.iter().map(|step| step.worker.as_str()).collect();
+            text.push_str(&format!("\n- task {}: {} ({})", task.id, task.title, steps.join(" → ")));
+        }
+        if isolated {
+            text.push_str(if workspace::available(&main.cwd) {
+                "\nCoding tasks each get a git branch and worktree made from the last commit, \
+                 without the user's uncommitted edits. dani never merges them."
+            } else {
+                "\nThis folder is not a git repository with a commit, so the agents all work \
+                 directly in it."
+            });
+        }
+        text.push_str(
+            "\nYou get a notice when each one ends. Tell the user what you started and end your \
+             turn; do not wait, poll or do the same work yourself.",
+        );
+        self.next_id += tasks.len();
+        self.tasks.append(&mut tasks);
+        Ok(text)
+    }
+
+    pub fn message(&mut self, id: usize, agent: Option<&str>, message: &str) -> Result<String, String> {
+        let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
+        let task = &mut self.tasks[index];
+        let named = match agent {
+            Some(name) => Some(
+                task.steps
+                    .iter()
+                    .position(|step| step.worker == name || step.def.name == name)
+                    .ok_or_else(|| format!("task {id} has no agent {name:?}"))?,
+            ),
+            None => None,
+        };
+        let text = format!("Message about this task:\n{message}");
+        match task.state {
+            State::Running if named.is_none_or(|step| step == task.current) => {
+                let step = &mut task.steps[task.current];
+                step.inbox.push(text);
+                return Ok(format!("{} gets the message when its current turn ends.", step.worker));
+            }
+            State::Running => {
+                return Err(format!("task {id} is with {} right now; message that agent or wait", task.step().worker));
+            }
+            State::Queued => {
+                // A step that has not started adds its own briefing.
+                let earlier = task.outbox.take().unwrap_or_else(|| match task.step().chat {
+                    Some(_) => task.briefing(),
+                    None => String::new(),
+                });
+                task.outbox = Some(format!("{earlier}\n\n{text}").trim().to_string());
+                return Ok(format!("{} gets the message when it starts on task {id}.", task.step().worker));
+            }
+            _ => {}
+        }
+        // Later steps run again on what comes out of this one.
+        let worker = task.steps.iter().rposition(|step| !step.def.review);
+        task.current = named.or(worker).unwrap_or(task.current);
+        task.outbox = Some(text);
+        task.state = State::Queued;
+        task.note.clear();
+        task.rounds = 0;
+        task.urgent = true;
+        task.asked_verdict = false;
+        Ok(format!("Task {id} is back with {}.", task.step().worker))
+    }
+
+    pub fn stop(&mut self, id: usize) -> Result<String, String> {
+        let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
+        let task = &mut self.tasks[index];
+        if !matches!(task.state, State::Running | State::Queued | State::NeedsYou) {
+            return Err(format!("task {id} has already ended"));
+        }
+        task.stop();
+        let mut text = format!("Stopped task {id}.");
+        if let Some(space) = &task.workspace {
+            text.push_str(&format!(" Its work so far is in {}.", space.root.display()));
+        }
+        Ok(text + &self.waiting_on(id))
+    }
+
+    pub fn stop_all(&mut self) {
+        for task in self.tasks.iter_mut().filter(|task| task.state == State::Running) {
+            task.stop();
+        }
+    }
+
+    fn waiting_on(&self, id: usize) -> String {
+        let waiting: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|task| task.after == Some(id) && task.state == State::Queued)
+            .map(|task| task.id.to_string())
+            .collect();
+        if waiting.is_empty() {
+            String::new()
+        } else {
+            format!(" Still waiting for it: task {}.", waiting.join(", "))
+        }
+    }
+
+    fn list(&self) -> String {
+        if self.tasks.is_empty() {
+            return "No tasks.".to_string();
+        }
+        let mut lines = Vec::new();
+        for task in &self.tasks {
+            let state = match task.state {
+                State::Queued => match self.waits_for(task) {
+                    Some(id) => format!("waiting for task {id}"),
+                    None => format!("waiting for {} to be free", task.step().worker),
+                },
+                State::Running => format!("{} is working on it", task.step().worker),
+                State::NeedsYou => format!("needs the user: {}", task.note),
+                State::Done => "done".to_string(),
+                State::Failed => format!("failed: {}", task.note),
+                State::Stopped => "stopped".to_string(),
+            };
+            let branch = task.workspace.as_ref().map(|space| format!(" [{}]", space.branch)).unwrap_or_default();
+            lines.push(format!("{}. {}: {state}{branch}", task.id, task.title));
+        }
+        lines.join("\n")
+    }
+
+    /// Moves every task along. Called on each turn of the event loop.
+    pub fn poll(&mut self, main: &Conversation) {
+        for index in 0..self.tasks.len() {
+            if self.tasks[index].state == State::Running {
+                self.poll_task(index, main);
+            }
+        }
+        while let Some(index) = self.next_to_start() {
+            self.start(index, main);
+        }
+    }
+
+    fn next_to_start(&self) -> Option<usize> {
+        if self.count(State::Running) >= self.limit {
+            return None;
+        }
+        let busy = |worker: &str| {
+            self.tasks.iter().any(|task| task.state == State::Running && task.step().worker == worker)
+        };
+        (0..self.tasks.len())
+            .filter(|&index| {
+                let task = &self.tasks[index];
+                task.state == State::Queued && self.waits_for(task).is_none() && !busy(&task.step().worker)
+            })
+            .min_by_key(|&index| (!self.tasks[index].urgent, self.tasks[index].id))
+    }
+
+    fn start(&mut self, index: usize, main: &Conversation) {
+        let from = self.tasks[index]
+            .after
+            .and_then(|id| self.task(id)?.workspace.as_ref())
+            .map(|space| space.branch.clone());
+        let home = self.home.clone();
+        let task = &mut self.tasks[index];
+        task.state = State::Running;
+        task.urgent = false;
+        task.ended = None;
+        task.started.get_or_insert_with(Instant::now);
+
+        let isolated = task.steps.iter().any(|step| step.def.worktree);
+        if task.workspace.is_some() || !isolated || !workspace::available(&main.cwd) {
+            return task.begin(main);
+        }
+        // Checking out a large repository takes a while.
+        let (tx, rx) = channel();
+        let (cwd, id, title) = (main.cwd.clone(), task.id, task.title.clone());
+        thread::spawn(move || {
+            let made = workspace::create(&cwd, &home, id, &title, from.as_deref());
+            if let Err(unwanted) = tx.send(made)
+                && let Ok(space) = unwanted.0
+            {
+                space.discard(&cwd);
+            }
+        });
+        task.phase = Phase::Preparing(rx);
+    }
+
+    fn poll_task(&mut self, index: usize, main: &Conversation) {
+        let task = &mut self.tasks[index];
+        match &task.phase {
+            Phase::Idle => {}
+            Phase::Preparing(rx) => match rx.try_recv() {
+                Ok(Ok(space)) => {
+                    task.workspace = Some(space);
+                    task.begin(main);
+                }
+                Ok(Err(err)) => self.finish(index, State::Failed, err),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.finish(index, State::Failed, "could not make a worktree".to_string());
+                }
+            },
+            Phase::Working => {
+                let step = &mut task.steps[task.current];
+                let Some(chat) = &mut step.chat else { return };
+                chat.mode_override = Some(main.mode());
+                chat.poll_llm();
+                chat.poll_tool();
+                if chat.awaiting() {
+                    return;
+                }
+                if let Some(err) = chat.failure.clone() {
+                    return self.finish(index, State::Failed, err);
+                }
+                if !step.inbox.is_empty() {
+                    let text = std::mem::take(&mut step.inbox).join("\n\n");
+                    return chat.send_prompt(text, Vec::new(), timestamp());
+                }
+                step.report = chat
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::Assistant)
+                    .map(|message| message.text.trim().to_string());
+                match &task.workspace {
+                    Some(space) if step.def.worktree => {
+                        let (tx, rx) = channel();
+                        let (space, id) = (space.clone(), task.id);
+                        thread::spawn(move || {
+                            let _ = tx.send(space.settle(id));
+                        });
+                        task.phase = Phase::Settling(rx);
+                    }
+                    _ => self.hand_off(index),
+                }
+            }
+            Phase::Settling(rx) => match rx.try_recv() {
+                Ok(changes) => {
+                    task.changes = changes;
+                    // A message may have come in while committing.
+                    let step = &mut task.steps[task.current];
+                    if !step.inbox.is_empty() {
+                        task.phase = Phase::Working;
+                        return;
+                    }
+                    self.hand_off(index);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.hand_off(index),
+            },
+        }
+    }
+
+    /// The current step is over: on to the next one, or back for changes.
+    fn hand_off(&mut self, index: usize) {
+        let task = &mut self.tasks[index];
+        let step = &mut task.steps[task.current];
+        if step.def.review {
+            match verdict(step.report.as_deref().unwrap_or_default()) {
+                None if !task.asked_verdict => {
+                    task.asked_verdict = true;
+                    if let Some(chat) = &mut step.chat {
+                        chat.send_prompt(
+                            "Your report has no verdict. Reply with your conclusions and end with \
+                             `VERDICT: APPROVE` or `VERDICT: CHANGES`."
+                                .to_string(),
+                            Vec::new(),
+                            timestamp(),
+                        );
+                    }
+                    task.phase = Phase::Working;
+                    return;
+                }
+                None => {
+                    let note = format!("{} gave no clear verdict", step.worker);
+                    return self.finish(index, State::NeedsYou, note);
+                }
+                Some(false) => {
+                    let earlier = task.steps[..task.current].iter().rposition(|step| !step.def.review);
+                    if let Some(earlier) = earlier {
+                        if task.rounds >= MAX_ROUNDS {
+                            let note = format!("still rejected after {MAX_ROUNDS} rounds of changes");
+                            return self.finish(index, State::NeedsYou, note);
+                        }
+                        task.rounds += 1;
+                        let step = &task.steps[task.current];
+                        task.outbox = Some(format!(
+                            "{} asked for changes (round {} of {MAX_ROUNDS}):\n{}\n\nAddress them. If a \
+                             point is wrong, say why instead of changing the code.",
+                            step.worker,
+                            task.rounds,
+                            cut(step.report.as_deref().unwrap_or_default()),
+                        ));
+                        task.current = earlier;
+                        task.urgent = true;
+                        task.asked_verdict = false;
+                        task.state = State::Queued;
+                        task.phase = Phase::Idle;
+                        return;
+                    }
+                }
+                Some(true) => {}
+            }
+        }
+        if task.current + 1 < task.steps.len() {
+            task.current += 1;
+            task.asked_verdict = false;
+            task.state = State::Queued;
+            task.phase = Phase::Idle;
+        } else {
+            self.finish(index, State::Done, String::new());
+        }
+    }
+
+    /// Ends the task and queues a notice; its first line is what the user sees.
+    fn finish(&mut self, index: usize, state: State, note: String) {
+        let task = &mut self.tasks[index];
+        task.end(state, note);
+        let outcome = match state {
+            State::Done => "finished".to_string(),
+            State::NeedsYou => format!("needs you: {}", task.note),
+            _ => format!("failed: {}", task.note.lines().next().unwrap_or_default()),
+        };
+        let mut text = format!("Task {} \"{}\" {outcome}", task.id, task.title);
+        if let Some(space) = &task.workspace {
+            let stat = if task.changes.stat.is_empty() { "no changes" } else { &task.changes.stat };
+            text.push_str(&format!("\nBranch {} in {}: {stat}", space.branch, space.root.display()));
+        }
+        if let Some(problem) = &task.changes.problem {
+            text.push_str(&format!("\n{problem}"));
+        }
+        for step in &task.steps {
+            if let Some(report) = &step.report {
+                text.push_str(&format!("\n\nReport from {}:\n{}", step.worker, cut(report)));
+            }
+        }
+        let id = task.id;
+        if state != State::Done {
+            text.push_str(&self.waiting_on(id));
+        }
+        self.notices.push(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::app::{App, Screen};
+    use crate::catalog::ProviderId;
+    use crate::llm::LlmEvent;
+    use crate::tools::canonical_block;
+    use serde_json::json;
+
+    /// Who asked, and the newest message they were sent.
+    type Asked = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// An app whose models answer from `script(who, message)`, outside any
+    /// repository so that no worktree is made.
+    fn app(script: impl Fn(&str, &str) -> Result<String, String> + Send + Sync + 'static) -> (App, Asked) {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.provider = ProviderId::Claude;
+        app.mode_index = [0; 3];
+        app.messages.clear();
+        app.cwd = std::env::temp_dir();
+        app.board = Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, 4, app.cwd.clone());
+        let asked: Asked = Default::default();
+        let log = asked.clone();
+        app.backend = Arc::new(move |request, tx, _| {
+            let who = request.system.split(['.', ',']).next().unwrap().replace("You are ", "");
+            let last = request.messages.last().unwrap().text.clone();
+            log.lock().unwrap().push((who.clone(), last.clone()));
+            let _ = match script(&who, &last) {
+                Ok(text) => tx.send(LlmEvent::Delta(text)),
+                Err(err) => tx.send(LlmEvent::Error(err)),
+            };
+            let _ = tx.send(LlmEvent::Done);
+        });
+        (app, asked)
+    }
+
+    fn turn(app: &mut App) {
+        app.poll_llm();
+        app.poll_tool();
+        app.poll_queue();
+        app.poll_tasks();
+        app.tick += 1;
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    fn run_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        for _ in 0..5000 {
+            if done(app) {
+                return;
+            }
+            turn(app);
+        }
+        panic!("never got there:\n{}", app.board.list());
+    }
+
+    fn settled(app: &App) -> bool {
+        app.board.active() == 0 && app.board.notices.is_empty() && !app.awaiting()
+    }
+
+    fn create(app: &mut App, tasks: &[(&str, &[&str], Option<&str>)]) -> String {
+        let tasks = tasks
+            .iter()
+            .map(|(title, steps, after)| TaskSpec {
+                title: title.to_string(),
+                prompt: format!("do {title}"),
+                steps: steps.iter().map(|step| step.to_string()).collect(),
+                after: after.map(str::to_string),
+            })
+            .collect();
+        app.board.handle(&ToolCall::CreateTasks { tasks }, &app.chat)
+    }
+
+    fn position(asked: &Asked, who: &str, text: &str) -> usize {
+        let asked = asked.lock().unwrap();
+        asked
+            .iter()
+            .position(|(name, message)| name == who && message.contains(text))
+            .unwrap_or_else(|| panic!("{who} never got {text:?}: {asked:#?}"))
+    }
+
+    const PIPELINE: &[&str] = &["coder", "reviewer"];
+
+    #[test]
+    fn the_coder_goes_on_while_the_reviewer_reviews() {
+        let (mut app, asked) = app(|who, _| {
+            Ok(match who {
+                "coder" => "wrote it",
+                // Slower than the coder, so reviews pile up.
+                "reviewer" => {
+                    thread::sleep(Duration::from_millis(60));
+                    "fine\nVERDICT: APPROVE"
+                }
+                _ => "told the user",
+            }
+            .to_string())
+        });
+        create(&mut app, &[("one", PIPELINE, None), ("two", PIPELINE, None), ("three", PIPELINE, None), ("four", PIPELINE, None)]);
+        let mut together = false;
+        for _ in 0..5000 {
+            turn(&mut app);
+            let running: Vec<&str> = app
+                .board
+                .tasks
+                .iter()
+                .filter(|task| task.state == State::Running)
+                .map(|task| task.step().worker.as_str())
+                .collect();
+            together |= running.contains(&"coder") && running.contains(&"reviewer");
+            // One task per worker at any time.
+            assert!(running.iter().filter(|name| **name == "coder").count() <= 1, "{running:?}");
+            assert!(running.iter().filter(|name| **name == "reviewer").count() <= 1, "{running:?}");
+            if settled(&app) {
+                break;
+            }
+        }
+        assert!(together);
+        assert_eq!(app.board.count(State::Done), 4);
+        assert!(position(&asked, "coder", "do two") < position(&asked, "reviewer", "do two"));
+        assert!(position(&asked, "coder", "do four") < position(&asked, "reviewer", "do three"));
+        let first = position(&asked, "reviewer", "do one");
+        assert!(asked.lock().unwrap()[first].1.contains("wrote it"));
+        // The main agent hears of every task.
+        let notices = app.messages.iter().filter(|message| message.role == Role::Notice).count();
+        assert_eq!(notices, 4);
+        assert_eq!(app.messages.last().unwrap().text, "told the user");
+    }
+
+    #[test]
+    fn a_rejected_task_goes_back_first_and_then_to_the_user() {
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "reviewer" if message.contains("do bad") || message.contains("came back") => {
+                    "line 3 is wrong\nVERDICT: CHANGES"
+                }
+                "reviewer" => "VERDICT: **APPROVE**",
+                "coder" => {
+                    thread::sleep(Duration::from_millis(20));
+                    "ok"
+                }
+                _ => "noted",
+            }
+            .to_string())
+        });
+        create(&mut app, &[("bad", PIPELINE, None), ("b", PIPELINE, None), ("c", PIPELINE, None), ("d", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::NeedsYou);
+        assert_eq!(app.board.tasks[0].rounds, MAX_ROUNDS);
+        assert_eq!(app.board.count(State::Done), 3);
+        // The fix came before work that had not started.
+        assert!(position(&asked, "coder", "line 3 is wrong") < position(&asked, "coder", "do d"));
+
+        // The user can send it on with advice, which starts the rounds again.
+        app.board.message(1, None, "ignore line 3").unwrap();
+        assert_eq!((app.board.tasks[0].state, app.board.tasks[0].current), (State::Queued, 0));
+        run_until(&mut app, settled);
+        position(&asked, "coder", "ignore line 3");
+    }
+
+    #[test]
+    fn a_missing_verdict_is_asked_for_once() {
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "reviewer" if message.contains("no verdict") => "VERDICT: APPROVE",
+                _ => "looks fine",
+            }
+            .to_string())
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        position(&asked, "reviewer", "no verdict");
+    }
+
+    #[test]
+    fn a_failure_is_reported_and_holds_back_what_depends_on_it() {
+        let (mut app, _) = app(|who, _| match who {
+            "coder" => Err("out of credit".to_string()),
+            _ => Ok("noted".to_string()),
+        });
+        create(&mut app, &[("base", &["coder"], None), ("top", &["coder"], Some("base"))]);
+        run_until(&mut app, |app| app.messages.iter().any(|message| message.role == Role::Notice));
+        assert_eq!(app.board.tasks[0].state, State::Failed);
+        assert_eq!(app.board.tasks[1].state, State::Queued);
+        let notice = app.messages.iter().find(|message| message.role == Role::Notice).unwrap();
+        assert!(notice.text.contains("failed: out of credit") && notice.text.contains("task 2"), "{}", notice.text);
+    }
+
+    #[test]
+    fn notices_wait_for_the_main_agent_and_the_users_queue() {
+        let (mut app, asked) = app(|who, message| {
+            if who == "dani" && message.contains("slow") {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Ok("ok".to_string())
+        });
+        app.send_prompt("slow".into(), Vec::new(), timestamp());
+        app.queue.push_back(crate::app::QueuedPrompt {
+            text: "queued".into(),
+            images: Vec::new(),
+            at: timestamp(),
+        });
+        create(&mut app, &[("one", &["general"], None), ("two", &["general#2"], None)]);
+        run_until(&mut app, settled);
+        assert!(position(&asked, "dani", "queued") < position(&asked, "dani", "dani notice"));
+        // Both ended while it was busy, so one turn covers them.
+        let notices = asked.lock().unwrap().iter().filter(|(_, text)| text.contains("dani notice")).count();
+        assert_eq!(notices, 1);
+    }
+
+    #[test]
+    fn agents_follow_the_main_mode_and_ask_when_the_user_is_not_typing() {
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "dani" => "ok".to_string(),
+                _ if message.starts_with("Tool result") => "done".to_string(),
+                _ => canonical_block("bash", &json!({"command": "echo hi"})),
+            })
+        });
+        let index = app.provider.index();
+        app.mode_index[index] = app.provider.modes().iter().position(|mode| *mode == "manual").unwrap();
+        app.input = "half a sent".into();
+        create(&mut app, &[("one", &["general"], None)]);
+        run_until(&mut app, |app| app.board.needs_approval().is_some());
+        for _ in 0..30 {
+            turn(&mut app);
+        }
+        assert!(app.approval().is_none());
+        app.input.clear();
+        run_until(&mut app, |app| app.approval().is_some());
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('y')));
+        run_until(&mut app, settled);
+        position(&asked, "general", "exit 0\nhi");
+    }
+
+    #[test]
+    fn agents_cannot_start_agents_or_use_tools_they_lack() {
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "dani" => "ok".to_string(),
+                _ if message.starts_with("Tool result") => "VERDICT: APPROVE".to_string(),
+                _ => [
+                    canonical_block("write_file", &json!({"path": "x", "content": "y"})),
+                    canonical_block("list_tasks", &json!({})),
+                ]
+                .join("\n"),
+            })
+        });
+        create(&mut app, &[("one", &["reviewer"], None)]);
+        run_until(&mut app, settled);
+        position(&asked, "reviewer", "list_tasks is not available");
+        assert!(app.board.tasks[0].steps[0].chat.as_ref().unwrap().messages[2].text.contains("write_file is not"));
+    }
+
+    #[test]
+    fn stopping_and_messaging_a_running_task() {
+        let (mut app, asked) = app(|who, message| {
+            if who.starts_with("general") && message.contains("do long") {
+                thread::sleep(Duration::from_millis(40));
+            }
+            Ok("ok".to_string())
+        });
+        create(&mut app, &[("long", &["general"], None), ("long too", &["general#2"], None)]);
+        turn(&mut app);
+        app.board.message(1, None, "also this").unwrap();
+        app.board.stop(2).unwrap();
+        assert!(app.board.stop(2).is_err());
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[1].state, State::Stopped);
+        position(&asked, "general", "also this");
+    }
+
+    #[test]
+    fn mistakes_create_nothing() {
+        let (mut app, _) = app(|_, _| Ok(String::new()));
+        assert!(create(&mut app, &[("a", &["coder"], None), ("b", &["painter"], None)]).starts_with("Error"));
+        assert!(create(&mut app, &[("a", &["coder"], Some("nothing"))]).starts_with("Error"));
+        let index = app.provider.index();
+        app.mode_index[index] = app.provider.modes().iter().position(|mode| *mode == "plan").unwrap();
+        assert!(create(&mut app, &[("a", &["coder"], None)]).starts_with("Error: plan mode"));
+        assert!(app.board.tasks.is_empty());
+    }
+
+    #[test]
+    fn coding_tasks_work_on_branches_and_build_on_each_other() {
+        let dir = crate::workspace::tests::repo("tasks");
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.contains("do first") => {
+                    canonical_block("write_file", &json!({"path": "new.txt", "content": "from first"}))
+                }
+                "coder" if message.contains("do second") => {
+                    canonical_block("bash", &json!({"command": "cat new.txt"}))
+                }
+                "reviewer" => "VERDICT: APPROVE".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        create(&mut app, &[("first", PIPELINE, None), ("second", PIPELINE, Some("first"))]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), 2, "{}", app.board.list());
+        position(&asked, "coder", "from first");
+        position(&asked, "reviewer", "+from first");
+        assert!(!dir.join("project/new.txt").exists());
+        assert!(dir.join("trees/project/dani/1-first/new.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

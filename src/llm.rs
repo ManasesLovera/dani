@@ -66,6 +66,8 @@ pub struct ChatRequest {
     pub effort: String,
     pub system: String,
     pub messages: Vec<ChatTurn>,
+    /// The tools an agent is limited to; None offers all of them.
+    pub tools: Option<Vec<&'static str>>,
     /// Where the CLI providers run.
     pub cwd: PathBuf,
     /// Stable for the whole chat so OpenCode Go can reuse its prompt cache.
@@ -181,7 +183,7 @@ fn opencode_go(
     let mut body = json!({
         "model": request.model,
         "messages": messages,
-        "tools": tools::schemas(),
+        "tools": tools::schemas(request.tools.as_deref()),
         "parallel_tool_calls": true,
         "max_tokens": 32768,
         "stream": true,

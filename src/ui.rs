@@ -13,6 +13,7 @@ use crate::logo;
 use crate::markdown::{self, LinkRegion};
 use crate::question_view;
 use crate::selection::{self, Region};
+use crate::tasks::State;
 use crate::theme::{self, Theme};
 use crate::tools::ToolCall;
 
@@ -48,12 +49,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_slash_popup(frame, app, theme);
 
-    if let Some(call) = &app.pending_tool
-        && app.provider == ProviderId::Claude
+    if let Some((chat, who)) = app.approval()
+        && let Some(call) = &chat.pending_tool
     {
-        claude_view::draw_tool_prompt(frame, app, call, theme);
-    } else if let Some(call) = &app.pending_tool {
-        draw_tool_prompt(frame, app, call, theme);
+        if app.provider == ProviderId::Claude {
+            claude_view::draw_tool_prompt(frame, app, call, chat.deny_selected, who, theme);
+        } else {
+            draw_tool_prompt(frame, app, call, who, theme);
+        }
     } else if let Some(theme_picker) = &app.theme_picker {
         draw_theme_picker(frame, app, theme_picker, theme);
     } else if let Some(picker) = &app.picker {
@@ -221,8 +224,10 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     if app.busy() {
         mode_spans.push(Span::styled(" · esc to interrupt", muted));
     }
-    if app.agents > 0 {
-        mode_spans.push(Span::styled(format!(" · {} agents", app.agents), muted));
+    let agents = app.board.count(State::Running);
+    if agents > 0 {
+        let plural = if agents == 1 { "" } else { "s" };
+        mode_spans.push(Span::styled(format!(" · {agents} agent{plural}"), muted));
     }
     frame.render_widget(Paragraph::new(Line::from(mode_spans)), mode_row);
 }
@@ -768,6 +773,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                 }
             }
             Role::Tool => tool_result_lines(&mut lines, &message.text, theme, width),
+            Role::Notice => lines.push(notice_line(&message.text, theme)),
             Role::System => {
                 for text_line in message.text.lines() {
                     lines.push(Line::from(Span::styled(
@@ -801,6 +807,16 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
     }
 
     (lines, links)
+}
+
+/// How a task ended. The reports below the first line are for the model.
+pub fn notice_line(text: &str, theme: Theme) -> Line<'static> {
+    let text = text.lines().next().unwrap_or_default();
+    let color = if text.ends_with(" finished") { theme.ok } else { theme.warn };
+    Line::from(vec![
+        Span::styled("● ", Style::default().fg(color)),
+        Span::styled(text.to_string(), Style::default().fg(theme.fg)),
+    ])
 }
 
 /// A tool call that is still streaming (or malformed): never show the raw
@@ -1041,7 +1057,13 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_tool_prompt(frame: &mut Frame, app: &App, call: &ToolCall, theme: Theme) {
+fn draw_tool_prompt(
+    frame: &mut Frame,
+    app: &App,
+    call: &ToolCall,
+    who: Option<String>,
+    theme: Theme,
+) {
     let area = frame.area();
     let height = 12.min(area.height);
     let sheet = Rect::new(
@@ -1076,7 +1098,10 @@ fn draw_tool_prompt(frame: &mut Frame, app: &App, call: &ToolCall, theme: Theme)
             Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            format!("{} mode wants to use a tool", app.mode()),
+            match who {
+                Some(who) => format!("{who} wants to use a tool"),
+                None => format!("{} mode wants to use a tool", app.mode()),
+            },
             Style::default().fg(theme.muted),
         )),
         Line::from(""),
@@ -1743,7 +1768,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 }
 
 fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
-    if app.pending_tool.is_some()
+    if app.approval().is_some()
         || app.question.is_some()
         || app.picker.is_some()
         || app.commands.is_some()

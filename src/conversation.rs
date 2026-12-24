@@ -5,10 +5,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::Instant;
 
+use crate::agents::AgentRole;
 use crate::app::{ChatMessage, ClaudeSession, Role, timestamp};
 use crate::catalog::ProviderId;
 use crate::images::ImageAttachment;
@@ -17,6 +18,27 @@ use crate::llm::{
 };
 use crate::question;
 use crate::tools::{self, ToolCall};
+
+/// Tools as explained to the CLI providers, which lack native function calling.
+const TOOL_DOCS: [(&str, &str); 14] = [
+    ("bash", "{\"command\": string} run a shell command"),
+    ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
+    ("write_file", "{\"path\": string, \"content\": string} write a file"),
+    ("edit_file", "{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool} replace text in a file (old_string must be unique unless replace_all is true)"),
+    ("search_web", "{\"query\": string, \"num_results\": number} search the web with Exa (works without a key)"),
+    ("fetch_web", "{\"url\": string} fetch a web page and return it as markdown"),
+    ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
+    ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
+    ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; you get a notice when it ends"),
+    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
+    ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string} send a message about a task; one that has ended starts again with it"),
+    ("list_tasks", "{} show every task and its status"),
+    ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
+];
+
+/// Answers a request with events. Tests replace it with a script.
+pub type Backend = Arc<dyn Fn(ChatRequest, Sender<LlmEvent>, Arc<AtomicBool>) + Send + Sync>;
 
 pub struct Conversation {
     pub messages: Vec<ChatMessage>,
@@ -61,6 +83,15 @@ pub struct Conversation {
     claude_inflight: bool,
     /// The error that ended the latest request, if one did.
     pub failure: Option<String>,
+    pub backend: Backend,
+    /// Set in an agent's chat; None in the one with the user.
+    pub agent: Option<AgentRole>,
+    /// The agents the main chat can start, as told to the model.
+    pub agent_catalog: String,
+    /// The main chat's permission mode, which its agents follow.
+    pub mode_override: Option<&'static str>,
+    /// A call that waits for the task board.
+    pub board_call: Option<ToolCall>,
 }
 
 impl Conversation {
@@ -97,6 +128,11 @@ impl Conversation {
             opencode_session: new_opencode_session(),
             claude_inflight: false,
             failure: None,
+            backend: Arc::new(llm::run),
+            agent: None,
+            agent_catalog: String::new(),
+            mode_override: None,
+            board_call: None,
         }
     }
 
@@ -111,6 +147,7 @@ impl Conversation {
         self.running_tool = None;
         self.pending_tool = None;
         self.question = None;
+        self.board_call = None;
         self.tool_queue.clear();
         if std::mem::take(&mut self.claude_inflight) {
             self.claude_session = None;
@@ -140,6 +177,9 @@ impl Conversation {
     }
 
     pub fn mode(&self) -> &'static str {
+        if let Some(mode) = self.mode_override {
+            return mode;
+        }
         let modes = self.provider.modes();
         modes[self.mode_index[self.provider.index()] % modes.len()]
     }
@@ -157,8 +197,31 @@ impl Conversation {
             by: Some(self.model_tag()),
         });
 
+        self.begin_turn();
+    }
+
+    /// Passes notices about tasks to the model as a turn of their own.
+    pub fn send_notices(&mut self, notices: Vec<String>) {
+        for text in notices {
+            self.messages.push(ChatMessage {
+                role: Role::Notice,
+                text,
+                images: Vec::new(),
+                reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
+                finish_reason: None,
+                at: Some(timestamp()),
+                by: None,
+            });
+        }
+        self.begin_turn();
+    }
+
+    fn begin_turn(&mut self) {
         self.pending_tool = None;
         self.question = None;
+        self.board_call = None;
         self.tool_queue.clear();
         self.turn_started = Some(Instant::now());
         self.turn_tokens = 0;
@@ -191,6 +254,7 @@ impl Conversation {
             system: self.system_prompt(),
             messages,
             session: self.opencode_session.clone(),
+            tools: self.agent.as_ref().map(|agent| agent.tools.clone()),
             cwd: self.cwd.clone(),
             claude,
         };
@@ -214,7 +278,8 @@ impl Conversation {
             by: Some(self.model_tag()),
         });
 
-        thread::spawn(move || llm::run(request, tx, worker_cancel));
+        let backend = self.backend.clone();
+        thread::spawn(move || backend(request, tx, worker_cancel));
     }
 
     /// True while a response is streaming or a tool is executing.
@@ -224,7 +289,10 @@ impl Conversation {
 
     /// The current turn is still going, or waits for the user.
     pub fn awaiting(&self) -> bool {
-        self.busy() || self.pending_tool.is_some() || self.question.is_some()
+        self.busy()
+            || self.pending_tool.is_some()
+            || self.question.is_some()
+            || self.board_call.is_some()
     }
 
     pub fn interrupt(&mut self) {
@@ -349,6 +417,20 @@ impl Conversation {
                     continue;
                 }
             };
+            if let Some(agent) = &self.agent
+                && !agent.tools.contains(&call.name())
+            {
+                self.push_tool_result(format!(
+                    "Tool {} is not available to you. Work without it, and put questions in \
+                     your report.",
+                    call.name()
+                ));
+                continue;
+            }
+            if call.for_board() {
+                self.board_call = Some(call);
+                return;
+            }
             if let ToolCall::AskUser { questions } = call {
                 self.question = Some(question::Prompt::new(questions));
                 self.scroll = 0;
@@ -525,6 +607,24 @@ impl Conversation {
                         by: message.by.clone(),
                     });
                 }
+                Role::Notice => {
+                    close_calls(&mut turns, &mut open);
+                    turns.push(ChatTurn {
+                        role: TurnRole::User,
+                        text: format!(
+                            "[dani notice · {} · not typed by the user]\n{}\n\nTell the user in a \
+                             few words how it went. Do not redo or check the work unless asked.",
+                            message.at.as_deref().unwrap_or_default(),
+                            message.text
+                        ),
+                        images: Vec::new(),
+                        reasoning: String::new(),
+                        native: None,
+                        tool_call_id: None,
+                        at: None,
+                        by: None,
+                    });
+                }
                 Role::Tool => {
                     let (id, by) = open
                         .pop_front()
@@ -549,8 +649,15 @@ impl Conversation {
     }
 
     pub fn system_prompt(&self) -> String {
+        let who = match &self.agent {
+            Some(agent) => format!(
+                "You are {}, an agent of dani, a coding assistant running in a terminal.",
+                agent.name
+            ),
+            None => "You are dani, a concise coding assistant running in a terminal.".to_string(),
+        };
         let intro = format!(
-            "You are dani, a concise coding assistant running in a terminal.\n\
+            "{who}\n\
              Working directory: {}\n\
              The latest message was sent to you, model {} via {}. If asked what model \
              you are, answer with that.\n\
@@ -561,15 +668,38 @@ impl Conversation {
         );
         // Keep this prompt identical between requests: anything that changes, such
         // as a clock, stops providers from reusing their prompt cache.
-        let context = "Harness: the user can switch provider (Ctrl+O: OpenCode Go, Claude, \
+        let harness = "Harness: the user can switch provider (Ctrl+O: OpenCode Go, Claude, \
              Antigravity), model (/model), permission mode (Shift+Tab) and effort (/effort) \
              at any time, attach images (Ctrl+V, drag-and-drop, /attach), queue messages \
-             while you work, interrupt (Esc) and /clear. You have no subagents, MCP \
-             servers or memory across sessions.\n\
-             Messages carry internal [tags]: user turns name the model they were sent to \
+             while you work, interrupt (Esc) and /clear. You have no MCP servers or \
+             memory across sessions.\n";
+        let agents = format!(
+            "You can hand work to agents that run in the background while you talk to the \
+             user: spawn_agent for one piece of work, create_tasks for several tasks or \
+             ones that pass from agent to agent. Use them when the user asks for agents or \
+             parallel work. Agents: {}.\n",
+            self.agent_catalog
+        );
+        let tags = "Messages carry internal [tags]: user turns name the model they were sent to \
              and when; assistant turns the model that wrote them; tool results the model \
              that called. Trust them to say which model handled each message. Do not \
              mention tags unless asked. The newest tag is about the current time.\n";
+        let context = match &self.agent {
+            Some(agent) => format!(
+                "The main agent gave you a task and reads your last message as your report, so \
+                 end with what it needs to know. Nobody can answer questions while you work: \
+                 pick the sensible option and mention it in the report. Stay in the working \
+                 directory.\n{}\n{tags}",
+                agent.prompt
+            ),
+            None => format!("{harness}{agents}{tags}"),
+        };
+        if self.agent.is_some() {
+            return self.with_tools(
+                &format!("{intro}{context}"),
+                "Do exactly what the task asks and nothing more. Keep the report brief.",
+            );
+        }
         let outro = format!(
             "Stay strictly within the user's request: do exactly what was asked and \
              nothing more. Reading, listing and searching are always fine, including \
@@ -584,17 +714,28 @@ impl Conversation {
             self.mode()
         );
 
+        self.with_tools(&format!("{intro}{context}"), &outro)
+    }
+
+    /// Adds how to call tools to a system prompt.
+    fn with_tools(&self, intro: &str, outro: &str) -> String {
         // OpenCode Go gets native function calling (see llm::opencode_go), so
         // the model needs no home-made protocol. The CLI providers do.
         if self.provider == ProviderId::OpencodeGo {
             return format!(
-                "{intro}{context}Call independent tools together, such as several file reads. \
+                "{intro}Call independent tools together, such as several file reads. \
                  Wait for the result when a call depends on it.\n{outro}"
             );
         }
 
+        let tools: Vec<String> = TOOL_DOCS
+            .iter()
+            .filter(|(name, _)| self.agent.as_ref().is_none_or(|agent| agent.tools.contains(name)))
+            .map(|(name, usage)| format!("- {name}: {usage}"))
+            .collect();
+        let tools = tools.join("\n");
         format!(
-            "{intro}{context}\
+            "{intro}\
              To call tools, end your reply with one block per call and nothing after them. \
              Put independent calls together, such as several file reads, and wait for \
              the results when a call depends on them. Each block looks like this:\n\
@@ -602,15 +743,7 @@ impl Conversation {
              {{\"name\": \"bash\", \"arguments\": {{\"command\": \"ls -la\"}}}}\n\
              </tool_call>\n\
              Available tools:\n\
-             - bash: {{\"command\": string}} run a shell command\n\
-             - read_file: {{\"path\": string, \"offset\": number?, \"limit\": number?}} read a file; long files come in pages, offset is the first line\n\
-             - write_file: {{\"path\": string, \"content\": string}} write a file\n\
-             - edit_file: {{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool}} replace text in a file (old_string must be unique unless replace_all is true)\n\
-             - search_web: {{\"query\": string, \"num_results\": number}} search the web with Exa (works without a key)\n\
-             - fetch_web: {{\"url\": string}} fetch a web page and return it as markdown\n\
-             - glob: {{\"pattern\": string, \"path\": string?}} list files matching a glob like **/*.rs, newest first (respects .gitignore)\n\
-             - grep: {{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?}} regex search of file contents, returns path:line: text (respects .gitignore)\n\
-             - ask_user: {{\"questions\": [{{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{{\"label\": string, \"description\": string}}]}}]}} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label\n\
+             {tools}\n\
              After your tools run you receive one \"Tool result:\" message per call, \
              in order, and should continue.\n{outro}"
         )

@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::ZonedDateTime;
 use ratatui::layout::Rect;
 
+use crate::agents;
 use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
@@ -17,6 +18,7 @@ use crate::input::{InputEvent, MouseInput, MouseKind};
 use crate::llm;
 use crate::question::{self, Outcome};
 use crate::selection::{self, Pos, Region, Selection, Unit};
+use crate::tasks::{Board, Task};
 use crate::theme;
 use crate::tools;
 
@@ -32,6 +34,8 @@ pub enum Role {
     Assistant,
     System,
     Tool,
+    /// dani telling the model how a task ended.
+    Notice,
 }
 
 pub struct ChatMessage {
@@ -204,7 +208,12 @@ pub struct App {
     pub input_area: Rect,
     pub slash_selected: usize,
     pub last_models: [&'static str; 3],
-    pub agents: u8,
+    /// Agents and what they work on.
+    pub board: Board,
+    /// The task whose tool approval is on screen.
+    pub agent_prompt: Option<usize>,
+    /// The user was already told that quitting stops agents.
+    quit_warned: bool,
     pub picker: Option<Picker>,
     pub commands: Option<CommandPalette>,
     pub theme_picker: Option<ThemePicker>,
@@ -330,7 +339,9 @@ impl App {
             input_area: Rect::default(),
             slash_selected: 0,
             last_models,
-            agents: 0,
+            board: Board::new(Vec::new(), saved.max_agents.unwrap_or(4), saved.worktree_home()),
+            agent_prompt: None,
+            quit_warned: false,
             picker: None,
             commands: None,
             theme_picker: None,
@@ -341,6 +352,75 @@ impl App {
             usage_rx: None,
             next_usage_refresh: None,
         }
+    }
+
+    /// Reads the agent definitions, once the working folder is known.
+    pub fn load_agents(&mut self) {
+        let (defs, problems) = agents::load(&self.cwd, self.provider);
+        self.board.defs = defs;
+        self.chat.agent_catalog = self.board.catalog();
+        for problem in problems {
+            self.system(problem);
+        }
+    }
+
+    /// Moves agents along and passes on what they need or report.
+    pub fn poll_tasks(&mut self) {
+        if let Some(call) = self.chat.board_call.take() {
+            let result = self.board.handle(&call, &self.chat);
+            self.chat.push_tool_result(result);
+            self.chat.advance_tools();
+        }
+        self.board.poll(&self.chat);
+
+        if self.agent_prompt.is_some_and(|id| !self.board.task(id).is_some_and(Task::needs_approval)) {
+            self.agent_prompt = None;
+        }
+        // An approval that pops up mid-sentence would take the next key as its
+        // answer, so it waits until the user is not typing.
+        let quiet = self.screen == Screen::Chat
+            && self.input.is_empty()
+            && self.tick.saturating_sub(self.last_key_tick) >= 10
+            && self.pending_tool.is_none()
+            && self.question.is_none()
+            && self.picker.is_none()
+            && self.commands.is_none()
+            && self.theme_picker.is_none();
+        if self.agent_prompt.is_none() && quiet {
+            self.agent_prompt = self.board.needs_approval();
+        }
+
+        // What the user queued goes first.
+        if !self.awaiting() && self.queue.is_empty() && !self.board.notices.is_empty() {
+            let notices = std::mem::take(&mut self.board.notices);
+            self.chat.send_notices(notices);
+        }
+    }
+
+    /// The chat whose tool call is up for approval, and the agent's name when
+    /// it is not the main one.
+    pub fn approval(&self) -> Option<(&Conversation, Option<String>)> {
+        if let Some(id) = self.agent_prompt {
+            let task = self.board.task(id)?;
+            let who = format!("{} · task {}: {}", task.step().worker, task.id, task.title);
+            return Some((task.step().chat.as_ref()?, Some(who)));
+        }
+        self.pending_tool.as_ref().map(|_| (&self.chat, None))
+    }
+
+    /// Quits, but asks for a second time when that would stop agents.
+    fn quit(&mut self) {
+        let active = self.board.active();
+        if active == 0 || self.quit_warned {
+            self.board.stop_all();
+            self.should_quit = true;
+            return;
+        }
+        self.quit_warned = true;
+        let plural = if active == 1 { "task is" } else { "tasks are" };
+        self.system(format!(
+            "{active} {plural} not finished. Quit again to stop them; their branches are kept."
+        ));
     }
 
     pub fn apply_cli(&mut self, provider: Option<&str>, model: Option<&str>) -> Result<(), String> {
@@ -666,7 +746,7 @@ impl App {
             return;
         }
 
-        if self.pending_tool.is_some() {
+        if self.approval().is_some() {
             self.handle_tool_confirm_key(key);
             return;
         }
@@ -851,7 +931,7 @@ impl App {
             3 => self.cycle_effort(1),
             4 => self.open_theme_picker(),
             5 => self.show_help(),
-            6 => self.should_quit = true,
+            6 => self.quit(),
             _ => {}
         }
     }
@@ -993,10 +1073,12 @@ impl App {
     }
 
     fn save_preferences(&self) {
+        // Keep the settings that are only edited by hand.
         let config = Config {
             provider: Some(self.provider.slug().to_string()),
             model: Some(self.model.to_string()),
             theme: Some(self.theme_slug().to_string()),
+            ..config::load()
         };
 
         let _ = config::save(&config);
@@ -1022,13 +1104,7 @@ impl App {
         }
 
         if persist {
-            let config = Config {
-                provider: Some(model.provider.slug().to_string()),
-                model: Some(model.id.to_string()),
-                theme: Some(self.theme_slug().to_string()),
-            };
-
-            let _ = config::save(&config);
+            self.save_preferences();
         }
     }
 
@@ -1112,14 +1188,21 @@ impl App {
     fn handle_tool_confirm_key(&mut self, key: KeyEvent) {
         // Only the Claude sheet draws numbered options with a highlight.
         let numbered = self.provider == ProviderId::Claude;
+        let chat = match self.agent_prompt {
+            Some(id) => match self.board.chat_mut(id) {
+                Some(chat) => chat,
+                None => return,
+            },
+            None => &mut self.chat,
+        };
         let code = match key.code {
             // Modified Enter means "newline" or "queue", never "approve".
             KeyCode::Enter if !key.modifiers.is_empty() => return,
             KeyCode::Up | KeyCode::Down if numbered => {
-                self.deny_selected = !self.deny_selected;
+                chat.deny_selected = !chat.deny_selected;
                 return;
             }
-            KeyCode::Enter if numbered && self.deny_selected => KeyCode::Char('n'),
+            KeyCode::Enter if numbered && chat.deny_selected => KeyCode::Char('n'),
             KeyCode::Char('1') if numbered => KeyCode::Char('y'),
             KeyCode::Char('2') if numbered => KeyCode::Char('n'),
             code => code,
@@ -1127,14 +1210,14 @@ impl App {
 
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                if let Some(call) = self.pending_tool.take() {
-                    self.run_tool(call);
+                if let Some(call) = chat.pending_tool.take() {
+                    chat.run_tool(call);
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                if let Some(call) = self.pending_tool.take() {
-                    self.push_tool_result(format!("User denied {}.", call.name()));
-                    self.advance_tools();
+                if let Some(call) = chat.pending_tool.take() {
+                    chat.push_tool_result(format!("User denied {}.", call.name()));
+                    chat.advance_tools();
                 }
             }
             _ => {}
@@ -1231,7 +1314,7 @@ impl App {
             "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
-            "/quit" | "/exit" => self.should_quit = true,
+            "/quit" | "/exit" => self.quit(),
             other => self.system(format!("Unknown command {other}. Try /help.")),
         }
     }
@@ -1305,6 +1388,7 @@ impl App {
     fn clear_session(&mut self) {
         self.cleanup_temp_images();
         self.chat.reset();
+        self.board.forget_finished();
         self.attachments.clear();
         self.next_image_id = 1;
         self.notice = None;

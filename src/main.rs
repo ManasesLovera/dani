@@ -1,3 +1,4 @@
+mod agents;
 mod app;
 mod auth;
 mod catalog;
@@ -13,9 +14,11 @@ mod process;
 mod question;
 mod question_view;
 mod selection;
+mod tasks;
 mod theme;
 mod tools;
 mod ui;
+mod workspace;
 
 use std::io::{self, Stdout, Write, stdout};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -84,6 +87,8 @@ fn main() -> io::Result<()> {
         std::process::exit(2);
     }
 
+    app.load_agents();
+
     install_panic_hook();
 
     enable_raw_mode()?;
@@ -148,7 +153,7 @@ fn run(
             terminal.draw(|frame| ui::draw(frame, app))?;
         }
 
-        let timeout = if app.busy() {
+        let timeout = if app.busy() || app.board.active() > 0 {
             Duration::from_millis(40)
         } else {
             Duration::from_millis(100)
@@ -179,6 +184,7 @@ fn run(
         app.poll_usage();
         app.poll_tool();
         app.poll_queue();
+        app.poll_tasks();
         app.tick = app.tick.wrapping_add(1);
 
         if app.should_quit {

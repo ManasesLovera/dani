@@ -10,6 +10,20 @@ pub struct Config {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub theme: Option<String>,
+    /// Folder for the git worktrees of agents; `~/dev/worktrees` by default.
+    pub worktrees: Option<String>,
+    /// Most agents working at once; 4 by default.
+    pub max_agents: Option<usize>,
+}
+
+impl Config {
+    pub fn worktree_home(&self) -> PathBuf {
+        let folder = self.worktrees.as_deref().unwrap_or("~/dev/worktrees");
+        match (folder.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+            _ => PathBuf::from(folder),
+        }
+    }
 }
 
 pub fn config_path() -> Option<PathBuf> {

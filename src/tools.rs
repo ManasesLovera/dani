@@ -50,6 +50,23 @@ pub enum ToolCall {
     },
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
+    // The task board carries out the ones below.
+    SpawnAgent { agent: String, title: String, prompt: String },
+    CreateTasks { tasks: Vec<TaskSpec> },
+    MessageAgent { task: usize, agent: Option<String>, message: String },
+    ListTasks,
+    StopTask { task: usize },
+}
+
+/// A task as the main agent asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSpec {
+    pub title: String,
+    pub prompt: String,
+    /// The agents that work on it, in order.
+    pub steps: Vec<String>,
+    /// Title or number of a task that has to finish first.
+    pub after: Option<String>,
 }
 
 impl ToolCall {
@@ -64,7 +81,24 @@ impl ToolCall {
             ToolCall::Glob { .. } => "glob",
             ToolCall::Grep { .. } => "grep",
             ToolCall::AskUser { .. } => "ask_user",
+            ToolCall::SpawnAgent { .. } => "spawn_agent",
+            ToolCall::CreateTasks { .. } => "create_tasks",
+            ToolCall::MessageAgent { .. } => "message_agent",
+            ToolCall::ListTasks => "list_tasks",
+            ToolCall::StopTask { .. } => "stop_task",
         }
+    }
+
+    /// Handled by the task board instead of `execute`.
+    pub fn for_board(&self) -> bool {
+        matches!(
+            self,
+            ToolCall::SpawnAgent { .. }
+                | ToolCall::CreateTasks { .. }
+                | ToolCall::MessageAgent { .. }
+                | ToolCall::ListTasks
+                | ToolCall::StopTask { .. }
+        )
     }
 
     pub fn summary(&self) -> String {
@@ -126,6 +160,16 @@ impl ToolCall {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
             }
+            ToolCall::SpawnAgent { agent, title, .. } => format!("spawn_agent: {title} ({agent})"),
+            ToolCall::CreateTasks { tasks } => {
+                let titles: Vec<&str> = tasks.iter().map(|task| task.title.as_str()).collect();
+                format!("create_tasks: {}", titles.join(", "))
+            }
+            ToolCall::MessageAgent { task, message, .. } => {
+                format!("message_agent: task {task}: {}", brief(message))
+            }
+            ToolCall::ListTasks => "list_tasks".to_string(),
+            ToolCall::StopTask { task } => format!("stop_task: {task}"),
         }
     }
 }
@@ -208,7 +252,7 @@ pub const UNREADABLE_CALL: &str = "The tool call was not run: its block is incom
 
 /// Explains why `build_call` rejected a call.
 fn describe_bad_call(name: &str, args: &Value) -> String {
-    let schemas = schemas();
+    let schemas = all_schemas();
     let tools = schemas.as_array().map(Vec::as_slice).unwrap_or_default();
     let named = |tool: &&Value| tool.pointer("/function/name").and_then(Value::as_str) == Some(name);
     let list = |values: Vec<&str>| values.join(", ");
@@ -469,13 +513,61 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
         "ask_user" | "question" => ToolCall::AskUser {
             questions: question::from_args(args)?,
         },
+        "spawn_agent" => ToolCall::SpawnAgent {
+            agent: opt_str(args, "agent").unwrap_or_else(|| "general".to_string()),
+            title: line(args, "title")?,
+            prompt: opt_str(args, "prompt")?,
+        },
+        "create_tasks" => ToolCall::CreateTasks {
+            tasks: args
+                .get("tasks")?
+                .as_array()?
+                .iter()
+                .map(|task| {
+                    Some(TaskSpec {
+                        title: line(task, "title")?,
+                        prompt: opt_str(task, "prompt")?,
+                        steps: task
+                            .get("steps")?
+                            .as_array()?
+                            .iter()
+                            .map(|step| step.as_str().map(|step| step.trim().to_string()))
+                            .collect::<Option<_>>()?,
+                        after: match task.get("after") {
+                            Some(Value::Number(id)) => Some(id.to_string()),
+                            _ => line(task, "after"),
+                        },
+                    })
+                })
+                .collect::<Option<_>>()?,
+        },
+        "message_agent" => ToolCall::MessageAgent {
+            task: opt_usize(args, "task")?,
+            agent: opt_str(args, "agent"),
+            message: opt_str(args, "message")?,
+        },
+        "list_tasks" => ToolCall::ListTasks,
+        "stop_task" => ToolCall::StopTask { task: opt_usize(args, "task")? },
         _ => return None,
     };
     Some(call)
 }
 
-/// JSON schemas for native (OpenAI-style) function calling.
-pub fn schemas() -> Value {
+/// JSON schemas for native (OpenAI-style) function calling. `only` limits them
+/// to what an agent may use.
+pub fn schemas(only: Option<&[&str]>) -> Value {
+    let mut all = all_schemas();
+    if let (Some(only), Some(list)) = (only, all.as_array_mut()) {
+        list.retain(|tool| {
+            tool.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| only.contains(&name))
+        });
+    }
+    all
+}
+
+fn all_schemas() -> Value {
     fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
         json!({
             "type": "function",
@@ -566,6 +658,48 @@ pub fn schemas() -> Value {
                 },
             }),
             &["questions"]),
+        tool("spawn_agent",
+            "Start an agent in the background on one piece of work. It cannot see this chat, so \
+             the prompt must hold everything it needs. You get a notice when it ends.",
+            json!({
+                "agent": {"type": "string"},
+                "title": {"type": "string", "description": "A few words."},
+                "prompt": {"type": "string"},
+            }),
+            &["agent", "title", "prompt"]),
+        tool("create_tasks",
+            "Queue several tasks, each passing through one or more agents in order, such as \
+             [\"coder\", \"reviewer\"]. An agent works on one task at a time and takes the next as \
+             soon as it hands one over; `coder#2` is a second coder. A reviewer sends a task \
+             back when it needs changes. You get a notice when each task ends.",
+            json!({
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "A few words."},
+                            "prompt": {"type": "string", "description": "Everything the agents need; they cannot see this chat."},
+                            "steps": {"type": "array", "items": {"type": "string"}, "description": "Agents, in order."},
+                            "after": {"type": "string", "description": "Title or number of a task this one builds on. Leave out when independent."},
+                        },
+                        "required": ["title", "prompt", "steps"],
+                    },
+                },
+            }),
+            &["tasks"]),
+        tool("message_agent",
+            "Send a message about a task. A task that has ended starts again with it.",
+            json!({
+                "task": {"type": "integer"},
+                "agent": {"type": "string", "description": "Which of its agents; by default the one working."},
+                "message": {"type": "string"},
+            }),
+            &["task", "message"]),
+        tool("list_tasks", "Show every task and its status.", json!({}), &[]),
+        tool("stop_task", "Stop a task. Its work so far is kept.",
+            json!({"task": {"type": "integer"}}), &["task"]),
     ])
 }
 
@@ -585,6 +719,7 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
             run_grep(cwd, pattern, path.as_deref(), glob.as_deref(), *ignore_case)
         }
         ToolCall::AskUser { .. } => question::DECLINED.to_string(),
+        _ => format!("{} is not available here.", call.name()),
     }
 }
 
@@ -593,6 +728,12 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// A string argument on one line, for titles.
+fn line(args: &Value, key: &str) -> Option<String> {
+    let text = args.get(key)?.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
 }
 
 /// Some models send numbers as strings.
