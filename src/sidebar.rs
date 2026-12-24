@@ -711,6 +711,42 @@ mod tests {
     }
 
     #[test]
+    fn shell_styling_stays_off_while_messaging_an_open_agent() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            let text = screen(&mut app, 140, 34);
+            assert!(text.contains("message reviewer about task 2"), "{text}");
+
+            for ch in "!ls".chars() {
+                press(&mut app, KeyCode::Char(ch));
+            }
+            assert!(!app.shell_mode());
+            let text = screen(&mut app, 140, 34);
+            assert!(text.contains("!ls"), "{text}");
+            assert!(!text.contains("esc exit shell mode"), "{text}");
+            assert!(!text.contains("Run a command"), "{text}");
+            assert!(!text.contains("how does app.rs work?"), "{text}");
+
+            app.input.clear();
+            press(&mut app, KeyCode::Char('!'));
+            assert!(!app.shell_mode());
+            let glyph = match provider {
+                ProviderId::Claude => "❯",
+                ProviderId::OpencodeGo => ">",
+                ProviderId::Antigravity => "✦",
+            };
+            let text = screen(&mut app, 140, 34);
+            assert!(text.contains(&format!("{glyph} !")), "{text}");
+            assert!(!text.contains("Run a command"), "{text}");
+            assert!(!text.contains("how does app.rs work?"), "{text}");
+            assert!(!text.contains("esc exit shell mode"), "{text}");
+        }
+    }
+
+    #[test]
     fn j_and_k_type_without_focus() {
         for provider in ProviderId::ALL {
             let mut app = busy_board(provider);

@@ -183,13 +183,13 @@ impl Row {
     }
 
     /// Leaves out the prompt and the drawn cursor.
-    fn input(mut self) -> Self {
+    fn input(mut self, start: u16) -> Self {
         for cell in &mut self.cells {
             if cell.symbol == "▌" {
                 cell.symbol = " ".into();
             }
         }
-        self.start = 2;
+        self.start = start;
         self.end = self.text_end(blank);
         self
     }
@@ -327,7 +327,7 @@ pub fn draw_screen(
     buf: &mut Buffer,
     selection: &mut Selection,
     area: Rect,
-    input: Option<&str>,
+    input: Option<(&str, u16)>,
     bg: Option<Color>,
 ) -> Option<String> {
     if buf.area.intersection(area) != area {
@@ -335,14 +335,14 @@ pub fn draw_screen(
     }
     let read = |buf: &Buffer, y: usize| {
         let row = Row::read(buf, area, y as u16);
-        if input.is_some() { row.input() } else { row.boxed() }
+        if let Some((_, start)) = input { row.input(start) } else { row.boxed() }
     };
     let (top, bottom) = (area.y as usize, area.bottom() as usize);
     let (first, last) =
         selection.bounds(|row| (top..bottom).contains(&row).then(|| read(buf, row)));
     let rows: Vec<Row> = (top..bottom).map(|y| read(buf, y)).collect();
     let wide: Vec<String> = input
-        .map(|text| text.split('\n').map(str::to_string).collect())
+        .map(|(text, _)| text.split('\n').map(str::to_string).collect())
         .unwrap_or_default();
     let text = join(&rows, top, &wide, first, last);
     if selection.copied.as_ref().is_some_and(|copied| *copied != text) {
