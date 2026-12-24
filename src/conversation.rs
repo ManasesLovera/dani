@@ -80,6 +80,8 @@ pub struct Conversation {
     pub running_tool: Option<ToolCall>,
     pub tool_rx: Option<Receiver<String>>,
     tool_cancel: Option<Arc<AtomicBool>>,
+    /// The result and cancel flag of the user's running `!` command.
+    pub shell: Option<(Receiver<String>, Arc<AtomicBool>)>,
     pub context_used_pct: Option<f32>,
     pub context_tokens: Option<u64>,
     /// USD spent in this session, accumulated across turns.
@@ -133,6 +135,7 @@ impl Conversation {
             running_tool: None,
             tool_rx: None,
             tool_cancel: None,
+            shell: None,
             context_used_pct: None,
             context_tokens: None,
             session_cost_usd: 0.0,
@@ -156,6 +159,9 @@ impl Conversation {
     /// Ends whatever is running, including its processes, and drops its result.
     pub fn stop(&mut self) {
         for cancel in [self.stream_cancel.take(), self.tool_cancel.take()].into_iter().flatten() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some((_, cancel)) = self.shell.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         self.stream_rx = None;
@@ -300,9 +306,9 @@ impl Conversation {
         thread::spawn(move || backend(request, tx, worker_cancel));
     }
 
-    /// True while a response is streaming or a tool is executing.
+    /// True while a response is streaming or a tool or `!` command is running.
     pub fn busy(&self) -> bool {
-        self.streaming || self.running_tool.is_some()
+        self.streaming || self.running_tool.is_some() || self.shell.is_some()
     }
 
     /// The current turn is still going, or waits for the user.
@@ -314,6 +320,12 @@ impl Conversation {
     }
 
     pub fn interrupt(&mut self) {
+        if let Some((_, cancel)) = &self.shell {
+            // `poll_shell` picks up what it printed so far.
+            cancel.store(true, Ordering::Relaxed);
+            return;
+        }
+
         if self.running_tool.take().is_some() {
             if let Some(cancel) = self.tool_cancel.take() {
                 cancel.store(true, Ordering::Relaxed);
@@ -379,6 +391,58 @@ impl Conversation {
         self.running_tool = None;
         self.push_tool_result(result);
         self.advance_tools();
+    }
+
+    /// Runs a command the user typed. The model only sees it with the next turn.
+    pub fn run_shell(&mut self, command: &str) {
+        let args = serde_json::json!({ "command": command }).to_string();
+        self.messages.push(ChatMessage {
+            role: Role::Shell,
+            text: String::new(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: vec![tools::Block::native("bash", &args, false)],
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+        });
+        self.turn_started = Some(Instant::now());
+        self.turn_tokens = 0;
+        self.scroll = 0;
+
+        let (tx, rx) = channel();
+        let call = ToolCall::Bash { command: command.to_string() };
+        let cwd = self.cwd.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.shell = Some((rx, cancel.clone()));
+        thread::spawn(move || {
+            let _ = tx.send(tools::execute(&call, &cwd, &cancel));
+        });
+    }
+
+    pub fn poll_shell(&mut self) {
+        let Some((rx, cancel)) = &self.shell else {
+            return;
+        };
+        let mut result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => "Command stopped unexpectedly.".to_string(),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            result.truncate(result.trim_end().len());
+            result.push_str("\nInterrupted.");
+        }
+        self.shell = None;
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Shell)
+        {
+            message.text = result;
+        }
     }
 
     pub fn push_tool_result(&mut self, text: String) {
@@ -611,6 +675,9 @@ impl Conversation {
         // Calls of the latest reply that have no result yet, with the model
         // that made each call.
         let mut open: VecDeque<(String, Option<String>)> = VecDeque::new();
+        // `!` commands join the user turn after them, so they never add a
+        // second user turn in a row, which some models reject.
+        let mut shell = String::new();
 
         for (index, message) in self.messages.iter().enumerate() {
             match message.role {
@@ -618,7 +685,7 @@ impl Conversation {
                     close_calls(&mut turns, &mut open);
                     turns.push(ChatTurn {
                         role: TurnRole::User,
-                        text: message.text.clone(),
+                        text: std::mem::take(&mut shell) + &message.text,
                         images: message.images.clone(),
                         reasoning: String::new(),
                         native: None,
@@ -671,7 +738,7 @@ impl Conversation {
                     close_calls(&mut turns, &mut open);
                     turns.push(ChatTurn {
                         role: TurnRole::User,
-                        text: format!(
+                        text: std::mem::take(&mut shell) + &format!(
                             "[dani notice · {} · not typed by the user]\n{}\n\nTell the user in a \
                              few words how it went. Do not redo or check the work unless asked.",
                             message.at.as_deref().unwrap_or_default(),
@@ -696,6 +763,11 @@ impl Conversation {
                         message.at.clone(),
                     ));
                 }
+                Role::Shell => shell.push_str(&format!(
+                    "[The user ran this shell command themselves]\n$ {}\n{}\n[End of output]\n\n",
+                    message.shell_command(),
+                    message.text.trim_end()
+                )),
                 _ => {}
             }
         }
