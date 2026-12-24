@@ -60,12 +60,8 @@ fn built_in() -> Vec<AgentDef> {
                 "coder",
                 "writes code on a git branch of its own",
                 "Make the change the task asks for, following the conventions of the project. \
-             Run the checks that cover it when the permission mode allows. You work in your \
-             own git worktree on a branch named conventionally (`type/slug`, such as \
-             `fix/login`). Commit your work on that branch using Conventional Commits \
-             (`type(scope): summary`, such as `feat(tui): add jump to bottom`); never push, \
-             merge or switch branches. Report what changed, what you checked and anything \
-             left open.",
+             Run the checks that cover it when the permission mode allows. Commit your work \
+             on your branch. Report what changed, what you checked and anything left open.",
                 &TOOLS,
             )
         },
