@@ -2,12 +2,14 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use regex::Regex;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
+use crate::process;
 use crate::question::{self, Question};
 
 const MAX_OUTPUT: usize = 20_000;
@@ -143,7 +145,8 @@ pub fn decision(mode: &str, call: &ToolCall) -> ToolDecision {
 
     match mode {
         "plan" if writes => ToolDecision::Block,
-        "manual" if writes => ToolDecision::Confirm,
+        // "ask" is the same mode under OpenCode Go's and Antigravity's name.
+        "manual" | "ask" if writes => ToolDecision::Confirm,
         "acceptEdits" if matches!(call, ToolCall::Bash { .. }) => ToolDecision::Confirm,
         _ => ToolDecision::Allow,
     }
@@ -566,33 +569,21 @@ pub fn schemas() -> Value {
     ])
 }
 
-pub fn execute(call: &ToolCall) -> String {
+/// Runs a call in `cwd`. Setting `cancel` kills a command that is still going.
+pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
     match call {
-        ToolCall::Bash { command } => run_bash(command),
-        ToolCall::ReadFile {
-            path,
-            offset,
-            limit,
-        } => run_read(path, *offset, *limit),
-        ToolCall::WriteFile { path, content } => run_write(path, content),
-        ToolCall::EditFile {
-            path,
-            old_string,
-            new_string,
-            replace_all,
-        } => run_edit(path, old_string, new_string, *replace_all),
-        ToolCall::SearchWeb {
-            query,
-            num_results,
-        } => run_search(query, *num_results),
+        ToolCall::Bash { command } => run_bash(command, cwd, cancel),
+        ToolCall::ReadFile { path, offset, limit } => run_read(cwd, path, *offset, *limit),
+        ToolCall::WriteFile { path, content } => run_write(cwd, path, content),
+        ToolCall::EditFile { path, old_string, new_string, replace_all } => {
+            run_edit(cwd, path, old_string, new_string, *replace_all)
+        }
+        ToolCall::SearchWeb { query, num_results } => run_search(query, *num_results),
         ToolCall::FetchWeb { url } => run_fetch(url),
-        ToolCall::Glob { pattern, path } => run_glob(pattern, path.as_deref()),
-        ToolCall::Grep {
-            pattern,
-            path,
-            glob,
-            ignore_case,
-        } => run_grep(pattern, path.as_deref(), glob.as_deref(), *ignore_case),
+        ToolCall::Glob { pattern, path } => run_glob(cwd, pattern, path.as_deref()),
+        ToolCall::Grep { pattern, path, glob, ignore_case } => {
+            run_grep(cwd, pattern, path.as_deref(), glob.as_deref(), *ignore_case)
+        }
         ToolCall::AskUser { .. } => question::DECLINED.to_string(),
     }
 }
@@ -618,7 +609,7 @@ const MAX_GREP_MATCHES: usize = 200;
 const MAX_GREP_FILE_BYTES: u64 = 2_000_000;
 
 /// Walks `root` honoring `.gitignore`, optionally restricted by a glob.
-fn walker(root: &str, glob: Option<&str>) -> Result<ignore::Walk, String> {
+fn walker(root: &Path, glob: Option<&str>) -> Result<ignore::Walk, String> {
     let mut builder = ignore::WalkBuilder::new(root);
     if let Some(glob) = glob {
         let mut overrides = ignore::overrides::OverrideBuilder::new(root);
@@ -634,9 +625,15 @@ fn walker(root: &str, glob: Option<&str>) -> Result<ignore::Walk, String> {
     Ok(builder.build())
 }
 
-fn run_glob(pattern: &str, path: Option<&str>) -> String {
+/// Files in the working directory are listed relative to it.
+fn shown_path(cwd: &Path, path: &Path) -> String {
+    let path = path.strip_prefix(cwd).unwrap_or(path);
+    path.strip_prefix(".").unwrap_or(path).display().to_string()
+}
+
+fn run_glob(cwd: &Path, pattern: &str, path: Option<&str>) -> String {
     let root = path.unwrap_or(".");
-    let walk = match walker(root, Some(pattern)) {
+    let walk = match walker(&cwd.join(root), Some(pattern)) {
         Ok(walk) => walk,
         Err(err) => return err,
     };
@@ -651,7 +648,7 @@ fn run_glob(pattern: &str, path: Option<&str>) -> String {
             .ok()
             .and_then(|meta| meta.modified().ok())
             .unwrap_or(std::time::UNIX_EPOCH);
-        files.push((modified, entry.path().display().to_string()));
+        files.push((modified, shown_path(cwd, entry.path())));
     }
 
     if files.is_empty() {
@@ -672,7 +669,13 @@ fn run_glob(pattern: &str, path: Option<&str>) -> String {
     truncate(lines.join("\n"))
 }
 
-fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: bool) -> String {
+fn run_grep(
+    cwd: &Path,
+    pattern: &str,
+    path: Option<&str>,
+    glob: Option<&str>,
+    ignore_case: bool,
+) -> String {
     let regex = match regex::RegexBuilder::new(pattern)
         .case_insensitive(ignore_case)
         .build()
@@ -682,7 +685,7 @@ fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: 
     };
 
     let root = path.unwrap_or(".");
-    let walk = match walker(root, glob) {
+    let walk = match walker(&cwd.join(root), glob) {
         Ok(walk) => walk,
         Err(err) => return err,
     };
@@ -711,7 +714,7 @@ fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: 
                 }
                 matches += 1;
                 let shown: String = line.trim().chars().take(300).collect();
-                lines.push(format!("{}:{}: {shown}", entry.path().display(), index + 1));
+                lines.push(format!("{}:{}: {shown}", shown_path(cwd, entry.path()), index + 1));
             }
         }
     }
@@ -722,22 +725,11 @@ fn run_grep(pattern: &str, path: Option<&str>, glob: Option<&str>, ignore_case: 
     truncate(lines.join("\n"))
 }
 
-fn run_bash(command: &str) -> String {
-    let output = Command::new("timeout")
-        .arg("120")
-        .arg("sh")
-        .arg("-c")
-        .arg(command)
-        .output();
-
-    let output = match output {
+fn run_bash(command: &str, cwd: &Path, cancel: &AtomicBool) -> String {
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(command).current_dir(cwd);
+    let output = match process::output(&mut shell, Duration::from_secs(120), cancel) {
         Ok(output) => output,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            match Command::new("sh").arg("-c").arg(command).output() {
-                Ok(output) => output,
-                Err(err) => return format!("Failed to run command: {err}"),
-            }
-        }
         Err(err) => return format!("Failed to run command: {err}"),
     };
 
@@ -757,15 +749,14 @@ fn run_bash(command: &str) -> String {
         text = "(no output)".to_string();
     }
     let code = output
-        .status
-        .code()
+        .code
         .map(|code| code.to_string())
         .unwrap_or_else(|| "signal".to_string());
     truncate(format!("exit {code}\n{text}"))
 }
 
-fn run_read(path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
-    match fs::read_to_string(path) {
+fn run_read(cwd: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
+    match fs::read_to_string(cwd.join(path)) {
         Ok(text) => page(&text, offset, limit),
         Err(err) => format!("Error reading {path}: {err}"),
     }
@@ -814,25 +805,33 @@ fn page(text: &str, offset: Option<usize>, limit: Option<usize>) -> String {
     out
 }
 
-fn run_write(path: &str, content: &str) -> String {
-    if let Some(parent) = Path::new(path).parent()
+fn run_write(cwd: &Path, path: &str, content: &str) -> String {
+    let file = cwd.join(path);
+    if let Some(parent) = file.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = fs::create_dir_all(parent);
     }
 
-    match fs::write(path, content) {
+    match fs::write(&file, content) {
         Ok(()) => format!("Wrote {} bytes to {path}", content.len()),
         Err(err) => format!("Error writing {path}: {err}"),
     }
 }
 
-fn run_edit(path: &str, old_string: &str, new_string: &str, replace_all: bool) -> String {
+fn run_edit(
+    cwd: &Path,
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> String {
+    let file = cwd.join(path);
     if old_string.is_empty() {
         return "Error: old_string must not be empty.".to_string();
     }
 
-    let content = match fs::read_to_string(path) {
+    let content = match fs::read_to_string(&file) {
         Ok(content) => content,
         Err(err) => return format!("Error reading {path}: {err}"),
     };
@@ -853,7 +852,7 @@ fn run_edit(path: &str, old_string: &str, new_string: &str, replace_all: bool) -
         content.replacen(old_string, new_string, 1)
     };
 
-    match fs::write(path, &updated) {
+    match fs::write(&file, &updated) {
         Ok(()) => {
             let replaced = if replace_all { matches } else { 1 };
             format!("Replaced {replaced} occurrence(s) in {path}.")
@@ -1281,6 +1280,33 @@ mod tests {
     }
 
     #[test]
+    fn ask_mode_asks_before_changing_anything() {
+        let bash = ToolCall::Bash { command: "ls".into() };
+        let read = ToolCall::ReadFile { path: "a".into(), offset: None, limit: None };
+        assert_eq!(decision("ask", &bash), ToolDecision::Confirm);
+        assert_eq!(decision("ask", &read), ToolDecision::Allow);
+    }
+
+    #[test]
+    fn calls_run_in_the_given_folder() {
+        let dir = std::env::temp_dir().join(format!("dani-cwd-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let run = |call: ToolCall| execute(&call, &dir, &AtomicBool::new(false));
+        run(ToolCall::WriteFile { path: "sub/a.txt".into(), content: "one".into() });
+        assert!(dir.join("sub/a.txt").exists());
+        let edit = ToolCall::EditFile {
+            path: "sub/a.txt".into(),
+            old_string: "one".into(),
+            new_string: "two".into(),
+            replace_all: false,
+        };
+        assert!(run(edit).starts_with("Replaced 1"));
+        assert_eq!(run(ToolCall::Bash { command: "cat sub/a.txt".into() }), "exit 0\ntwo");
+        assert_eq!(run(ToolCall::Glob { pattern: "**/*.txt".into(), path: None }), "sub/a.txt");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn parses_search_call() {
         let text = "<tool_call>\n{\"name\":\"search_web\",\"arguments\":{\"query\":\"rust async\",\"num_results\":3}}\n</tool_call>";
         let parsed = parse(text).expect("parses");
@@ -1334,10 +1360,10 @@ mod tests {
         fs::write(&path, "red red blue").unwrap();
         let path_str = path.to_string_lossy().to_string();
 
-        let non_unique = run_edit(&path_str, "red", "green", false);
+        let non_unique = run_edit(Path::new("/"), &path_str, "red", "green", false);
         assert!(non_unique.contains("matches 2 times"));
 
-        let replaced = run_edit(&path_str, "red", "green", true);
+        let replaced = run_edit(Path::new("/"), &path_str, "red", "green", true);
         assert!(replaced.contains("Replaced 2"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "green green blue");
 
@@ -1377,16 +1403,16 @@ mod tests {
         fs::write(dir.join("c.txt"), "fn gamma\n").unwrap();
         let root = dir.to_string_lossy().to_string();
 
-        let globbed = run_glob("**/*.rs", Some(&root));
+        let globbed = run_glob(Path::new("/"), "**/*.rs", Some(&root));
         assert!(globbed.contains("a.rs") && globbed.contains("b.rs"));
         assert!(!globbed.contains("c.txt"));
 
-        let hits = run_grep("fn beta", Some(&root), Some("*.rs"), true);
+        let hits = run_grep(Path::new("/"), "fn beta", Some(&root), Some("*.rs"), true);
         assert!(hits.contains("b.rs:1:"));
         assert!(!hits.contains("a.rs"));
 
-        assert!(run_grep("nomatch", Some(&root), None, false).starts_with("No matches"));
-        assert!(run_grep("(", Some(&root), None, false).starts_with("Invalid regex"));
+        assert!(run_grep(Path::new("/"), "nomatch", Some(&root), None, false).starts_with("No matches"));
+        assert!(run_grep(Path::new("/"), "(", Some(&root), None, false).starts_with("Invalid regex"));
 
         let _ = fs::remove_dir_all(&dir);
     }

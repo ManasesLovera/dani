@@ -1,7 +1,5 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,15 +11,14 @@ use ratatui::layout::Rect;
 use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
+use crate::conversation::Conversation;
 use crate::images::{self, ClipboardContent, ImageAttachment};
 use crate::input::{InputEvent, MouseInput, MouseKind};
-use crate::llm::{
-    self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, NativeReply, TurnRole,
-};
+use crate::llm;
 use crate::question::{self, Outcome};
 use crate::selection::{self, Pos, Region, Selection, Unit};
 use crate::theme;
-use crate::tools::{self, ToolCall};
+use crate::tools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -177,6 +174,8 @@ pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach,
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub struct App {
+    /// The chat the user talks to. `App` dereferences to it.
+    pub chat: Conversation,
     pub screen: Screen,
     pub should_quit: bool,
     pub input: String,
@@ -204,12 +203,6 @@ pub struct App {
     pub queue: VecDeque<QueuedPrompt>,
     pub input_area: Rect,
     pub slash_selected: usize,
-    pub messages: Vec<ChatMessage>,
-    pub provider: ProviderId,
-    pub model: &'static str,
-    pub path: String,
-    pub effort: &'static str,
-    pub mode_index: [usize; 3],
     pub last_models: [&'static str; 3],
     pub agents: u8,
     pub picker: Option<Picker>,
@@ -217,41 +210,24 @@ pub struct App {
     pub theme_picker: Option<ThemePicker>,
     pub theme_choice: usize,
     pub auth_status: [AuthStatus; 3],
-    pub streaming: bool,
-    pub stream_rx: Option<Receiver<LlmEvent>>,
-    pub stream_cancel: Option<Arc<AtomicBool>>,
-    pub pending_tool: Option<ToolCall>,
-    /// The Claude approval sheet has "No" highlighted instead of "Yes".
-    pub deny_selected: bool,
-    /// Questions from the model that the user is answering.
-    pub question: Option<question::Prompt>,
-    /// When the current turn's prompt was sent.
-    pub turn_started: Option<Instant>,
-    /// Tokens generated this turn, as reported by the provider.
-    turn_tokens: u64,
-    /// The provider already reported the tokens of the current reply.
-    reply_counted: bool,
-    /// Calls from the current reply still waiting their turn, in order.
-    tool_queue: VecDeque<tools::Block>,
-    pub running_tool: Option<ToolCall>,
-    pub tool_rx: Option<Receiver<String>>,
-    pub scroll: u16,
     pub tick: u64,
     pub last_key_tick: u64,
-    pub context_used_pct: Option<f32>,
-    pub context_tokens: Option<u64>,
-    /// USD spent in this session, accumulated across turns.
-    pub session_cost_usd: f64,
-    pub five_hour_used_pct: Option<f32>,
-    pub five_hour_resets_at: Option<u64>,
-    pub seven_day_used_pct: Option<f32>,
     usage_rx: Option<Receiver<llm::UsageUpdate>>,
     next_usage_refresh: Option<Instant>,
-    pub claude_session: Option<ClaudeSession>,
-    /// Sent to OpenCode Go with every request of this chat.
-    opencode_session: String,
-    claude_inflight: bool,
-    claude_failed: bool,
+}
+
+impl std::ops::Deref for App {
+    type Target = Conversation;
+
+    fn deref(&self) -> &Conversation {
+        &self.chat
+    }
+}
+
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Conversation {
+        &mut self.chat
+    }
 }
 
 impl App {
@@ -330,7 +306,11 @@ impl App {
             });
         }
 
+        let mut chat = Conversation::new(provider, model, "medium");
+        chat.messages = messages;
+
         Self {
+            chat,
             screen: Screen::Splash,
             should_quit: false,
             input: String::new(),
@@ -349,12 +329,6 @@ impl App {
             queue: VecDeque::new(),
             input_area: Rect::default(),
             slash_selected: 0,
-            messages,
-            provider,
-            model,
-            path: "~/".to_string(),
-            effort: "medium",
-            mode_index: [0; 3],
             last_models,
             agents: 0,
             picker: None,
@@ -362,33 +336,10 @@ impl App {
             theme_picker: None,
             theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
-            streaming: false,
-            stream_rx: None,
-            stream_cancel: None,
-            pending_tool: None,
-            deny_selected: false,
-            question: None,
-            turn_started: None,
-            turn_tokens: 0,
-            reply_counted: false,
-            tool_queue: VecDeque::new(),
-            running_tool: None,
-            tool_rx: None,
-            scroll: 0,
             tick: 0,
             last_key_tick: 0,
-            context_used_pct: None,
-            context_tokens: None,
-            session_cost_usd: 0.0,
-            five_hour_used_pct: None,
-            five_hour_resets_at: None,
-            seven_day_used_pct: None,
             usage_rx: None,
             next_usage_refresh: None,
-            claude_session: None,
-            opencode_session: new_opencode_session(),
-            claude_inflight: false,
-            claude_failed: false,
         }
     }
 
@@ -436,24 +387,9 @@ impl App {
         FRAMES[(self.tick as usize / 2) % FRAMES.len()]
     }
 
-    /// Tokens generated this turn; the reply still streaming is estimated.
-    pub fn output_tokens(&self) -> u64 {
-        let live = self
-            .messages
-            .last()
-            .filter(|_| self.streaming && !self.reply_counted)
-            .map_or(0, |message| message.text.len() as u64 / 4);
-        self.turn_tokens + live
-    }
-
     pub fn cursor_visible(&self) -> bool {
         let idle = self.tick.saturating_sub(self.last_key_tick);
         idle < 5 || (self.tick / 5) % 2 == 0
-    }
-
-    pub fn mode(&self) -> &'static str {
-        let modes = self.provider.modes();
-        modes[self.mode_index[self.provider.index()] % modes.len()]
     }
 
     pub fn active_notice(&self) -> Option<&str> {
@@ -622,8 +558,9 @@ impl App {
     pub fn handle_paste(&mut self, raw: String) {
         self.last_key_tick = self.tick;
 
+        let provider = self.provider;
         if let Some(prompt) = &mut self.question {
-            prompt.paste(&raw, self.provider);
+            prompt.paste(&raw, provider);
             return;
         }
 
@@ -635,7 +572,7 @@ impl App {
         }
 
         if let Some(picker) = &mut self.picker {
-            if self.provider != ProviderId::Claude {
+            if provider != ProviderId::Claude {
                 let cleaned = raw.replace(['\r', '\n'], " ");
                 picker.query.push_str(cleaned.trim());
                 picker.selected = 0;
@@ -1104,8 +1041,9 @@ impl App {
         self.picker = None;
         self.commands = None;
         self.select_model(model, true);
+        let provider = self.provider;
         if let Some(prompt) = &mut self.question {
-            prompt.restyle(self.provider);
+            prompt.restyle(provider);
         }
     }
 
@@ -1171,121 +1109,6 @@ impl App {
         }
     }
 
-    fn send_prompt(&mut self, text: String, images: Vec<ImageAttachment>, at: String) {
-        self.messages.push(ChatMessage {
-            role: Role::User,
-            text,
-            images,
-            reasoning: String::new(),
-            calls: Vec::new(),
-            native: false,
-            finish_reason: None,
-            at: Some(at),
-            by: Some(self.model_tag()),
-        });
-
-        self.pending_tool = None;
-        self.question = None;
-        self.tool_queue.clear();
-        self.turn_started = Some(Instant::now());
-        self.turn_tokens = 0;
-        self.send_request();
-    }
-
-    fn send_request(&mut self) {
-        let messages = self.chat_history();
-        let claude = if self.provider == ProviderId::Claude {
-            let session = self.claude_session.get_or_insert_with(|| ClaudeSession {
-                id: llm::new_session_id(),
-                started: false,
-                synced: 0,
-                cost_usd: 0.0,
-            });
-            self.claude_inflight = true;
-            self.claude_failed = false;
-            Some(ClaudeResume {
-                id: session.id.clone(),
-                resume: session.started,
-                skip: session.synced.min(messages.len()),
-            })
-        } else {
-            None
-        };
-        let request = ChatRequest {
-            provider: self.provider,
-            model: self.model.to_string(),
-            effort: self.effort.to_string(),
-            system: self.system_prompt(),
-            messages,
-            session: self.opencode_session.clone(),
-            claude,
-        };
-
-        let (tx, rx) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        self.stream_rx = Some(rx);
-        self.stream_cancel = Some(cancel);
-        self.streaming = true;
-        self.reply_counted = false;
-        self.messages.push(ChatMessage {
-            role: Role::Assistant,
-            text: String::new(),
-            images: Vec::new(),
-            reasoning: String::new(),
-            calls: Vec::new(),
-            native: self.provider == ProviderId::OpencodeGo,
-            finish_reason: None,
-            at: None,
-            by: Some(self.model_tag()),
-        });
-
-        thread::spawn(move || llm::run(request, tx, worker_cancel));
-    }
-
-    /// True while a response is streaming or a tool is executing.
-    pub fn busy(&self) -> bool {
-        self.streaming || self.running_tool.is_some()
-    }
-
-    /// The current turn is still going, or waits for the user.
-    pub fn awaiting(&self) -> bool {
-        self.busy() || self.pending_tool.is_some() || self.question.is_some()
-    }
-
-    fn interrupt(&mut self) {
-        if self.running_tool.take().is_some() {
-            // The worker thread finishes on its own; its result is dropped.
-            self.tool_rx = None;
-            self.tool_queue.clear();
-            self.push_tool_result("Interrupted.".to_string());
-            return;
-        }
-
-        if let Some(cancel) = self.stream_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.stream_rx = None;
-        self.streaming = false;
-        if std::mem::take(&mut self.claude_inflight) {
-            self.claude_session = None;
-        }
-
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|message| message.role == Role::Assistant)
-        {
-            if message.text.is_empty() {
-                message.text = "Interrupted.".to_string();
-            } else {
-                message.text.push_str("\n\nInterrupted.");
-            }
-            message.at.get_or_insert_with(timestamp);
-        }
-    }
-
     fn handle_tool_confirm_key(&mut self, key: KeyEvent) {
         // Only the Claude sheet draws numbered options with a highlight.
         let numbered = self.provider == ProviderId::Claude;
@@ -1329,8 +1152,9 @@ impl App {
             KeyCode::PageUp => self.scroll_up(10),
             KeyCode::PageDown => self.scroll_down(10),
             _ => {
+                let provider = self.provider;
                 if let Some(prompt) = &mut self.question {
-                    let outcome = prompt.handle_key(key, self.provider);
+                    let outcome = prompt.handle_key(key, provider);
                     self.close_question(outcome);
                 }
             }
@@ -1347,191 +1171,12 @@ impl App {
         };
         self.scroll = 0;
         if outcome == Outcome::Submit {
-            self.push_tool_result(prompt.result(self.provider));
+            let result = prompt.result(self.provider);
+            self.push_tool_result(result);
             self.advance_tools();
         } else {
             self.push_tool_result(question::DECLINED.to_string());
             self.tool_queue.clear();
-        }
-    }
-
-    fn run_tool(&mut self, call: ToolCall) {
-        let (tx, rx) = channel();
-        let worker_call = call.clone();
-        self.running_tool = Some(call);
-        self.tool_rx = Some(rx);
-        self.scroll = 0;
-
-        thread::spawn(move || {
-            let _ = tx.send(tools::execute(&worker_call));
-        });
-    }
-
-    pub fn poll_tool(&mut self) {
-        let Some(rx) = &self.tool_rx else {
-            return;
-        };
-
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => "Tool stopped unexpectedly.".to_string(),
-        };
-
-        self.tool_rx = None;
-        self.running_tool = None;
-        self.push_tool_result(result);
-        self.advance_tools();
-    }
-
-    fn push_tool_result(&mut self, text: String) {
-        self.messages.push(ChatMessage {
-            role: Role::Tool,
-            text,
-            images: Vec::new(),
-            reasoning: String::new(),
-            calls: Vec::new(),
-            native: false,
-            finish_reason: None,
-            at: Some(timestamp()),
-            by: None,
-        });
-    }
-
-    fn continue_after_tool(&mut self) {
-        self.scroll = 0;
-        self.send_request();
-    }
-
-    fn finish_response(&mut self) {
-        self.finish_assistant();
-
-        let Some(index) = self
-            .messages
-            .iter()
-            .rposition(|message| message.role == Role::Assistant)
-        else {
-            return;
-        };
-
-        let message = &self.messages[index];
-        let Some(parsed) = message.parsed() else {
-            if message.broken_call().is_some() {
-                self.push_tool_result(tools::UNREADABLE_CALL.to_string());
-                self.continue_after_tool();
-            }
-            return;
-        };
-
-        self.tool_queue = parsed.calls.into();
-        self.advance_tools();
-    }
-
-    /// Works through the queued calls until one has to run or be approved;
-    /// once none are left, the results go back to the model together.
-    fn advance_tools(&mut self) {
-        while let Some(block) = self.tool_queue.pop_front() {
-            let call = match block.call {
-                Ok(call) => call,
-                Err(problem) => {
-                    self.push_tool_result(problem);
-                    continue;
-                }
-            };
-            if let ToolCall::AskUser { questions } = call {
-                self.question = Some(question::Prompt::new(questions));
-                self.scroll = 0;
-                return;
-            }
-            match tools::decision(self.mode(), &call) {
-                tools::ToolDecision::Allow => return self.run_tool(call),
-                tools::ToolDecision::Confirm => {
-                    self.deny_selected = false;
-                    self.pending_tool = Some(call);
-                    return;
-                }
-                tools::ToolDecision::Block => {
-                    let name = call.name();
-                    self.push_tool_result(format!(
-                        "Tool {name} is blocked in {} mode. Do not retry it; answer without it.",
-                        self.mode()
-                    ));
-                }
-            }
-        }
-        self.continue_after_tool();
-    }
-
-    pub fn poll_llm(&mut self) {
-        let Some(rx) = self.stream_rx.take() else {
-            return;
-        };
-
-        let mut keep = true;
-        loop {
-            match rx.try_recv() {
-                Ok(LlmEvent::Delta(text)) => self.append_assistant(&text),
-                Ok(LlmEvent::Reasoning(text)) => self.append_reasoning(&text),
-                Ok(LlmEvent::FinishReason(reason)) => self.set_finish_reason(&reason),
-                Ok(LlmEvent::ToolCall { name, arguments }) => {
-                    self.append_call(&name, &arguments);
-                }
-                Ok(LlmEvent::Usage(usage)) => self.apply_usage_update(usage),
-                Ok(LlmEvent::Error(err)) => {
-                    self.claude_failed = true;
-                    self.set_assistant_error(&err);
-                }
-                Ok(LlmEvent::Done) => {
-                    keep = false;
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    keep = false;
-                    break;
-                }
-            }
-        }
-
-        if keep {
-            self.stream_rx = Some(rx);
-        } else {
-            self.streaming = false;
-            self.stream_cancel = None;
-            self.settle_claude_session();
-            self.finish_response();
-        }
-    }
-
-    fn apply_usage_update(&mut self, usage: llm::UsageUpdate) {
-        if let Some(value) = usage.context_used_pct {
-            self.context_used_pct = Some(value);
-        }
-        if let Some(value) = usage.context_tokens {
-            self.context_tokens = Some(value);
-        }
-        if let Some(value) = usage.output_tokens {
-            self.turn_tokens += value;
-            self.reply_counted = true;
-        }
-        if let Some(value) = usage.cost_usd {
-            self.session_cost_usd += value;
-        }
-        if let Some(total) = usage.claude_total_usd {
-            let before = self
-                .claude_session
-                .as_mut()
-                .map_or(0.0, |session| std::mem::replace(&mut session.cost_usd, total));
-            self.session_cost_usd += (total - before).max(0.0);
-        }
-        if let Some(value) = usage.five_hour_used_pct {
-            self.five_hour_used_pct = Some(value);
-        }
-        if let Some(value) = usage.five_hour_resets_at {
-            self.five_hour_resets_at = Some(value);
-        }
-        if let Some(value) = usage.seven_day_used_pct {
-            self.seven_day_used_pct = Some(value);
         }
     }
 
@@ -1568,273 +1213,6 @@ impl App {
                 let _ = tx.send(usage);
             }
         });
-    }
-
-    /// Records what the Claude session now holds after a Claude request ends.
-    /// A failed call may leave the session half-written, so it is dropped and
-    /// the next Claude call starts a fresh one from the full history.
-    fn settle_claude_session(&mut self) {
-        if !std::mem::take(&mut self.claude_inflight) {
-            return;
-        }
-        if self.claude_failed {
-            self.claude_session = None;
-            return;
-        }
-        let synced = self.chat_history().len();
-        if let Some(session) = &mut self.claude_session {
-            session.started = true;
-            session.synced = synced;
-        }
-    }
-
-    fn chat_history(&self) -> Vec<ChatTurn> {
-        let mut turns = Vec::new();
-        // Calls of the latest reply that have no result yet, with the model
-        // that made each call.
-        let mut open: VecDeque<(String, Option<String>)> = VecDeque::new();
-
-        for (index, message) in self.messages.iter().enumerate() {
-            match message.role {
-                Role::User => {
-                    close_calls(&mut turns, &mut open);
-                    turns.push(ChatTurn {
-                        role: TurnRole::User,
-                        text: message.text.clone(),
-                        images: message.images.clone(),
-                        reasoning: String::new(),
-                        native: None,
-                        tool_call_id: None,
-                        at: message.at.clone(),
-                        by: message.by.clone(),
-                    });
-                }
-                Role::Assistant if !message.text.is_empty() || !message.calls.is_empty() => {
-                    close_calls(&mut turns, &mut open);
-                    let native = message.parsed().map(|parsed| NativeReply {
-                        prose: parsed.text,
-                        calls: parsed
-                            .calls
-                            .into_iter()
-                            .enumerate()
-                            .map(|(nth, block)| NativeCall {
-                                id: format!("call_{index}_{nth}"),
-                                name: block.name,
-                                arguments: block.args.to_string(),
-                            })
-                            .collect(),
-                    });
-                    if let Some(reply) = &native {
-                        open.extend(
-                            reply
-                                .calls
-                                .iter()
-                                .map(|call| (call.id.clone(), message.by.clone())),
-                        );
-                    }
-                    // The CLI providers read calls from the text itself.
-                    let mut text = message.text.clone();
-                    for block in &message.calls {
-                        text.push('\n');
-                        text.push_str(&tools::canonical_block(&block.name, &block.args));
-                    }
-                    turns.push(ChatTurn {
-                        role: TurnRole::Assistant,
-                        text,
-                        images: Vec::new(),
-                        reasoning: message.reasoning.clone(),
-                        native,
-                        tool_call_id: None,
-                        at: message.at.clone(),
-                        by: message.by.clone(),
-                    });
-                }
-                Role::Tool => {
-                    let (id, by) = open
-                        .pop_front()
-                        .map_or((None, None), |(id, by)| (Some(id), by));
-                    turns.push(tool_turn(
-                        &message.text,
-                        id,
-                        by,
-                        message.at.clone(),
-                    ));
-                }
-                _ => {}
-            }
-        }
-
-        turns
-    }
-
-    /// The provider and model that tag messages, e.g. "Claude (claude-sonnet-5-6)".
-    fn model_tag(&self) -> String {
-        format!("{} ({})", self.provider.label(), self.model)
-    }
-
-    fn system_prompt(&self) -> String {
-        let intro = format!(
-            "You are dani, a concise coding assistant running in a terminal.\n\
-             Working directory: {}\n\
-             The latest message was sent to you, model {} via {}. If asked what model \
-             you are, answer with that.\n\
-             You can use tools to inspect and modify this computer.\n",
-            self.path,
-            self.model,
-            self.provider.label(),
-        );
-        // Keep this prompt identical between requests: anything that changes, such
-        // as a clock, stops providers from reusing their prompt cache.
-        let context = "Harness: the user can switch provider (Ctrl+O: OpenCode Go, Claude, \
-             Antigravity), model (/model), permission mode (Shift+Tab) and effort (/effort) \
-             at any time, attach images (Ctrl+V, drag-and-drop, /attach), queue messages \
-             while you work, interrupt (Esc) and /clear. You have no subagents, MCP \
-             servers or memory across sessions.\n\
-             Messages carry internal [tags]: user turns name the model they were sent to \
-             and when; assistant turns the model that wrote them; tool results the model \
-             that called. Trust them to say which model handled each message. Do not \
-             mention tags unless asked. The newest tag is about the current time.\n";
-        let outro = format!(
-            "Stay strictly within the user's request: do exactly what was asked and \
-             nothing more. Reading, listing and searching are always fine, including \
-             read-only shell commands. Do not run builds, tests or commands that change \
-             anything, or reformat code, unless asked to.\n\
-             When asked for a change, gather only the context it needs and then make it \
-             with edit_file or write_file. Do not re-read what you already have or \
-             reopen decisions you already made. If a small detail is unclear, pick the \
-             sensible option and mention it at the end. Use ask_user only when a decision \
-             is the user's to make and you cannot go on without it.\n\
-             Current permission mode is {}. Respect it and keep answers brief.",
-            self.mode()
-        );
-
-        // OpenCode Go gets native function calling (see llm::opencode_go), so
-        // the model needs no home-made protocol. The CLI providers do.
-        if self.provider == ProviderId::OpencodeGo {
-            return format!(
-                "{intro}{context}Call independent tools together, such as several file reads. \
-                 Wait for the result when a call depends on it.\n{outro}"
-            );
-        }
-
-        format!(
-            "{intro}{context}\
-             To call tools, end your reply with one block per call and nothing after them. \
-             Put independent calls together, such as several file reads, and wait for \
-             the results when a call depends on them. Each block looks like this:\n\
-             <tool_call>\n\
-             {{\"name\": \"bash\", \"arguments\": {{\"command\": \"ls -la\"}}}}\n\
-             </tool_call>\n\
-             Available tools:\n\
-             - bash: {{\"command\": string}} run a shell command\n\
-             - read_file: {{\"path\": string, \"offset\": number?, \"limit\": number?}} read a file; long files come in pages, offset is the first line\n\
-             - write_file: {{\"path\": string, \"content\": string}} write a file\n\
-             - edit_file: {{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool}} replace text in a file (old_string must be unique unless replace_all is true)\n\
-             - search_web: {{\"query\": string, \"num_results\": number}} search the web with Exa (works without a key)\n\
-             - fetch_web: {{\"url\": string}} fetch a web page and return it as markdown\n\
-             - glob: {{\"pattern\": string, \"path\": string?}} list files matching a glob like **/*.rs, newest first (respects .gitignore)\n\
-             - grep: {{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?}} regex search of file contents, returns path:line: text (respects .gitignore)\n\
-             - ask_user: {{\"questions\": [{{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{{\"label\": string, \"description\": string}}]}}]}} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label\n\
-             After your tools run you receive one \"Tool result:\" message per call, \
-             in order, and should continue.\n{outro}"
-        )
-    }
-
-    fn append_assistant(&mut self, text: &str) {
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|message| message.role == Role::Assistant)
-        {
-            message.text.push_str(text);
-        }
-    }
-
-    fn append_call(&mut self, name: &str, arguments: &str) {
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|message| message.role == Role::Assistant)
-        {
-            // The finish reason always arrives before the calls.
-            let cut_off = message.finish_reason.as_deref() == Some("length");
-            message
-                .calls
-                .push(tools::Block::native(name, arguments, cut_off));
-        }
-    }
-
-    fn append_reasoning(&mut self, text: &str) {
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|message| message.role == Role::Assistant)
-        {
-            message.reasoning.push_str(text);
-        }
-    }
-
-    fn set_finish_reason(&mut self, reason: &str) {
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|message| message.role == Role::Assistant)
-        {
-            message.finish_reason = Some(reason.to_string());
-        }
-    }
-
-    fn set_assistant_error(&mut self, error: &str) {
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|message| message.role == Role::Assistant)
-        {
-            if message.text.is_empty() {
-                message.text = format!("Error: {error}");
-            } else {
-                message.text.push_str(&format!("\n\nError: {error}"));
-            }
-        }
-    }
-
-    fn finish_assistant(&mut self) {
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|message| message.role == Role::Assistant)
-        {
-            message.at.get_or_insert_with(timestamp);
-            if message.text.is_empty() && message.calls.is_empty() {
-                let thought = !message.reasoning.trim().is_empty();
-                message.text = match (message.finish_reason.as_deref(), thought) {
-                    (Some("length"), true) => {
-                        "The model hit the output token limit while reasoning and did not produce an answer."
-                            .to_string()
-                    }
-                    (Some("length"), false) => {
-                        "The model hit the output token limit and did not produce an answer."
-                            .to_string()
-                    }
-                    (Some(reason), true) => format!(
-                        "The model stopped after reasoning without producing an answer (finish_reason: {reason})."
-                    ),
-                    (Some(reason), false) => {
-                        format!("No response text was returned (finish_reason: {reason}).")
-                    }
-                    (None, true) => {
-                        "The model returned reasoning but no response text.".to_string()
-                    }
-                    (None, false) => "No response text was returned.".to_string(),
-                };
-            }
-        }
     }
 
     fn run_command(&mut self, text: &str) {
@@ -1909,13 +1287,13 @@ impl App {
     fn command_effort(&mut self, argument: Option<&str>) {
         let Some(value) = argument else {
             self.cycle_effort(1);
-            self.system(format!("Effort set to {}.", self.effort));
+            self.chat.system(format!("Effort set to {}.", self.chat.effort));
             return;
         };
 
         if let Some(effort) = EFFORTS.iter().find(|effort| **effort == value) {
             self.effort = *effort;
-            self.system(format!("Effort set to {}.", self.effort));
+            self.chat.system(format!("Effort set to {}.", self.chat.effort));
         } else {
             self.system(format!(
                 "Unknown effort '{value}'. Use low, medium, high or xhigh."
@@ -1925,29 +1303,12 @@ impl App {
 
     /// Drops every message in the current session, stopping any work in flight.
     fn clear_session(&mut self) {
-        if let Some(cancel) = self.stream_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.stream_rx = None;
-        self.streaming = false;
-        self.tool_rx = None;
-        self.running_tool = None;
-        self.pending_tool = None;
-        self.question = None;
-        self.tool_queue.clear();
-        self.claude_inflight = false;
-        self.claude_session = None;
-        self.opencode_session = new_opencode_session();
         self.cleanup_temp_images();
+        self.chat.reset();
         self.attachments.clear();
         self.next_image_id = 1;
         self.notice = None;
-        self.messages.clear();
         self.queue.clear();
-        self.scroll = 0;
-        self.context_used_pct = None;
-        self.context_tokens = None;
-        self.session_cost_usd = 0.0;
     }
 
     fn cleanup_temp_images(&self) {
@@ -1973,58 +1334,12 @@ impl App {
         );
     }
 
-    fn system(&mut self, text: String) {
-        self.messages.push(ChatMessage {
-            role: Role::System,
-            text,
-            images: Vec::new(),
-            reasoning: String::new(),
-            calls: Vec::new(),
-            native: false,
-            finish_reason: None,
-            at: None,
-            by: None,
-        });
-    }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
         self.cleanup_temp_images();
     }
-}
-
-fn tool_turn(
-    result: &str,
-    id: Option<String>,
-    by: Option<String>,
-    at: Option<String>,
-) -> ChatTurn {
-    ChatTurn {
-        role: TurnRole::User,
-        text: format!("Tool result:\n{result}"),
-        images: Vec::new(),
-        reasoning: String::new(),
-        native: None,
-        tool_call_id: id,
-        at,
-        by,
-    }
-}
-
-/// Native function calling rejects a history with unanswered calls, which an
-/// interrupted reply or batch leaves behind.
-fn close_calls(
-    turns: &mut Vec<ChatTurn>,
-    open: &mut VecDeque<(String, Option<String>)>,
-) {
-    while let Some((id, by)) = open.pop_front() {
-        turns.push(tool_turn("Not run.", Some(id), by, None));
-    }
-}
-
-fn new_opencode_session() -> String {
-    format!("dani-{}", llm::new_session_id())
 }
 
 /// Keys that move the view and leave the text as it is. The wheel arrives as
@@ -2089,7 +1404,8 @@ mod tool_batch_tests {
         app.messages.clear();
         app.provider = ProviderId::Claude;
         let manual = app.provider.modes().iter().position(|mode| *mode == "manual");
-        app.mode_index[app.provider.index()] = manual.unwrap();
+        let index = app.provider.index();
+        app.mode_index[index] = manual.unwrap();
         app.messages.push(ChatMessage {
             role: Role::Assistant,
             text: text.to_string(),

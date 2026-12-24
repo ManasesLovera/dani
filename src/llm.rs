@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::auth;
 use crate::catalog::{self, ProviderId};
 use crate::images::ImageAttachment;
+use crate::process;
 use crate::tools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub struct ChatRequest {
     pub effort: String,
     pub system: String,
     pub messages: Vec<ChatTurn>,
+    /// Where the CLI providers run.
+    pub cwd: PathBuf,
     /// Stable for the whole chat so OpenCode Go can reuse its prompt cache.
     pub session: String,
     /// Claude Code session to reuse so Anthropic's prompt cache keeps working.
@@ -577,9 +580,10 @@ fn parse_reset(value: &Value) -> Option<u64> {
 fn claude(
     request: &ChatRequest,
     tx: &Sender<LlmEvent>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut command = Command::new("claude");
+    command.current_dir(&request.cwd);
 
     let (prompt, new_turns): (String, &[ChatTurn]) = match &request.claude {
         Some(session) => {
@@ -763,10 +767,11 @@ fn parse_claude_event(
 fn antigravity(
     request: &ChatRequest,
     tx: &Sender<LlmEvent>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let prompt = build_prompt_with_history(request);
     let mut command = Command::new("agy");
+    command.current_dir(&request.cwd);
 
     // Grant workspace read access to parent directories of any attached images
     // (including temporary clipboard files) so `agy`'s multimodal `read_file`
@@ -846,7 +851,7 @@ fn run_json_stream(
     command: &mut Command,
     stdin_payload: Option<&str>,
     tx: &Sender<LlmEvent>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     parser: fn(&Value, &Sender<LlmEvent>, &mut bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let program = command.get_program().to_string_lossy().to_string();
@@ -859,8 +864,7 @@ fn run_json_stream(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = command
-        .spawn()
+    let mut child = process::spawn(command)
         .map_err(|err| format!("could not start {program}: {err}"))?;
 
     // Write large stream-json payloads (e.g. base64 images) on a dedicated
@@ -887,12 +891,13 @@ fn run_json_stream(
         .stdout
         .take()
         .ok_or_else(|| format!("could not read {program} stdout"))?;
+    // The CLI may stay silent for a long time, so the kill cannot wait for a line.
+    child.kill_on(cancel.clone());
     let reader = BufReader::new(stdout);
     let mut saw_text = false;
 
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
             break;
         }
 
@@ -907,7 +912,7 @@ fn run_json_stream(
     }
 
     if cancel.load(Ordering::Relaxed) {
-        let _ = child.kill();
+        child.kill();
     }
 
     if let Some(handle) = stdin_writer {
