@@ -71,3 +71,12 @@ Do not reformat unrelated files; keep diffs minimal.
   code you change. `cargo build` must stay clean.
 - Prefer minimal, idiomatic changes; match the style of the surrounding code.
 - Don't mention internal message `[tags]` unless asked.
+
+### Git workflow
+
+This workflow is specific to dani and is not the harness default.
+
+For all tasks in this repository, the coder opens a pull request when the work
+is ready, then spawns a review agent. The review agent loops with a coder on
+all review findings until they are resolved, and the pull request is
+squash-merged into the default branch (`main`) when ready.
