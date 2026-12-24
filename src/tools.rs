@@ -64,6 +64,7 @@ pub enum ToolCall {
     SetTaskModel { task: usize, agent: Option<String>, model: String },
     ListTasks,
     StopTask { task: usize },
+    DeleteTask { tasks: Vec<usize> },
 }
 
 /// A task as the main agent asks for it.
@@ -96,6 +97,7 @@ impl ToolCall {
             ToolCall::SetTaskModel { .. } => "set_task_model",
             ToolCall::ListTasks => "list_tasks",
             ToolCall::StopTask { .. } => "stop_task",
+            ToolCall::DeleteTask { .. } => "delete_task",
         }
     }
 
@@ -109,6 +111,7 @@ impl ToolCall {
                 | ToolCall::SetTaskModel { .. }
                 | ToolCall::ListTasks
                 | ToolCall::StopTask { .. }
+                | ToolCall::DeleteTask { .. }
         )
     }
 
@@ -188,6 +191,10 @@ impl ToolCall {
             }
             ToolCall::ListTasks => "list_tasks".to_string(),
             ToolCall::StopTask { task } => format!("stop_task: {task}"),
+            ToolCall::DeleteTask { tasks } => {
+                let ids: Vec<String> = tasks.iter().map(usize::to_string).collect();
+                format!("delete_task: {}", ids.join(", "))
+            }
         }
     }
 }
@@ -587,6 +594,9 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
         },
         "list_tasks" => ToolCall::ListTasks,
         "stop_task" => ToolCall::StopTask { task: opt_usize(args, "task")? },
+        "delete_task" => ToolCall::DeleteTask {
+            tasks: args.get("tasks")?.as_array()?.iter().map(number).collect::<Option<_>>()?,
+        },
         _ => return None,
     };
     Some(call)
@@ -738,10 +748,12 @@ fn all_schemas() -> Value {
             }),
             &["tasks"]),
         tool("message_agent",
-            "Send a message about a task. A task that has ended starts again with it.",
+            "Send a message to any agent of a task, at any time. The one working gets it when its \
+             current turn ends, a later one when it starts, and one that already had its turn only \
+             if the task returns to it. A task that has ended starts again with it.",
             json!({
                 "task": {"type": "integer"},
-                "agent": {"type": "string", "description": "Which of its agents; by default the one working."},
+                "agent": {"type": "string", "description": "Which of its agents, such as `coder` or `coder#2`; by default the one whose turn it is."},
                 "message": {"type": "string"},
             }),
             &["task", "message"]),
@@ -760,6 +772,19 @@ fn all_schemas() -> Value {
         tool("list_tasks", "Show every task and its status.", json!({}), &[]),
         tool("stop_task", "Stop a task. Its work so far is kept.",
             json!({"task": {"type": "integer"}}), &["task"]),
+        tool("delete_task",
+            "Delete tasks that have ended from the task list. Only when the user asks for tasks \
+             to be deleted. Stop a queued or running task first. Branches, commits and \
+             uncommitted changes are kept; clean worktrees are removed.",
+            json!({
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "integer"},
+                    "description": "Numbers of the tasks, all in one call.",
+                },
+            }),
+            &["tasks"]),
     ])
 }
 
@@ -796,9 +821,12 @@ fn line(args: &Value, key: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Some models send numbers as strings.
 fn opt_usize(args: &Value, key: &str) -> Option<usize> {
-    let value = args.get(key)?;
+    number(args.get(key)?)
+}
+
+/// Some models send numbers as strings.
+fn number(value: &Value) -> Option<usize> {
     value
         .as_u64()
         .or_else(|| value.as_str()?.trim().parse().ok())
@@ -1530,6 +1558,23 @@ mod tests {
         let read = ToolCall::ReadFile { path: "a".into(), offset: None, limit: None };
         assert_eq!(decision("ask", &bash), ToolDecision::Confirm);
         assert_eq!(decision("ask", &read), ToolDecision::Allow);
+    }
+
+    #[test]
+    fn delete_task_takes_several_numbers_and_is_gated_like_stop_task() {
+        let delete = build_call("delete_task", &json!({"tasks": [1, "2"]})).unwrap();
+        assert!(matches!(&delete, ToolCall::DeleteTask { tasks } if *tasks == [1, 2]));
+        assert_eq!(delete.summary(), "delete_task: 1, 2");
+        assert!(build_call("delete_task", &json!({"tasks": [1, "x"]})).is_none());
+
+        let stop = ToolCall::StopTask { task: 1 };
+        assert_eq!(delete.for_board(), stop.for_board());
+        for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+            assert_eq!(decision(mode, &delete), decision(mode, &stop), "{mode}");
+        }
+        let schema = schemas(Some(&["delete_task"]));
+        let about = schema.pointer("/0/function/description").and_then(Value::as_str).unwrap();
+        assert!(about.contains("Only when the user asks"), "{about}");
     }
 
     #[test]

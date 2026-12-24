@@ -157,12 +157,17 @@ pub fn transcript_lines(
                 lines.push(ui::notice_line(&message.text, theme));
                 lines.push(Line::from(""));
             }
+            Role::Shell => {
+                group.flush(&mut lines, app.tick, theme, width);
+                ui::shell_lines(&mut lines, message, theme, width);
+                lines.push(Line::from(""));
+            }
             Role::User => {
                 group.flush(&mut lines, app.tick, theme, width);
                 user_message(&mut lines, message, theme, width);
             }
             Role::Assistant => {
-                let active = last == Some(index) && app.awaiting();
+                let active = last == Some(index) && app.awaiting() && app.shell.is_none();
                 let results: Vec<&str> = app.messages[index + 1..]
                     .iter()
                     .take_while(|next| !matches!(next.role, Role::User | Role::Assistant))
@@ -453,6 +458,7 @@ fn tool_call(
         Ok(call @ ToolCall::SetTaskModel { .. }) => ("Model", detail(call)),
         Ok(ToolCall::ListTasks) => ("List tasks", String::new()),
         Ok(call @ ToolCall::StopTask { .. }) => ("Stop", detail(call)),
+        Ok(call @ ToolCall::DeleteTask { .. }) => ("Delete", detail(call)),
         _ => (block.name.as_str(), String::new()),
     };
     let error = match (&state, &block.call) {
@@ -531,6 +537,10 @@ fn detail(call: &ToolCall) -> String {
             Some(agent) => format!("task {task} · {agent} · {model}"),
             None => format!("task {task} · {model}"),
         },
+        ToolCall::DeleteTask { tasks } => {
+            let ids: Vec<String> = tasks.iter().map(usize::to_string).collect();
+            format!("task {}", ids.join(", "))
+        }
     }
 }
 
