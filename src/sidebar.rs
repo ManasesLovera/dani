@@ -1,0 +1,668 @@
+//! The task panel on the right: a list of every task, or one of them with
+//! what its agent is doing.
+
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+
+use crate::app::App;
+use crate::catalog::ProviderId;
+use crate::claude_view::{fit, wrap};
+use crate::tasks::{State, Task};
+use crate::theme::Theme;
+use crate::ui;
+
+/// Narrower screens show the panel only on request, over the chat.
+const WIDE: u16 = 110;
+/// Rows of a task in the list, with the blank one after it.
+const ROWS: usize = 3;
+
+#[derive(Default)]
+pub struct Sidebar {
+    /// The user's choice; None shows it when there are tasks and room.
+    shown: Option<bool>,
+    /// Keys go to the panel.
+    pub focused: bool,
+    selected: usize,
+    /// The task on display; None shows the list.
+    open: Option<usize>,
+    /// The step on display; None follows the current one.
+    step: Option<usize>,
+    /// Rows scrolled up from the newest.
+    scroll: u16,
+    pub area: Rect,
+    close: Rect,
+    back: Rect,
+    rows: Vec<(Rect, usize)>,
+}
+
+impl App {
+    fn sidebar_shown(&self, width: u16) -> bool {
+        !self.board.tasks.is_empty() && self.sidebar.shown.unwrap_or(width >= WIDE)
+    }
+
+    pub fn open_sidebar(&mut self) {
+        self.sidebar.shown = Some(true);
+        self.sidebar.focused = true;
+    }
+
+    fn close_sidebar(&mut self) {
+        self.sidebar.shown = Some(false);
+        self.sidebar.focused = false;
+    }
+
+    /// Shows the panel, then moves the keys to it, then hides it.
+    pub fn toggle_sidebar(&mut self) {
+        if self.sidebar.focused {
+            self.close_sidebar();
+        } else {
+            self.open_sidebar();
+        }
+    }
+
+    fn open_task(&mut self, id: usize) {
+        self.sidebar.open = Some(id);
+        self.sidebar.step = None;
+        self.sidebar.scroll = 0;
+        self.sidebar.focused = true;
+        self.sidebar.selected =
+            self.board.tasks.iter().position(|task| task.id == id).unwrap_or_default();
+    }
+
+    /// The task and step on display.
+    fn displayed(&self) -> Option<(&Task, usize)> {
+        let task = self.board.task(self.sidebar.open?)?;
+        Some((task, self.sidebar.step.unwrap_or(task.current).min(task.steps.len() - 1)))
+    }
+
+    /// Who gets what is typed, while a task is open in the panel.
+    pub fn message_target(&self) -> Option<(usize, String)> {
+        let (task, step) = self.displayed().filter(|_| self.sidebar.focused)?;
+        Some((task.id, task.steps[step].worker.clone()))
+    }
+
+    /// Returns true if the key was for the panel.
+    pub fn handle_sidebar_key(&mut self, key: &KeyEvent) -> bool {
+        if !self.sidebar.focused || self.board.tasks.is_empty() || self.input.starts_with('/') {
+            return false;
+        }
+        let ctrl_x = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x');
+        let wheel = key.modifiers.contains(KeyModifiers::ALT);
+        let last = self.board.tasks.len() - 1;
+        self.sidebar.selected = self.sidebar.selected.min(last);
+
+        let Some((task, step)) = self.displayed() else {
+            let selected = self.board.tasks[self.sidebar.selected].id;
+            match key.code {
+                KeyCode::Up => self.sidebar.selected = self.sidebar.selected.saturating_sub(1),
+                KeyCode::Down => self.sidebar.selected = (self.sidebar.selected + 1).min(last),
+                KeyCode::Home => self.sidebar.selected = 0,
+                KeyCode::End => self.sidebar.selected = last,
+                KeyCode::Enter | KeyCode::Right => self.open_task(selected),
+                KeyCode::Esc | KeyCode::Left => {
+                    // On a narrow screen the panel covers the chat.
+                    if self.screen_area.width < WIDE {
+                        self.close_sidebar();
+                    }
+                    self.sidebar.focused = false;
+                }
+                _ if ctrl_x => self.stop_task(selected),
+                _ => {
+                    // Typing goes to the main chat.
+                    if matches!(key.code, KeyCode::Char(_)) && key.modifiers.is_empty() {
+                        self.sidebar.focused = false;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        let (id, steps, worker) = (task.id, task.steps.len(), task.steps[step].worker.clone());
+        let mut scroll = |delta: i32| {
+            self.sidebar.scroll = (i32::from(self.sidebar.scroll) + delta).clamp(0, u16::MAX.into()) as u16;
+        };
+        match key.code {
+            KeyCode::Up => scroll(1),
+            KeyCode::Down => scroll(-1),
+            KeyCode::Char('w') if wheel => scroll(3),
+            KeyCode::Char('s') if wheel => scroll(-3),
+            KeyCode::PageUp => scroll(10),
+            KeyCode::PageDown => scroll(-10),
+            KeyCode::Home => self.sidebar.scroll = u16::MAX,
+            KeyCode::End => self.sidebar.scroll = 0,
+            KeyCode::Tab => {
+                self.sidebar.step = Some((step + 1) % steps);
+                self.sidebar.scroll = 0;
+            }
+            KeyCode::Esc if !self.input.is_empty() => self.input.clear(),
+            KeyCode::Esc | KeyCode::Left => self.sidebar.open = None,
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                let text = self.input.trim().to_string();
+                if text.is_empty() {
+                    return true;
+                }
+                // Agents take no images; leave those for the main chat.
+                match self.board.message(id, Some(&worker), &text) {
+                    Ok(done) => {
+                        self.input.clear();
+                        self.set_notice(done);
+                        self.sidebar.step = None;
+                    }
+                    Err(err) => self.set_notice(format!("Could not send: {err}")),
+                }
+            }
+            _ if ctrl_x => self.stop_task(id),
+            _ => return false,
+        }
+        true
+    }
+
+    fn stop_task(&mut self, id: usize) {
+        let text = self.board.stop(id).unwrap_or_else(|err| format!("Could not stop it: {err}"));
+        self.set_notice(text);
+    }
+
+    /// Returns true if the click landed on something in the panel.
+    pub fn click_sidebar(&mut self, at: (u16, u16)) -> bool {
+        let over = |area: Rect| area.contains(at.into());
+        if !over(self.sidebar.area) {
+            self.sidebar.focused = false;
+            return false;
+        }
+        if over(self.sidebar.close) {
+            self.close_sidebar();
+        } else if over(self.sidebar.back) {
+            self.sidebar.open = None;
+            self.sidebar.focused = true;
+        } else if let Some(&(_, id)) = self.sidebar.rows.iter().find(|(area, _)| over(*area)) {
+            self.open_task(id);
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+/// Columns of the panel when it sits beside the chat.
+fn width(app: &App, screen: u16) -> u16 {
+    if app.sidebar_shown(screen) && screen >= WIDE {
+        (u32::from(screen) * 31 / 100).clamp(36, 72) as u16
+    } else {
+        0
+    }
+}
+
+/// Columns left for the chat.
+pub fn chat_width(app: &App, screen: u16) -> u16 {
+    screen - width(app, screen)
+}
+
+/// Counts for the status bar, while the panel is hidden.
+pub fn summary(app: &App, screen: u16) -> Option<String> {
+    if app.board.tasks.is_empty() || app.sidebar_shown(screen) {
+        return None;
+    }
+    Some(format!("{} · ctrl+t", counts(app)))
+}
+
+fn counts(app: &App) -> String {
+    let approval = app.board.tasks.iter().filter(|task| task.needs_approval()).count();
+    let parts = [
+        (approval, "to approve"),
+        (app.board.count(State::NeedsYou), "need you"),
+        (app.board.count(State::Running) - approval, "running"),
+        (app.board.count(State::Queued), "queued"),
+        (app.board.count(State::Done), "done"),
+        (app.board.count(State::Failed), "failed"),
+        (app.board.count(State::Stopped), "stopped"),
+    ];
+    let parts: Vec<String> = parts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect();
+    parts.join(" · ")
+}
+
+fn duration(elapsed: Duration) -> String {
+    match elapsed.as_secs() {
+        secs if secs < 60 => format!("{secs}s"),
+        secs if secs < 3600 => format!("{}m {}s", secs / 60, secs % 60),
+        secs => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+fn fg(color: Color) -> Style {
+    Style::default().fg(color)
+}
+
+fn title_style(app: &App, theme: Theme) -> Style {
+    let color = if app.provider == ProviderId::Claude && theme.bg == Color::Reset {
+        Color::Rgb(72, 150, 140)
+    } else {
+        theme.accent
+    };
+    fg(color).add_modifier(Modifier::BOLD)
+}
+
+fn glyph(app: &App, task: &Task, theme: Theme) -> Span<'static> {
+    let (glyph, color) = match task.state {
+        State::Running if task.needs_approval() => ("!", theme.warn),
+        State::Running => (app.spinner(), theme.accent),
+        State::Queued => ("○", theme.muted),
+        State::NeedsYou => ("!", theme.warn),
+        State::Done => ("✔", theme.ok),
+        State::Failed => ("✗", theme.warn),
+        State::Stopped => ("■", theme.muted),
+    };
+    Span::styled(format!("{glyph} "), fg(color).add_modifier(Modifier::BOLD))
+}
+
+/// What to say about the state, beyond its glyph.
+fn state_text(app: &App, task: &Task) -> String {
+    match task.state {
+        State::Running if task.needs_approval() => "needs approval".to_string(),
+        State::Running if task.rounds > 0 => format!("round {}", task.rounds + 1),
+        State::Running => "running".to_string(),
+        State::Queued => match app.board.waits_for(task) {
+            Some(id) => format!("after task {id}"),
+            None => "queued".to_string(),
+        },
+        State::NeedsYou => "needs you".to_string(),
+        State::Done => "done".to_string(),
+        State::Failed => "failed".to_string(),
+        State::Stopped => "stopped".to_string(),
+    }
+}
+
+/// `coder → reviewer`, with the step at work standing out.
+fn steps(task: &Task, theme: Theme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (index, step) in task.steps.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" → ", fg(theme.muted)));
+        }
+        let style = if index == task.current && task.state != State::Done {
+            fg(theme.path).add_modifier(Modifier::BOLD)
+        } else {
+            fg(theme.muted)
+        };
+        spans.push(Span::styled(step.worker.clone(), style));
+    }
+    spans
+}
+
+/// `[ Open ]  enter to open · …`, most useful first; what does not fit goes.
+fn footer(action: &str, hints: &[&str], width: u16, theme: Theme) -> Line<'static> {
+    let button = if action.is_empty() { String::new() } else { format!("[ {action} ]  ") };
+    let mut text = String::new();
+    for hint in hints {
+        let gap = if text.is_empty() { "" } else { " · " };
+        if (button.chars().count() + text.chars().count() + gap.len() + hint.chars().count()) > width as usize {
+            break;
+        }
+        text.push_str(gap);
+        text.push_str(hint);
+    }
+    Line::from(vec![
+        Span::styled(button, fg(theme.path).add_modifier(Modifier::BOLD)),
+        Span::styled(text, fg(theme.muted)),
+    ])
+}
+
+/// Draws the panel to the right of the chat, which takes up `chat`'s rows, or
+/// over it on a narrow screen.
+pub fn draw(frame: &mut Frame, app: &mut App, rows: Rect, theme: Theme) {
+    app.sidebar.area = Rect::default();
+    app.sidebar.close = Rect::default();
+    app.sidebar.back = Rect::default();
+    app.sidebar.rows.clear();
+    let screen = rows.width;
+    if !app.sidebar_shown(screen) || rows.height < 8 || rows.width < 20 {
+        return;
+    }
+    let area = match width(app, screen) {
+        0 => rows,
+        width => Rect::new(rows.right() - width, rows.y, width, rows.height),
+    };
+    app.sidebar.area = area;
+    frame.render_widget(Clear, area);
+    let bg = if theme.bg == Color::Reset { Color::Rgb(38, 38, 38) } else { theme.panel };
+    let edge = if app.sidebar.focused { theme.path } else { theme.border };
+    frame.render_widget(
+        Block::default().borders(Borders::LEFT).border_style(fg(edge)).style(Style::default().bg(bg)),
+        area,
+    );
+    app.sidebar.close = Rect::new(area.right() - 3, area.y, 3, 1);
+    frame.render_widget(Paragraph::new(Span::styled(" × ", fg(theme.muted))), app.sidebar.close);
+
+    let pad = if area.width < 50 { 2 } else { 4 };
+    let inner = Rect::new(area.x + pad, area.y + 1, area.width - pad - 2, area.height - 2);
+    let foot = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+    let body = Rect::new(inner.x, inner.y, inner.width, inner.height - 2);
+    let foot_line = if app.displayed().is_some() {
+        draw_task(frame, app, body, theme)
+    } else {
+        draw_list(frame, app, body, theme)
+    };
+    frame.render_widget(Paragraph::new(foot_line), foot);
+}
+
+fn more(frame: &mut Frame, area: Rect, text: String, theme: Theme) {
+    frame.render_widget(Paragraph::new(Span::styled(text, fg(theme.muted))), area);
+}
+
+fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line<'static> {
+    let width = area.width as usize;
+    let head = vec![
+        Line::from(Span::styled("Tasks", title_style(app, theme))),
+        Line::from(Span::styled(fit(&counts(app), width), fg(theme.muted))),
+    ];
+    frame.render_widget(Paragraph::new(head), Rect { height: 2, ..area });
+
+    let total = app.board.tasks.len();
+    app.sidebar.selected = app.sidebar.selected.min(total - 1);
+    // One row stays free for "↓ n more".
+    let list = Rect::new(area.x, area.y + 3, area.width, area.height.saturating_sub(4));
+    let room = (list.height as usize / ROWS).max(1);
+    let first = if app.sidebar.focused {
+        (app.sidebar.selected + 1).saturating_sub(room)
+    } else {
+        // Unattended, keep the oldest unfinished task in view.
+        let live = app
+            .board
+            .tasks
+            .iter()
+            .position(|task| !matches!(task.state, State::Done | State::Stopped))
+            .unwrap_or(total);
+        live.min(total.saturating_sub(room))
+    };
+
+    let mut rows = Vec::new();
+    for (nth, task) in app.board.tasks.iter().enumerate().skip(first).take(room) {
+        let y = list.y + ((nth - first) * ROWS) as u16;
+        if y + 1 >= area.bottom() {
+            break;
+        }
+        let selected = app.sidebar.focused && nth == app.sidebar.selected;
+        let time = task.elapsed().map(duration).unwrap_or_default();
+        let room = width.saturating_sub(4 + time.len() + 1);
+        let title = fit(&format!("{}. {}", task.id, task.title), room);
+        let pad = room.saturating_sub(unicode_width::UnicodeWidthStr::width(title.as_str()));
+        let mut style = fg(theme.fg);
+        if selected || task.state == State::Running {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        let mut detail = vec![Span::raw("    ")];
+        detail.extend(steps(task, theme));
+        let loud = task.needs_approval() || matches!(task.state, State::NeedsYou | State::Failed);
+        detail.push(Span::styled(
+            format!(" · {}", state_text(app, task)),
+            fg(if loud { theme.warn } else { theme.muted }),
+        ));
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(if selected { "❯ " } else { "  " }, fg(theme.path)),
+                glyph(app, task, theme),
+                Span::styled(title, style),
+                Span::styled(format!("{} {time}", " ".repeat(pad)), fg(theme.muted)),
+            ]),
+            Line::from(detail),
+        ];
+        let row = Rect::new(list.x, y, list.width, 2);
+        frame.render_widget(Paragraph::new(lines), row);
+        rows.push((row, task.id));
+    }
+    let below = total - first - rows.len();
+    app.sidebar.rows = rows;
+    if below > 0 {
+        more(frame, Rect::new(area.x, area.bottom() - 1, area.width, 1), format!("↓ {below} more"), theme);
+    }
+
+    if app.sidebar.focused {
+        footer("Open", &["enter to open", "ctrl+x to stop", "esc to leave"], area.width, theme)
+    } else {
+        footer("", &["ctrl+t or click to select"], area.width, theme)
+    }
+}
+
+fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line<'static> {
+    let Some((task, shown)) = app.displayed() else {
+        return Line::default();
+    };
+    let width = area.width as usize;
+    let muted = fg(theme.muted);
+    let mut head = vec![Line::from(Span::styled("‹ All tasks", fg(theme.path)))];
+    for row in wrap(&format!("{}. {}", task.id, task.title), width, width, 2) {
+        head.push(Line::from(Span::styled(row, title_style(app, theme))));
+    }
+    let mut status = vec![glyph(app, task, theme), Span::styled(state_text(app, task), fg(theme.fg))];
+    if let Some(elapsed) = task.elapsed() {
+        status.push(Span::styled(format!(" · {}", duration(elapsed)), muted));
+    }
+    if task.cost_usd() > 0.0 {
+        status.push(Span::styled(format!(" · ${:.2}", task.cost_usd()), muted));
+    }
+    head.push(Line::from(status));
+    if let Some(space) = &task.workspace {
+        head.push(Line::from(Span::styled(fit(&format!("⎇ {}", space.branch), width), muted)));
+    }
+    if !task.changes.stat.is_empty() {
+        head.push(Line::from(Span::styled(fit(&task.changes.stat, width), muted)));
+    }
+    if !task.note.is_empty() {
+        for row in wrap(&task.note, width, width, 3) {
+            head.push(Line::from(Span::styled(row, fg(theme.warn))));
+        }
+    }
+    head.push(Line::default());
+    // The step on display is marked like an open tab.
+    let mut tabs = Vec::new();
+    for (index, step) in task.steps.iter().enumerate() {
+        if index > 0 {
+            tabs.push(Span::styled(" → ", muted));
+        }
+        let style = if index == shown {
+            fg(theme.path).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            muted
+        };
+        tabs.push(Span::styled(step.worker.clone(), style));
+    }
+    if task.steps.len() > 1 {
+        tabs.push(Span::styled("  tab to switch", muted));
+    }
+    head.push(Line::from(tabs));
+    head.push(Line::default());
+
+    let (id, prompt) = (task.id, task.prompt.clone());
+    let active = matches!(task.state, State::Running | State::Queued | State::NeedsYou);
+    let height = (head.len() as u16).min(area.height.saturating_sub(3));
+    frame.render_widget(Paragraph::new(head), Rect { height, ..area });
+    app.sidebar.back = Rect::new(area.x, area.y, 11.min(area.width), 1);
+
+    // The transcript views draw the main chat, so the agent's takes its place.
+    let log = Rect::new(area.x, area.y + height, area.width, area.height - height - 1);
+    let index = app.board.tasks.iter().position(|task| task.id == id).unwrap_or_default();
+    let lines = match app.board.tasks[index].steps[shown].chat.take() {
+        Some(mut chat) => {
+            std::mem::swap(&mut app.chat, &mut chat);
+            let (lines, _) = ui::provider_lines(app, theme, log.width);
+            std::mem::swap(&mut app.chat, &mut chat);
+            app.board.tasks[index].steps[shown].chat = Some(chat);
+            lines
+        }
+        None => {
+            let mut lines = vec![Line::from(Span::styled("Not started yet. Its task:", muted)), Line::default()];
+            lines.extend(prompt.lines().map(|line| Line::from(Span::styled(line.to_string(), fg(theme.fg)))));
+            lines
+        }
+    };
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let hidden = paragraph.line_count(log.width).saturating_sub(log.height as usize) as u16;
+    app.sidebar.scroll = app.sidebar.scroll.min(hidden);
+    frame.render_widget(paragraph.scroll((hidden - app.sidebar.scroll, 0)), log);
+    if app.sidebar.scroll > 0 {
+        let text = format!("↓ {} more", app.sidebar.scroll);
+        more(frame, Rect::new(area.x, area.bottom() - 1, area.width, 1), text, theme);
+    }
+
+    if !app.sidebar.focused {
+        footer("", &["ctrl+t to type here"], area.width, theme)
+    } else if !app.input.is_empty() {
+        footer("Send", &["enter to send", "esc to clear"], area.width, theme)
+    } else if active {
+        footer("", &["esc to go back", "ctrl+x to stop", "↑↓ to scroll"], area.width, theme)
+    } else {
+        footer("", &["esc to go back", "↑↓ to scroll"], area.width, theme)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::input::{InputEvent, MouseInput, MouseKind};
+    use crate::tasks::tests::busy_board;
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                row.trim_end().to_string()
+            })
+            .collect();
+        rows.join("\n")
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_input(InputEvent::Key(KeyEvent::from(code)));
+    }
+
+    fn ctrl(app: &mut App, ch: char) {
+        app.handle_input(InputEvent::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)));
+    }
+
+    #[track_caller]
+    fn has(screen: &str, texts: &[&str]) {
+        for text in texts {
+            assert!(screen.contains(text), "{text:?} not in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn a_wide_screen_lists_tasks_beside_the_chat_in_every_layout() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            let text = screen(&mut app, 140, 34);
+            has(&text, &["Tasks", "2 running · 1 queued · 1 done", "1. One", "coder → reviewer", "after task 3", "Task one is finished."]);
+            // The chat keeps out of the panel.
+            assert!(app.transcript_area.right() <= app.sidebar.area.x);
+            // The input keeps the full width below both.
+            assert!(app.input_area.y >= app.sidebar.area.bottom());
+        }
+    }
+
+    #[test]
+    fn a_task_opens_and_goes_back_to_the_list() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            let text = screen(&mut app, 140, 34);
+            has(&text, &["‹ All tasks", "2. Two", "esc to go back · ctrl+x to stop", "message reviewer about task 2"]);
+            assert!(!text.contains("1. One"), "{text}");
+
+            press(&mut app, KeyCode::Tab);
+            has(&screen(&mut app, 140, 34), &["Fixed the parser", "message coder about task 2"]);
+
+            press(&mut app, KeyCode::Esc);
+            has(&screen(&mut app, 140, 34), &["1. One", "❯ "]);
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.sidebar.focused);
+        }
+    }
+
+    #[test]
+    fn typing_reaches_the_open_agent_or_else_the_main_chat() {
+        let mut app = busy_board(ProviderId::Claude);
+        ctrl(&mut app, 't');
+        press(&mut app, KeyCode::Char('h'));
+        assert!(!app.sidebar.focused);
+        assert_eq!(app.input, "h");
+        app.input.clear();
+
+        ctrl(&mut app, 't');
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        for ch in "hurry".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        let sent = app.messages.len();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.input.as_str(), app.messages.len()), ("", sent));
+        assert!(app.active_notice().unwrap().contains("reviewer gets the message"));
+
+        ctrl(&mut app, 'x');
+        assert_eq!(app.board.task(2).unwrap().state, State::Stopped);
+    }
+
+    #[test]
+    fn clicks_open_close_and_go_back() {
+        let mut app = busy_board(ProviderId::Claude);
+        let click = |app: &mut App, area: Rect| {
+            app.handle_input(InputEvent::Mouse(MouseInput { kind: MouseKind::Down, x: area.x + 1, y: area.y }));
+            app.handle_input(InputEvent::Mouse(MouseInput { kind: MouseKind::Up, x: area.x + 1, y: area.y }));
+            screen(app, 140, 34)
+        };
+        screen(&mut app, 140, 34);
+        let third = app.sidebar.rows[2].0;
+        has(&click(&mut app, third), &["‹ All tasks", "3. Three"]);
+        let back = app.sidebar.back;
+        has(&click(&mut app, back), &["1. One"]);
+        let close = app.sidebar.close;
+        let text = click(&mut app, close);
+        assert!(!text.contains("1. One"));
+        has(&text, &["2 running · 1 queued · 1 done · ctrl+t"]);
+    }
+
+    #[test]
+    fn a_narrow_screen_shows_counts_until_asked() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            let text = screen(&mut app, 100, 26);
+            has(&text, &["2 running · 1"]);
+            assert!(!text.contains("1. One"));
+            ctrl(&mut app, 't');
+            has(&screen(&mut app, 100, 26), &["1. One"]);
+            press(&mut app, KeyCode::Esc);
+            assert!(!screen(&mut app, 100, 26).contains("1. One"));
+        }
+    }
+
+    #[test]
+    fn any_size_can_be_drawn() {
+        let mut app = busy_board(ProviderId::Claude);
+        ctrl(&mut app, 't');
+        for open in [false, true] {
+            if open {
+                press(&mut app, KeyCode::Enter);
+            }
+            for (width, height) in [(1, 1), (20, 8), (24, 14), (40, 12), (110, 9), (111, 16), (300, 80)] {
+                screen(&mut app, width, height);
+            }
+        }
+    }
+}

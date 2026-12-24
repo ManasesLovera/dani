@@ -18,6 +18,7 @@ use crate::input::{InputEvent, MouseInput, MouseKind};
 use crate::llm;
 use crate::question::{self, Outcome};
 use crate::selection::{self, Pos, Region, Selection, Unit};
+use crate::sidebar::Sidebar;
 use crate::tasks::{Board, Task};
 use crate::theme;
 use crate::tools;
@@ -109,7 +110,7 @@ pub struct ThemePicker {
     pub selected: usize,
 }
 
-pub const COMMANDS: [(&str, &str); 7] = [
+pub const COMMANDS: [(&str, &str); 8] = [
     ("Model picker", "Choose a model for the current provider"),
     (
         "Switch provider",
@@ -118,6 +119,7 @@ pub const COMMANDS: [(&str, &str); 7] = [
     ("Cycle mode", "Change the provider agent mode"),
     ("Cycle effort", "low, medium, high, xhigh"),
     ("Theme", "Choose the text style that looks best with your terminal"),
+    ("Tasks", "Show what agents are working on"),
     ("Help", "Show commands and shortcuts"),
     ("Quit", "Exit dani"),
 ];
@@ -128,11 +130,12 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 10] = [
+pub const SLASH_COMMANDS: [SlashCommand; 11] = [
     SlashCommand { name: "/attach", arg: Some("<path>"), description: "Attach an image file to the next message" },
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
+    SlashCommand { name: "/agents", arg: None, description: "Show agents and their tasks" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
     SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
@@ -210,6 +213,8 @@ pub struct App {
     pub last_models: [&'static str; 3],
     /// Agents and what they work on.
     pub board: Board,
+    /// The panel that shows them.
+    pub sidebar: Sidebar,
     /// The task whose tool approval is on screen.
     pub agent_prompt: Option<usize>,
     /// The user was already told that quitting stops agents.
@@ -340,6 +345,7 @@ impl App {
             slash_selected: 0,
             last_models,
             board: Board::new(Vec::new(), saved.max_agents.unwrap_or(4), saved.worktree_home()),
+            sidebar: Sidebar::default(),
             agent_prompt: None,
             quit_warned: false,
             picker: None,
@@ -406,6 +412,22 @@ impl App {
             return Some((task.step().chat.as_ref()?, Some(who)));
         }
         self.pending_tool.as_ref().map(|_| (&self.chat, None))
+    }
+
+    fn show_tasks(&mut self) {
+        if self.board.tasks.is_empty() {
+            let text = format!(
+                "No tasks yet. Ask for one, such as \"use a coder and a reviewer for these \
+                 fixes\". Agents: {}.",
+                self.board.catalog()
+            );
+            // Pressing the key again should not repeat it.
+            if self.messages.last().is_none_or(|message| message.text != text) {
+                self.system(text);
+            }
+            return;
+        }
+        self.toggle_sidebar();
     }
 
     /// Quits, but asks for a second time when that would stop agents.
@@ -477,7 +499,7 @@ impl App {
         (Instant::now() < *expires).then_some(text.as_str())
     }
 
-    fn set_notice(&mut self, text: String) {
+    pub fn set_notice(&mut self, text: String) {
         self.notice = Some((text, Instant::now() + Duration::from_secs(4)));
     }
 
@@ -504,6 +526,9 @@ impl App {
         let at = (mouse.x, mouse.y);
         match mouse.kind {
             MouseKind::Down => {
+                if self.click_sidebar(at) {
+                    return;
+                }
                 let now = Instant::now();
                 let count = match self.last_click {
                     Some((when, cell, count))
@@ -556,6 +581,8 @@ impl App {
         let below = self.transcript_area.bottom();
         if over(overlay) {
             Region::Screen(overlay)
+        } else if over(self.sidebar.area) {
+            Region::Screen(self.sidebar.area)
         } else if over(self.transcript_area) {
             Region::Transcript
         } else if self.question.is_none() && over(self.input_area) {
@@ -784,8 +811,20 @@ impl App {
             return;
         }
 
+        if self.screen == Screen::Chat
+            && key.code == KeyCode::Char('t')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.show_tasks();
+            return;
+        }
+
         if self.screen == Screen::Chat && is_mode_switch(&key) {
             self.cycle_mode();
+            return;
+        }
+
+        if self.screen == Screen::Chat && self.handle_sidebar_key(&key) {
             return;
         }
 
@@ -930,8 +969,9 @@ impl App {
             2 => self.cycle_mode(),
             3 => self.cycle_effort(1),
             4 => self.open_theme_picker(),
-            5 => self.show_help(),
-            6 => self.quit(),
+            5 => self.show_tasks(),
+            6 => self.show_help(),
+            7 => self.quit(),
             _ => {}
         }
     }
@@ -1310,6 +1350,7 @@ impl App {
             "/model" | "/models" => self.command_model(argument),
             "/mode" => self.cycle_mode(),
             "/effort" => self.command_effort(argument),
+            "/agents" | "/tasks" => self.show_tasks(),
             "/theme" | "/themes" => self.open_theme_picker(),
             "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
@@ -1413,7 +1454,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /attach <path>, /model, /mode, /effort, /theme, /clear, /commands, /help, /quit, /exit. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+O provider, Shift+Tab mode, Ctrl+P commands."
+            "Commands: /attach <path>, /model, /mode, /effort, /agents, /theme, /clear, /commands, /help, /quit, /exit. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -1461,7 +1502,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 10);
+        assert_eq!(names("/").len(), 11);
     }
 
     #[test]

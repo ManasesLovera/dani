@@ -250,6 +250,12 @@ impl Block {
 pub const UNREADABLE_CALL: &str = "The tool call was not run: its block is incomplete or not \
     valid JSON. Send one complete block per call; if it was very long, split it into smaller calls.";
 
+pub const FOREIGN_CALL: &str = "Nothing was run: the calls were written as text. Use function calling.";
+
+pub const FOREIGN_CALL_CLI: &str = "Nothing was run: `<invoke>` markup does not work here. End \
+    your reply with one block per call, exactly like this:\n<tool_call>\n{\"name\": \"bash\", \
+    \"arguments\": {\"command\": \"ls\"}}\n</tool_call>";
+
 /// Explains why `build_call` rejected a call.
 fn describe_bad_call(name: &str, args: &Value) -> String {
     let schemas = all_schemas();
@@ -324,6 +330,11 @@ pub fn call_marker(text: &str) -> Option<usize> {
 /// True when a reply holds DeepSeek's markup, which is never ordinary prose.
 pub fn has_dsml_marker(text: &str) -> bool {
     DSML_OPEN.is_match(text)
+}
+
+/// Tool calls in the markup some models fall back to, on lines of their own.
+pub fn has_foreign_call(text: &str) -> bool {
+    text.lines().any(|line| line.trim_start().starts_with("<invoke name="))
 }
 
 /// Canonical text form of a call, as stored in the assistant message.

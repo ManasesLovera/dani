@@ -12,8 +12,8 @@ use crate::claude_view;
 use crate::logo;
 use crate::markdown::{self, LinkRegion};
 use crate::question_view;
+use crate::sidebar;
 use crate::selection::{self, Region};
-use crate::tasks::State;
 use crate::theme::{self, Theme};
 use crate::tools::ToolCall;
 
@@ -168,8 +168,9 @@ fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
 
 fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let width = frame.area().width;
+    let chat_width = sidebar::chat_width(app, width);
     let spinner = claude_view::spinner_lines(app, theme);
-    let queued = queue_lines(app, theme, width);
+    let queued = queue_lines(app, theme, chat_width);
     let attached = attachment_lines(app, theme, width);
     let [transcript, gap, spinner_rows, queue, top_rule, attach_row, input_row, rule, status, mode_row] =
         Layout::vertical([
@@ -186,11 +187,15 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         ])
         .areas(frame.area());
 
+    let rows = Rect { height: top_rule.y - transcript.y, ..transcript };
+    let [transcript, spinner_rows, queue] =
+        [transcript, spinner_rows, queue].map(|area| Rect { width: chat_width, ..area });
     draw_transcript(frame, app, transcript, theme);
     // The row above the input is blank unless prompts are queued there.
     app.notice_row = if queue.height == 0 { top_rule.y.saturating_sub(1) } else { gap.y };
     frame.render_widget(Paragraph::new(spinner), spinner_rows);
     frame.render_widget(Paragraph::new(queued), queue);
+    sidebar::draw(frame, app, rows, theme);
     frame.render_widget(Paragraph::new(attached), attach_row);
 
     app.input_area = input_row;
@@ -224,16 +229,15 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     if app.busy() {
         mode_spans.push(Span::styled(" · esc to interrupt", muted));
     }
-    let agents = app.board.count(State::Running);
-    if agents > 0 {
-        let plural = if agents == 1 { "" } else { "s" };
-        mode_spans.push(Span::styled(format!(" · {agents} agent{plural}"), muted));
+    if let Some(summary) = sidebar::summary(app, width) {
+        mode_spans.push(Span::styled(format!(" · {summary}"), muted));
     }
     frame.render_widget(Paragraph::new(Line::from(mode_spans)), mode_row);
 }
 
 fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
-    let queued = queue_lines(app, theme, frame.area().width);
+    let chat_width = sidebar::chat_width(app, frame.area().width);
+    let queued = queue_lines(app, theme, chat_width);
     let attached = attachment_lines(app, theme, frame.area().width.saturating_sub(1));
     let [transcript, gap, queue, _queue_gap, panel, path_row, footer] = Layout::vertical([
         Constraint::Min(0),
@@ -245,10 +249,13 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Constraint::Length(1),
     ])
     .areas(frame.area());
+    let rows = Rect { height: panel.y - transcript.y, ..transcript };
+    let [transcript, queue] = [transcript, queue].map(|area| Rect { width: chat_width, ..area });
     let chunks = [transcript, gap, panel, path_row, footer];
 
     draw_transcript(frame, app, chunks[0], theme);
     frame.render_widget(Paragraph::new(queued), queue);
+    sidebar::draw(frame, app, rows, theme);
 
     let block = Block::default()
         .borders(Borders::LEFT)
@@ -307,6 +314,12 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let left = Paragraph::new(Line::from(vec![
         Span::styled("....... ", Style::default().fg(theme.accent)),
         Span::styled("esc interrupt", Style::default().fg(theme.muted)),
+        Span::styled(
+            sidebar::summary(app, frame.area().width)
+                .map(|summary| format!("  {summary}"))
+                .unwrap_or_default(),
+            Style::default().fg(theme.muted),
+        ),
     ]));
     frame.render_widget(left, bottom[0]);
 
@@ -329,7 +342,8 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 }
 
 fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
-    let queued = queue_lines(app, theme, frame.area().width);
+    let chat_width = sidebar::chat_width(app, frame.area().width);
+    let queued = queue_lines(app, theme, chat_width);
     let attached = attachment_lines(app, theme, frame.area().width);
     let [transcript, gap, queue, hint_row, attach_row, input_row, rule, status_row, hints_row] =
         Layout::vertical([
@@ -345,8 +359,11 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         ])
         .areas(frame.area());
 
+    let rows = Rect { height: hint_row.y - transcript.y, ..transcript };
+    let [transcript, queue] = [transcript, queue].map(|area| Rect { width: chat_width, ..area });
     draw_transcript(frame, app, transcript, theme);
     frame.render_widget(Paragraph::new(queued), queue);
+    sidebar::draw(frame, app, rows, theme);
 
     app.notice_row = gap.y;
     let hint = Paragraph::new(Line::from(vec![
@@ -383,6 +400,12 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         Span::styled("provider  ·  ", Style::default().fg(theme.muted)),
         Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
         Span::styled("commands", Style::default().fg(theme.muted)),
+        Span::styled(
+            sidebar::summary(app, frame.area().width)
+                .map(|summary| format!("  ·  {summary}"))
+                .unwrap_or_default(),
+            Style::default().fg(theme.muted),
+        ),
     ]));
     frame.render_widget(hints, hints_row);
 }
@@ -407,7 +430,7 @@ pub fn antigravity_status(app: &App, theme: Theme) -> Line<'static> {
     ])
 }
 
-fn provider_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
+pub fn provider_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
     if app.provider == ProviderId::Claude {
         claude_view::transcript_lines(app, theme, width)
     } else {
@@ -963,7 +986,9 @@ fn input_lines(
     };
 
     if app.input.is_empty() {
-        let hint = if app.attachments.is_empty() {
+        let hint = if let Some((id, worker)) = app.message_target() {
+            format!("message {worker} about task {id}")
+        } else if app.attachments.is_empty() {
             placeholder.to_string()
         } else {
             "add a message or press Enter to send".to_string()

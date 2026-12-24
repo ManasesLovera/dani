@@ -172,6 +172,77 @@ The question looks and behaves like the one in the current provider's own CLI:
 `Ctrl+O` still switches provider while a question is open. The question changes
 style and keeps the answers given so far.
 
+## Agents and tasks
+
+The model can hand work to agents that run in the background while you keep
+chatting. It works the same with every provider. Just ask:
+
+```text
+Fix these four bugs. Use a coder, and have a reviewer check each fix.
+```
+
+Each task passes through its agents in order. An agent works on one task at a
+time and takes the next as soon as it hands one over, so the coder starts on the
+second bug while the reviewer checks the first. A rejected task goes back to the
+coder ahead of new work; after two rounds it is marked "needs you". When a task
+ends, the main agent is told and lets you know.
+
+| Agent | Work | Tools | Own branch |
+| --- | --- | --- | --- |
+| `general` | research and other work in the current folder | all | no |
+| `coder` | writes code | all | yes |
+| `reviewer` | reviews the previous step | no `write_file` or `edit_file` | uses the coder's |
+
+- Coding tasks get a branch such as `dani/1-fix-login` and a git worktree under
+  `~/dev/worktrees/<project>/`. They start from the last commit, so uncommitted
+  edits are not included. dani never merges or deletes them: use `git merge`,
+  then `git worktree remove` when you are done. Outside a git repository, agents
+  work directly in the folder.
+- Agents follow the permission mode of the main chat. Their approvals show up in
+  the usual prompt, with the agent's name, once you stop typing. Leaving out the
+  two file tools does not stop `reviewer` from changing files through `bash`.
+- Up to four agents work at once. Tasks are not kept after quitting, so `/quit`
+  asks a second time while some are unfinished.
+
+### Task panel
+
+The panel on the right lists every task. It appears with the first task when the
+terminal has 110 columns or more; a narrower one shows counts at the bottom.
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+T` or `/agents` | show the panel, move to it, hide it |
+| `Up` / `Down`, `Enter` | pick a task and open it |
+| `Esc` | back to the list, then back to the chat |
+| `Tab` | switch between the agents of an open task |
+| `Ctrl+X` | stop the task |
+
+With a task open, what you type goes to its agent. The mouse works too: click a
+task, `‹ All tasks` or `×`.
+
+### Your own agents
+
+Put a Markdown file in `~/.config/dani/agents/` or, for one project, in
+`.dani/agents/`. The file name is the agent's name, and a name in use replaces
+that agent. Every setting is optional:
+
+```markdown
+---
+description: reviews with a second opinion from another model
+provider: opencode-go
+model: deepseek-v4.1-flash
+effort: high
+tools: read_file, grep, glob
+worktree: false
+review: true
+---
+
+Look for concurrency bugs first.
+```
+
+Without `provider` and `model` the agent uses those of the main chat.
+`worktree: true` gives it a branch, and `review: true` lets it send tasks back.
+
 ## Provider modes
 
 | Provider | Modes |
@@ -215,6 +286,8 @@ Example:
 provider = "claude"
 model = "claude-sonnet-5-6"
 theme = "dark"
+worktrees = "~/dev/worktrees" # where agents get their git worktrees
+max_agents = 4                 # most agents working at once
 ```
 
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
@@ -229,6 +302,12 @@ back to the config.
 | --- | --- |
 | `src/main.rs` | Terminal lifecycle, event loop and CLI flags |
 | `src/app.rs` | App state, key handling, commands, provider/mode switching |
+| `src/conversation.rs` | One chat with a model: history, streaming, tool rounds |
+| `src/agents.rs` | Built-in agents and the ones from Markdown files |
+| `src/tasks.rs` | Task board: steps, scheduling, reviews and notices |
+| `src/workspace.rs` | Git branch and worktree of each coding task |
+| `src/sidebar.rs` | Task panel: list and detail views |
+| `src/process.rs` | Child processes that stop with everything they started |
 | `src/ui.rs` | Provider-specific chat views, pickers and command palette |
 | `src/llm.rs` | Streaming clients for OpenCode Go, Claude and Antigravity |
 | `src/claude_view.rs` | Claude Code-style transcript, spinner and approval sheet |

@@ -84,6 +84,8 @@ pub struct Conversation {
     /// The error that ended the latest request, if one did.
     pub failure: Option<String>,
     pub backend: Backend,
+    /// Replies in a row that called tools in a format dani cannot run.
+    foreign_calls: u8,
     /// Set in an agent's chat; None in the one with the user.
     pub agent: Option<AgentRole>,
     /// The agents the main chat can start, as told to the model.
@@ -129,6 +131,7 @@ impl Conversation {
             claude_inflight: false,
             failure: None,
             backend: Arc::new(llm::run),
+            foreign_calls: 0,
             agent: None,
             agent_catalog: String::new(),
             mode_override: None,
@@ -395,13 +398,23 @@ impl Conversation {
 
         let message = &self.messages[index];
         let Some(parsed) = message.parsed() else {
-            if message.broken_call().is_some() {
-                self.push_tool_result(tools::UNREADABLE_CALL.to_string());
+            // Nobody watches an agent, so markup of another tool format would
+            // pass for its report.
+            let foreign = self.agent.is_some() && tools::has_foreign_call(&message.text);
+            self.foreign_calls = if foreign { self.foreign_calls + 1 } else { 0 };
+            if message.broken_call().is_some() || (foreign && self.foreign_calls <= 3) {
+                let problem = match self.provider {
+                    _ if !foreign => tools::UNREADABLE_CALL,
+                    ProviderId::OpencodeGo => tools::FOREIGN_CALL,
+                    _ => tools::FOREIGN_CALL_CLI,
+                };
+                self.push_tool_result(problem.to_string());
                 self.continue_after_tool();
             }
             return;
         };
 
+        self.foreign_calls = 0;
         self.tool_queue = parsed.calls.into();
         self.advance_tools();
     }

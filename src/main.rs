@@ -14,6 +14,7 @@ mod process;
 mod question;
 mod question_view;
 mod selection;
+mod sidebar;
 mod tasks;
 mod theme;
 mod tools;

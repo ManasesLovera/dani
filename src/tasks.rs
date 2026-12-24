@@ -689,7 +689,7 @@ impl Board {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -964,6 +964,23 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_that_calls_tools_in_another_format_is_corrected() {
+        let foreign = "<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>";
+        let (mut app, asked) = app(move |who, message| {
+            Ok(match who {
+                "dani" => "ok",
+                _ if message.starts_with("Tool result") && message.contains("tool_call") => "all done",
+                _ => foreign,
+            }
+            .to_string())
+        });
+        create(&mut app, &[("one", &["general"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("all done"));
+        assert_eq!(asked.lock().unwrap().iter().filter(|(who, _)| who == "general").count(), 2);
+    }
+
+    #[test]
     fn mistakes_create_nothing() {
         let (mut app, _) = app(|_, _| Ok(String::new()));
         assert!(create(&mut app, &[("a", &["coder"], None), ("b", &["painter"], None)]).starts_with("Error"));
@@ -999,5 +1016,30 @@ mod tests {
         assert!(!dir.join("project/new.txt").exists());
         assert!(dir.join("trees/project/dani/1-first/new.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Three tasks: one done, one being reviewed, one the coder works on.
+    pub fn busy_board(provider: ProviderId) -> App {
+        let (mut app, _) = app(|who, message| {
+            if message.contains("do Two") && who == "reviewer" || message.contains("do Three") {
+                thread::sleep(Duration::from_secs(5));
+            }
+            Ok(match who {
+                "coder" => "Fixed the parser and ran its tests.",
+                "reviewer" => "All good.\n\nVERDICT: APPROVE",
+                _ => "Task one is finished.",
+            }
+            .to_string())
+        });
+        app.provider = provider;
+        create(&mut app, &[("One", PIPELINE, None), ("Two", PIPELINE, None), ("Three", PIPELINE, None), ("Four", PIPELINE, Some("Three"))]);
+        run_until(&mut app, |app| {
+            let running = |id: usize, step: usize| {
+                let task = app.board.task(id).unwrap();
+                task.state == State::Running && task.current == step
+            };
+            running(2, 1) && running(3, 0) && !app.awaiting()
+        });
+        app
     }
 }
