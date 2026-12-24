@@ -19,6 +19,25 @@ const MAX_ROUNDS: usize = 2;
 const MAX_REPORT: usize = 6_000;
 const MAX_TASKS: usize = 50;
 
+/// Models a sub-task may fall back to when its provider is unavailable.
+/// Claude is explicitly never a fallback model.
+const FALLBACK_MODELS: [(ProviderId, &str); 2] = [
+    (ProviderId::OpencodeGo, "deepseek-v4.1-flash"),
+    (ProviderId::Antigravity, "gemini-helium"),
+];
+
+/// How many times a transient provider error is retried before switching.
+const MAX_RETRIES: u8 = 2;
+const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// A model a step has failed on, with the reason for the notice/error.
+#[derive(Debug, Clone)]
+struct FailedModel {
+    provider: ProviderId,
+    model: &'static str,
+    reason: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Queued,
@@ -49,6 +68,12 @@ pub struct Step {
     pub report: Option<String>,
     /// Messages to deliver when the current turn ends.
     inbox: Vec<String>,
+    /// Models that failed during this step, in order, for fallback.
+    failed: Vec<FailedModel>,
+    /// Retries already used on the current transient failure.
+    retries: u8,
+    /// When the pending retry may run.
+    retry_at: Option<Instant>,
 }
 
 pub struct Task {
@@ -99,6 +124,70 @@ impl Step {
             None => self.def.model,
         }
     }
+
+    fn current_model(&self) -> Option<(ProviderId, &'static str)> {
+        match &self.chat {
+            Some(chat) => Some((chat.provider, chat.model)),
+            None => self.def.model.map(|model| (model.provider, model.id)),
+        }
+    }
+
+    fn record_failed(&mut self, provider: ProviderId, model: &'static str, reason: &str) {
+        if !self.failed.iter().any(|failed| failed.provider == provider && failed.model == model) {
+            self.failed.push(FailedModel { provider, model, reason: reason.to_string() });
+        }
+    }
+
+    /// Moves the step to `next`, returning the model it was on.
+    fn switch_model(&mut self, next: &'static ModelInfo) -> Option<(ProviderId, &'static str)> {
+        let old = self.current_model();
+        self.def.model = Some(next);
+        if let Some(chat) = &mut self.chat {
+            chat.switch_model(next.provider, next.id);
+        }
+        self.retries = 0;
+        self.retry_at = None;
+        old
+    }
+
+    fn fell_back(&self) -> bool {
+        !self.failed.is_empty()
+    }
+}
+
+/// The first fallback in the chain that is neither the current model nor one
+/// already tried on this step.
+fn next_fallback(
+    current: (ProviderId, &'static str),
+    failed: &[FailedModel],
+) -> Option<&'static ModelInfo> {
+    FALLBACK_MODELS.iter().find_map(|(provider, id)| {
+        if *provider == ProviderId::Claude {
+            return None;
+        }
+        let model = catalog::find_model(*provider, id)?;
+        if model.id == current.1 || failed.iter().any(|failed| failed.model == model.id) {
+            return None;
+        }
+        Some(model)
+    })
+}
+
+/// Whether any fallback model is usable, for a task whose primary provider has
+/// no credentials at creation time.
+fn fallback_available(model: &ModelInfo, ready: fn(ProviderId) -> bool) -> bool {
+    FALLBACK_MODELS.iter().any(|(provider, id)| {
+        *provider != ProviderId::Claude
+            && *id != model.id
+            && ready(*provider)
+            && catalog::find_model(*provider, id).is_some()
+    })
+}
+
+fn exhausted_error(kind: crate::llm::ErrorKind, failed: &[FailedModel]) -> String {
+    let tried: Vec<String> =
+        failed.iter().map(|failed| format!("{} ({})", failed.model, failed.reason)).collect();
+    format!("{}: tried {}", kind.reason(), tried.join("; "))
 }
 
 impl Task {
@@ -181,15 +270,20 @@ impl Task {
         text
     }
 
-    fn begin(&mut self, main: &Conversation) {
+    fn begin(
+        &mut self,
+        main: &Conversation,
+        ready: fn(ProviderId) -> bool,
+    ) -> Result<Vec<String>, String> {
         let text = match self.outbox.take() {
             Some(text) if self.step().chat.is_some() => text,
             Some(text) => format!("{}\n\n{text}", self.briefing()),
             None => self.briefing(),
         };
         let cwd = self.workspace.as_ref().map(|space| space.cwd.clone());
+        let task_id = self.id;
         let step = &mut self.steps[self.current];
-        let chat = step.chat.get_or_insert_with(|| {
+        step.chat.get_or_insert_with(|| {
             let def = &step.def;
             let (provider, model) =
                 def.model.map_or((main.provider, main.model), |model| (model.provider, model.id));
@@ -204,9 +298,40 @@ impl Task {
             });
             chat
         });
+
+        // A task whose provider has no credentials falls back at start too,
+        // instead of failing when another model can do the work.
+        let mut notices = Vec::new();
+        loop {
+            let Some((provider, model)) = step.current_model() else {
+                break;
+            };
+            if ready(provider) {
+                break;
+            }
+            let reason = crate::llm::ErrorKind::Credentials.reason();
+            step.record_failed(provider, model, reason);
+            let Some(next) = next_fallback((provider, model), &step.failed) else {
+                return Err(exhausted_error(crate::llm::ErrorKind::Credentials, &step.failed));
+            };
+            if !ready(next.provider) {
+                step.record_failed(next.provider, next.id, reason);
+                continue;
+            }
+            if let Some((_, old)) = step.switch_model(next) {
+                notices.push(format!(
+                    "Task {task_id}: {old} unavailable ({reason}), switched to {}",
+                    next.id
+                ));
+            }
+        }
+        step.retry_at = None;
+        step.retries = 0;
+        let chat = step.chat.as_mut().expect("chat was created above");
         chat.mode_override = Some(main.mode());
         chat.send_prompt(text, Vec::new(), timestamp());
         self.phase = Phase::Working;
+        Ok(notices)
     }
 }
 
@@ -247,7 +372,7 @@ pub struct Board {
 
 impl Board {
     pub fn new(defs: Vec<AgentDef>, limit: usize, home: PathBuf) -> Self {
-        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, limit: limit.max(1), home, ready: |provider| auth::status(provider).is_ready() }
+        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, limit: limit.max(1), home, ready: |provider| auth::check(provider).is_ok() }
     }
 
     pub fn task(&self, id: usize) -> Option<&Task> {
@@ -367,6 +492,7 @@ impl Board {
                     }
                     if let Some(model) = def.model
                         && !(self.ready)(model.provider)
+                        && !fallback_available(model, self.ready)
                     {
                         return Err(format!(
                             "{} needs {}, and the user is not signed in to it",
@@ -380,6 +506,9 @@ impl Board {
                         chat: None,
                         report: None,
                         inbox: Vec::new(),
+                        failed: Vec::new(),
+                        retries: 0,
+                        retry_at: None,
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -586,19 +715,25 @@ impl Board {
             .and_then(|id| self.task(id)?.workspace.as_ref())
             .map(|space| space.branch.clone());
         let home = self.home.clone();
-        let task = &mut self.tasks[index];
-        task.state = State::Running;
-        task.urgent = false;
-        task.ended = None;
-        task.started.get_or_insert_with(Instant::now);
-
-        let isolated = task.steps.iter().any(|step| step.def.worktree);
-        if task.workspace.is_some() || !isolated || !workspace::available(&main.cwd) {
-            return task.begin(main);
+        let (isolated, prepare) = {
+            let task = &mut self.tasks[index];
+            task.state = State::Running;
+            task.urgent = false;
+            task.ended = None;
+            task.started.get_or_insert_with(Instant::now);
+            let isolated = task.steps.iter().any(|step| step.def.worktree);
+            let prepare = !(task.workspace.is_some()
+                || !isolated
+                || !workspace::available(&main.cwd));
+            (isolated, prepare)
+        };
+        let _ = isolated;
+        if !prepare {
+            return self.begin_task(index, main);
         }
         // Checking out a large repository takes a while.
         let (tx, rx) = channel();
-        let (cwd, title) = (main.cwd.clone(), task.title.clone());
+        let (cwd, title) = (main.cwd.clone(), self.tasks[index].title.clone());
         thread::spawn(move || {
             let made = workspace::create(&cwd, &home, &title, from.as_deref());
             if let Err(unwanted) = tx.send(made)
@@ -607,7 +742,16 @@ impl Board {
                 space.discard(&cwd);
             }
         });
-        task.phase = Phase::Preparing(rx);
+        self.tasks[index].phase = Phase::Preparing(rx);
+    }
+
+    fn begin_task(&mut self, index: usize, main: &Conversation) {
+        let ready = self.ready;
+        let started = self.tasks[index].begin(main, ready);
+        match started {
+            Ok(notices) => self.notices.extend(notices),
+            Err(err) => self.finish(index, State::Failed, err),
+        }
     }
 
     fn poll_task(&mut self, index: usize, main: &Conversation) {
@@ -617,7 +761,7 @@ impl Board {
             Phase::Preparing(rx) => match rx.try_recv() {
                 Ok(Ok(space)) => {
                     task.workspace = Some(space);
-                    task.begin(main);
+                    return self.begin_task(index, main);
                 }
                 Ok(Err(err)) => self.finish(index, State::Failed, err),
                 Err(TryRecvError::Empty) => {}
@@ -627,15 +771,37 @@ impl Board {
             },
             Phase::Working => {
                 let step = &mut task.steps[task.current];
-                let Some(chat) = &mut step.chat else { return };
-                chat.mode_override = Some(main.mode());
-                chat.poll_llm();
-                chat.poll_tool();
-                if chat.awaiting() {
+                if let Some(at) = step.retry_at {
+                    if Instant::now() < at {
+                        return;
+                    }
+                    step.retry_at = None;
+                    if let Some(chat) = step.chat.as_mut() {
+                        chat.mode_override = Some(main.mode());
+                        chat.send_request();
+                    }
                     return;
                 }
-                if let Some(err) = chat.failure.clone() {
-                    return self.finish(index, State::Failed, err);
+                let failed = {
+                    let Some(chat) = step.chat.as_mut() else { return };
+                    chat.mode_override = Some(main.mode());
+                    chat.poll_llm();
+                    chat.poll_tool();
+                    let failed = chat.failure.clone().map(|err| {
+                        (err.clone(), chat.failure_kind.unwrap_or_else(|| crate::llm::classify_error(&err)))
+                    });
+                    let succeeded = chat.failure.is_none() && !chat.streaming;
+                    if succeeded {
+                        step.retries = 0;
+                    }
+                    failed
+                };
+                if let Some((err, kind)) = failed {
+                    return self.handle_failure(index, kind, err);
+                }
+                let Some(chat) = step.chat.as_mut() else { return };
+                if chat.awaiting() {
+                    return;
                 }
                 if !step.inbox.is_empty() {
                     let text = std::mem::take(&mut step.inbox).join("\n\n");
@@ -673,6 +839,68 @@ impl Board {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.hand_off(index),
             },
+        }
+    }
+
+    /// Retries or switches a task step whose model failed, or ends the task
+    /// with every model that was tried.
+    fn handle_failure(&mut self, index: usize, kind: crate::llm::ErrorKind, err: String) {
+        if !kind.can_fallback() {
+            return self.finish(index, State::Failed, err);
+        }
+        let ready = self.ready;
+        let task_id = self.tasks[index].id;
+        let mut notice = None;
+        let mut fatal = None;
+        {
+            let current = self.tasks[index].current;
+            let step = &mut self.tasks[index].steps[current];
+            let Some((provider, model)) = step.current_model() else {
+                return self.finish(index, State::Failed, err);
+            };
+            if kind.retryable() && step.retries < MAX_RETRIES {
+                if let Some(chat) = step.chat.as_mut() {
+                    chat.discard_failed_reply();
+                }
+                let delay = RETRY_DELAY * (1u32 << step.retries);
+                step.retries += 1;
+                step.retry_at = Some(Instant::now() + delay);
+                return;
+            }
+            step.record_failed(provider, model, kind.reason());
+            loop {
+                let Some(next) = next_fallback((provider, model), &step.failed) else {
+                    fatal = Some(exhausted_error(kind, &step.failed));
+                    break;
+                };
+                if !ready(next.provider) {
+                    step.record_failed(
+                        next.provider,
+                        next.id,
+                        crate::llm::ErrorKind::Credentials.reason(),
+                    );
+                    continue;
+                }
+                if let Some(chat) = step.chat.as_mut() {
+                    chat.discard_failed_reply();
+                }
+                let old = step.switch_model(next).map(|(_, old)| old).unwrap_or(model);
+                if let Some(chat) = step.chat.as_mut() {
+                    chat.send_request();
+                }
+                notice = Some(format!(
+                    "Task {task_id}: {old} unavailable ({}), switched to {}",
+                    kind.reason(),
+                    next.id
+                ));
+                break;
+            }
+        }
+        if let Some(notice) = notice {
+            self.notices.push(notice);
+        }
+        if let Some(err) = fatal {
+            self.finish(index, State::Failed, err);
         }
     }
 
@@ -757,6 +985,18 @@ impl Board {
         for step in &task.steps {
             if let Some(report) = &step.report {
                 text.push_str(&format!("\n\nReport from {}:\n{}", step.worker, cut(report)));
+            }
+            if step.fell_back() {
+                let tried: Vec<String> = step
+                    .failed
+                    .iter()
+                    .map(|failed| format!("{} ({})", failed.model, failed.reason))
+                    .collect();
+                let used = step.model().map(|model| model.id).unwrap_or("");
+                text.push_str(&format!(
+                    "\nModel fallback used: tried {}; finished on {used}",
+                    tried.join(", ")
+                ));
             }
         }
         let id = task.id;
@@ -951,10 +1191,19 @@ pub mod tests {
             _ => Ok("noted".to_string()),
         });
         create(&mut app, &[("base", &["coder"], None), ("top", &["coder"], Some("base"))]);
-        run_until(&mut app, |app| app.messages.iter().any(|message| message.role == Role::Notice));
+        run_until(&mut app, |app| {
+            app.board.tasks[0].state == State::Failed
+                && app.messages.iter().any(|message| {
+                    message.role == Role::Notice && message.text.contains("failed: out of credit")
+                })
+        });
         assert_eq!(app.board.tasks[0].state, State::Failed);
         assert_eq!(app.board.tasks[1].state, State::Queued);
-        let notice = app.messages.iter().find(|message| message.role == Role::Notice).unwrap();
+        let notice = app
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Notice && message.text.contains("failed: out of credit"))
+            .unwrap();
         assert!(notice.text.contains("failed: out of credit") && notice.text.contains("task 2"), "{}", notice.text);
     }
 
@@ -1239,6 +1488,381 @@ pub mod tests {
         assert!(!dir.join("project/new.txt").exists());
         assert!(dir.join("trees/project/feat/first/new.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// See the whole request for each agent call, so fallback tests can make
+    /// specific models fail and inspect the history the fallbacks receive.
+    fn model_app(
+        script: impl Fn(&crate::llm::ChatRequest) -> Result<String, String> + Send + Sync + 'static,
+    ) -> (App, Arc<Mutex<Vec<(ProviderId, String, Vec<crate::llm::ChatTurn>)>>>) {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.provider = ProviderId::Claude;
+        app.model = crate::catalog::default_model(ProviderId::Claude).id;
+        app.mode_index = [0; 3];
+        app.messages.clear();
+        app.cwd = std::env::temp_dir();
+        app.board =
+            Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, 4, app.cwd.clone());
+        app.board.ready = |_| true;
+        let requests: Arc<Mutex<Vec<(ProviderId, String, Vec<crate::llm::ChatTurn>)>>> =
+            Default::default();
+        let log = requests.clone();
+        app.backend = Arc::new(move |request, tx, _| {
+            if request.tools.is_some() {
+                log.lock().unwrap().push((
+                    request.provider,
+                    request.model.clone(),
+                    request.messages.clone(),
+                ));
+                let _ = match script(&request) {
+                    Ok(text) => tx.send(LlmEvent::Delta(text)),
+                    Err(err) => tx.send(LlmEvent::Error(err)),
+                };
+            } else {
+                let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+            }
+            let _ = tx.send(LlmEvent::Done);
+        });
+        (app, requests)
+    }
+
+    fn switch_notices(app: &App) -> Vec<String> {
+        app.messages
+            .iter()
+            .filter(|message| message.role == Role::Notice)
+            .map(|message| message.text.clone())
+            .filter(|text| text.contains("switched to"))
+            .collect()
+    }
+
+    #[test]
+    fn provider_errors_fall_back_to_deepseek_and_finish_the_task() {
+        for (label, error) in [
+            ("credits", "insufficient balance"),
+            ("quota", "quota exceeded"),
+            ("rate limit", "429 Too Many Requests"),
+            ("auth", "401 Unauthorized: invalid api key"),
+        ] {
+            let (mut app, requests) = model_app(move |request| {
+                if request.provider == ProviderId::Claude {
+                    Err(error.to_string())
+                } else {
+                    Ok(format!("done on {}", request.model))
+                }
+            });
+            create(&mut app, &[("work", &["coder"], None)]);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{label}");
+            let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+            assert_eq!(
+                (chat.provider, chat.model),
+                (ProviderId::OpencodeGo, "deepseek-v4.1-flash"),
+                "{label}"
+            );
+            assert_eq!(
+                app.board.tasks[0].steps[0].report.as_deref(),
+                Some("done on deepseek-v4.1-flash"),
+                "{label}"
+            );
+            let agent_models: Vec<String> = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, model, _)| model.clone())
+                .collect();
+            assert_eq!(agent_models[0], "claude-sonnet-5-6", "{label}");
+            assert!(agent_models.contains(&"deepseek-v4.1-flash".to_string()), "{label}");
+            // Rate limits retry briefly before switching; credit/auth errors switch at once.
+            let primary_calls =
+                agent_models.iter().filter(|model| model.as_str() == "claude-sonnet-5-6").count();
+            if label == "rate limit" {
+                assert_eq!(primary_calls, MAX_RETRIES as usize + 1, "{label}");
+            } else {
+                assert_eq!(primary_calls, 1, "{label}");
+            }
+            let notices = switch_notices(&app);
+            assert_eq!(notices.len(), 1, "{label}: {notices:#?}");
+            assert!(notices[0].contains("switched to deepseek-v4.1-flash"), "{label}: {}", notices[0]);
+        }
+    }
+
+    #[test]
+    fn full_fallback_chain_is_deepseek_then_helium() {
+        let (mut app, requests) = model_app(|request| {
+            if request.model == "gemini-helium" {
+                Ok("helium done".to_string())
+            } else {
+                Err("insufficient balance".to_string())
+            }
+        });
+        create(&mut app, &[("work", &["coder@claude/claude-sonnet-5-6"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+        assert_eq!((chat.provider, chat.model), (ProviderId::Antigravity, "gemini-helium"));
+        let models: Vec<String> =
+            requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+        assert_eq!(
+            models,
+            ["claude-sonnet-5-6", "deepseek-v4.1-flash", "gemini-helium"]
+        );
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 2, "{notices:#?}");
+        assert!(notices[0].contains("claude-sonnet-5-6 unavailable (out of credits), switched to deepseek-v4.1-flash"), "{}", notices[0]);
+        assert!(notices[1].contains("deepseek-v4.1-flash unavailable (out of credits), switched to gemini-helium"), "{}", notices[1]);
+        // The final notice does not hide the fallback.
+        let final_notice = app
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Notice && message.text.contains("finished"))
+            .unwrap();
+        assert!(final_notice.text.contains("Model fallback used"), "{}", final_notice.text);
+        assert!(final_notice.text.contains("gemini-helium"), "{}", final_notice.text);
+    }
+
+    #[test]
+    fn a_task_on_a_provider_model_uses_the_chain_and_never_claude() {
+        for (start, expected) in [
+            ("coder@deepseek-v4.1-flash", vec!["deepseek-v4.1-flash", "gemini-helium"]),
+            ("coder@antigravity/gemini-4-neon", vec!["gemini-4-neon", "deepseek-v4.1-flash", "gemini-helium"]),
+        ] {
+            let (mut app, requests) = model_app(|request| {
+                if request.model == "gemini-helium" {
+                    Ok("ok".to_string())
+                } else {
+                    Err("quota exceeded".to_string())
+                }
+            });
+            create(&mut app, &[("work", &[start], None)]);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{start}");
+            let models: Vec<String> =
+                requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+            assert_eq!(models, expected, "{start}");
+            assert!(models.iter().all(|model| !model.contains("claude")), "{start}: {models:?}");
+            assert_eq!(app.board.tasks[0].steps[0].chat.as_ref().unwrap().model, "gemini-helium");
+        }
+
+        // Every model in the chain failing fails cleanly without ever trying Claude.
+        let (mut app, requests) = model_app(|_| Err("insufficient balance".to_string()));
+        create(&mut app, &[("work", &["coder@antigravity/gemini-helium"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Failed);
+        let note = &app.board.tasks[0].note;
+        assert!(note.contains("gemini-helium") && note.contains("deepseek-v4.1-flash"), "{note}");
+        assert!(note.contains("tried"), "{note}");
+        let models: Vec<String> =
+            requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+        assert_eq!(models, ["gemini-helium", "deepseek-v4.1-flash"]);
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        assert!(notices[0].contains("switched to deepseek-v4.1-flash"), "{notices:#?}");
+    }
+
+    #[test]
+    fn request_errors_and_cancellation_do_not_switch_models() {
+        for error in [
+            "context length exceeded: maximum context window",
+            "invalid request body",
+            "user cancelled the request",
+            "operation was interrupted",
+        ] {
+            let (mut app, requests) = model_app(move |_| Err(error.to_string()));
+            create(&mut app, &[("work", &["coder"], None)]);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Failed, "{error}");
+            let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+            assert_eq!(
+                (chat.provider, chat.model),
+                (ProviderId::Claude, "claude-sonnet-5-6"),
+                "{error}"
+            );
+            let models: Vec<String> =
+                requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+            assert_eq!(models, ["claude-sonnet-5-6"], "{error}: {models:?}");
+            assert!(switch_notices(&app).is_empty(), "{error}");
+        }
+    }
+
+    #[test]
+    fn history_stays_valid_across_claude_opencode_and_antigravity_without_restart() {
+        let (mut app, requests) = model_app(|request| {
+            match request.model.as_str() {
+                "claude-sonnet-5-6" => {
+                    if request.messages.iter().any(|turn| turn.native.is_some()) {
+                        Err("insufficient balance".to_string())
+                    } else {
+                        Ok(canonical_block("bash", &json!({"command": "echo first-tool"})))
+                    }
+                }
+                "deepseek-v4.1-flash" => Err("401 Unauthorized".to_string()),
+                "gemini-helium" => Ok("all done on helium".to_string()),
+                other => panic!("unexpected model {other}"),
+            }
+        });
+        create(&mut app, &[("work", &["coder"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.report.as_deref(), Some("all done on helium"));
+        let chat = step.chat.as_ref().unwrap();
+        assert_eq!((chat.provider, chat.model), (ProviderId::Antigravity, "gemini-helium"));
+        // The main chat stays on its own model while the task falls back.
+        assert_eq!((app.provider, app.model), (ProviderId::Claude, "claude-sonnet-5-6"));
+
+        // The step was never restarted: one prompt, the tool call and its result
+        // survive every switch, and no failed assistant reply is left behind.
+        assert_eq!(
+            chat.messages.iter().filter(|message| message.role == Role::User).count(),
+            1
+        );
+        assert_eq!(chat.messages.len(), 4, "{:#?}", chat.messages.iter().map(|m| (&m.role, &m.text)).collect::<Vec<_>>());
+        let requests = requests.lock().unwrap();
+        let models: Vec<&str> = requests.iter().map(|(_, model, _)| model.as_str()).collect();
+        assert_eq!(
+            models,
+            ["claude-sonnet-5-6", "claude-sonnet-5-6", "deepseek-v4.1-flash", "gemini-helium"]
+        );
+        for (provider, model, turns) in requests.iter().skip(2) {
+            let call = turns
+                .iter()
+                .find(|turn| turn.native.as_ref().is_some_and(|reply| !reply.calls.is_empty()))
+                .unwrap_or_else(|| panic!("no tool call in {provider:?}/{model} history"));
+            let call_id = &call.native.as_ref().unwrap().calls[0].id;
+            let result = turns
+                .iter()
+                .find(|turn| turn.tool_call_id.as_deref() == Some(call_id.as_str()))
+                .unwrap_or_else(|| panic!("unpaired call in {provider:?}/{model} history"));
+            assert!(result.text.contains("first-tool"), "{provider:?}/{model}: {}", result.text);
+            assert_eq!(turns.iter().filter(|turn| turn.role == crate::llm::TurnRole::User).count(), 2);
+            assert!(call.text.contains("<tool_call>") || model == "deepseek-v4.1-flash");
+        }
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 2, "{notices:#?}");
+    }
+
+    #[test]
+    fn missing_credentials_at_start_use_the_fallback_chain() {
+        let (mut app, requests) = model_app(|request| {
+            if request.model == "gemini-helium" {
+                Ok("helium ran it".to_string())
+            } else {
+                panic!("should not call {}", request.model)
+            }
+        });
+        // Primary Claude and first fallback DeepSeek have no credentials.
+        app.board.ready = |provider| provider == ProviderId::Antigravity;
+        // An explicit model whose provider is unavailable is still accepted
+        // when a fallback can run it.
+        let started = create(&mut app, &[("work", &["coder@claude/claude-sonnet-5-6"], None)]);
+        assert!(started.starts_with("Started"), "{started}");
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.chat.as_ref().unwrap().model, "gemini-helium");
+        assert_eq!(step.report.as_deref(), Some("helium ran it"));
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().all(|(_, model, _)| model == "gemini-helium"));
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        assert!(notices[0].contains("unavailable (missing credentials), switched to gemini-helium"), "{}", notices[0]);
+    }
+
+    #[test]
+    fn transient_provider_error_retries_same_model_before_switching() {
+        let attempts = Arc::new(Mutex::new(0usize));
+        let counter = attempts.clone();
+        let (mut app, requests) = model_app(move |request| {
+            if request.provider == ProviderId::Claude {
+                let mut seen = counter.lock().unwrap();
+                *seen += 1;
+                if *seen == 1 {
+                    return Err("429 Too Many Requests".to_string());
+                }
+                Ok("recovered on primary".to_string())
+            } else {
+                Ok("should not fall back".to_string())
+            }
+        });
+        create(&mut app, &[("work", &["coder"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+        assert_eq!((chat.provider, chat.model), (ProviderId::Claude, "claude-sonnet-5-6"));
+        assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("recovered on primary"));
+        let models: Vec<String> =
+            requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+        assert_eq!(models, ["claude-sonnet-5-6", "claude-sonnet-5-6"]);
+        assert!(switch_notices(&app).is_empty());
+    }
+
+    #[test]
+    fn a_task_sent_back_for_changes_stays_on_the_fallback_model() {
+        let (mut app, requests) = model_app(move |request| {
+            if request.system.contains("You are coder") {
+                if request.provider == ProviderId::Claude {
+                    return Err("insufficient balance".to_string());
+                }
+                let last = request.messages.last().map(|turn| turn.text.as_str()).unwrap_or("");
+                if last.contains("asked for changes") {
+                    Ok("fixed the bug".to_string())
+                } else {
+                    Ok("wrote the code".to_string())
+                }
+            } else if request.system.contains("You are reviewer") {
+                let last = request.messages.last().map(|turn| turn.text.as_str()).unwrap_or("");
+                if last.contains("fixed the bug") {
+                    Ok("VERDICT: APPROVE".to_string())
+                } else {
+                    Ok("one problem\nVERDICT: CHANGES".to_string())
+                }
+            } else {
+                Ok("ok".to_string())
+            }
+        });
+        create(
+            &mut app,
+            &[("work", &["coder", "reviewer@deepseek-v4.1-flash"], None)],
+        );
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.tasks[0].note);
+        let coder = &app.board.tasks[0].steps[0];
+        assert_eq!(coder.report.as_deref(), Some("fixed the bug"));
+        assert_eq!(coder.chat.as_ref().unwrap().model, "deepseek-v4.1-flash");
+        // Only the first switch was needed; the returned step stayed on DeepSeek.
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        let coder_models: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, turns)| !turns[0].text.contains("Report from"))
+            .filter(|(_, _, turns)| turns[0].text.contains("do work"))
+            .map(|(_, model, _)| model.clone())
+            .collect();
+        assert!(coder_models.len() >= 2, "{coder_models:?}");
+        assert_eq!(coder_models[0], "claude-sonnet-5-6");
+        assert!(
+            coder_models[1..].iter().all(|model| model == "deepseek-v4.1-flash"),
+            "{coder_models:?}"
+        );
+    }
+
+    #[test]
+    fn task_fails_when_no_model_in_the_chain_is_available() {
+        let (mut app, requests) = model_app(|_| panic!("no model should be called"));
+        app.board.ready = |_| false;
+        create(&mut app, &[("work", &["coder"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Failed);
+        let note = &app.board.tasks[0].note;
+        assert!(
+            note.contains("claude-sonnet-5-6") && note.contains("deepseek-v4.1-flash")
+                && note.contains("gemini-helium"),
+            "{note}"
+        );
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     /// Three tasks: one done, one being reviewed, one the coder works on.
