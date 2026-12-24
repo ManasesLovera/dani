@@ -120,6 +120,16 @@ impl Task {
             && self.step().chat.as_ref().is_some_and(|chat| chat.pending_tool.is_some())
     }
 
+    /// The agent waits for the user to answer a question.
+    pub fn needs_answer(&self) -> bool {
+        self.state == State::Running
+            && self.step().chat.as_ref().is_some_and(|chat| chat.question.is_some())
+    }
+
+    pub fn needs_user(&self) -> bool {
+        self.needs_approval() || self.needs_answer()
+    }
+
     pub fn cost_usd(&self) -> f64 {
         self.steps.iter().flat_map(|step| &step.chat).map(|chat| chat.session_cost_usd).sum()
     }
@@ -262,8 +272,9 @@ impl Board {
         self.count(State::Running) + self.count(State::Queued)
     }
 
-    pub fn needs_approval(&self) -> Option<usize> {
-        self.tasks.iter().find(|task| task.needs_approval()).map(|task| task.id)
+    /// The first task whose agent waits for an approval or an answer.
+    pub fn needs_user(&self) -> Option<usize> {
+        self.tasks.iter().find(|task| task.needs_user()).map(|task| task.id)
     }
 
     /// The task whose result this one still waits for.
@@ -527,6 +538,9 @@ impl Board {
                     Some(id) => format!("waiting for task {id}"),
                     None => format!("waiting for {} to be free", task.step().worker),
                 },
+                State::Running if task.needs_user() => {
+                    format!("{} is waiting for the user to answer", task.step().worker)
+                }
                 State::Running => format!("{} is working on it", task.step().worker),
                 State::NeedsYou => format!("needs the user: {}", task.note),
                 State::Done => "done".to_string(),
@@ -979,7 +993,7 @@ pub mod tests {
         app.mode_index[index] = app.provider.modes().iter().position(|mode| *mode == "manual").unwrap();
         app.input = "half a sent".into();
         create(&mut app, &[("one", &["general"], None)]);
-        run_until(&mut app, |app| app.board.needs_approval().is_some());
+        run_until(&mut app, |app| app.board.needs_user().is_some());
         for _ in 0..30 {
             turn(&mut app);
         }
@@ -989,6 +1003,84 @@ pub mod tests {
         app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('y')));
         run_until(&mut app, settled);
         position(&asked, "general", "exit 0\nhi");
+    }
+
+    /// An app with a task whose agent has a question on screen.
+    fn agent_question() -> (App, Asked) {
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "dani" => "ok".to_string(),
+                _ if message.starts_with("Tool result") => "done".to_string(),
+                _ => canonical_block(
+                    "ask_user",
+                    &json!({"questions": [
+                        {"header": "Color", "question": "Which color?", "options": ["Red", "Blue"]},
+                    ]}),
+                ),
+            })
+        });
+        app.input = "half a sent".into();
+        create(&mut app, &[("one", &["general"], None)]);
+        run_until(&mut app, |app| app.board.needs_user().is_some());
+        for _ in 0..30 {
+            turn(&mut app);
+        }
+        // It waits for the user to stop typing, and the task goes on.
+        assert!(app.open_question().is_none());
+        assert_eq!(app.board.tasks[0].state, State::Running);
+        app.input.clear();
+        run_until(&mut app, |app| app.open_question().is_some());
+        (app, asked)
+    }
+
+    fn press(app: &mut App, code: crossterm::event::KeyCode) {
+        app.handle_key(crossterm::event::KeyEvent::from(code));
+    }
+
+    #[test]
+    fn an_agent_goes_on_with_the_users_answer() {
+        use crossterm::event::KeyCode;
+        let (mut app, asked) = agent_question();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.open_question().is_none());
+        run_until(&mut app, settled);
+        position(&asked, "general", "Which color? → Blue");
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn an_agent_goes_on_when_the_user_declines_to_answer() {
+        let (mut app, asked) = agent_question();
+        press(&mut app, crossterm::event::KeyCode::Esc);
+        run_until(&mut app, settled);
+        position(&asked, "general", crate::question::DECLINED);
+        assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn stopping_a_task_takes_its_question_away() {
+        let (mut app, _) = agent_question();
+        app.board.stop(1).unwrap();
+        turn(&mut app);
+        assert!(app.open_question().is_none() && app.agent_prompt.is_none());
+        assert_eq!(app.board.tasks[0].state, State::Stopped);
+    }
+
+    #[test]
+    fn every_provider_shows_which_agent_asks() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, _) = agent_question();
+        for provider in ProviderId::ALL {
+            app.provider = provider;
+            let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, &mut app)).unwrap();
+            let screen: String =
+                terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect();
+            assert!(screen.contains("general · task 1: one"), "{provider:?}: {screen}");
+            assert!(screen.contains("Which color?"), "{provider:?}: {screen}");
+        }
     }
 
     #[test]

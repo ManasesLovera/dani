@@ -192,6 +192,7 @@ ends, the main agent is told and lets you know.
 | `general` | research and other work in the current folder | all | no |
 | `coder` | writes code | all | yes |
 | `reviewer` | reviews the previous step | no `write_file` or `edit_file` | uses the coder's |
+| `cyber` | audits the security of the app, its dependencies, network and system | all | uses the coder's, if any |
 
 Any agent can run on any model of any provider, whichever the main chat uses.
 Name it when you ask, as in "have DeepSeek on OpenCode write it and Opus review
@@ -210,6 +211,9 @@ own start on the one the main chat uses.
 - Agents follow the permission mode of the main chat. Their approvals show up in
   the usual prompt, with the agent's name, once you stop typing. Leaving out the
   two file tools does not stop `reviewer` from changing files through `bash`.
+- Agents can ask you questions the same way. The task shows "needs answer" and
+  goes on once you reply; if you decline, the agent carries on without it. A
+  waiting agent still counts as working.
 - Up to four agents work at once. Tasks are not kept after quitting, so `/quit`
   asks a second time while some are unfinished.
 

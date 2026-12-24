@@ -746,13 +746,22 @@ impl Conversation {
              that called. Trust them to say which model handled each message. Do not \
              mention tags unless asked. The newest tag is about the current time.\n";
         let context = match &self.agent {
-            Some(agent) => format!(
-                "The main agent gave you a task and reads your last message as your report, so \
-                 end with what it needs to know. Nobody can answer questions while you work: \
-                 pick the sensible option and mention it in the report. Stay in the working \
-                 directory.\n{}\n{tags}",
-                agent.prompt
-            ),
+            Some(agent) => {
+                let questions = if agent.tools.contains(&"ask_user") {
+                    "Use ask_user for decisions that are the user's to make; it waits for the \
+                     answer and you go on from there, so never end with a question instead. \
+                     Settle small details yourself and mention them in the report."
+                } else {
+                    "Nobody can answer questions while you work: pick the sensible option and \
+                     mention it in the report."
+                };
+                format!(
+                    "The main agent gave you a task and reads your last message as your report, \
+                     so end with what it needs to know. {questions} Stay in the working \
+                     directory, apart from temporary files.\n{}\n{tags}",
+                    agent.prompt
+                )
+            }
             None => format!("{harness}{agents}{tags}"),
         };
         if self.agent.is_some() {

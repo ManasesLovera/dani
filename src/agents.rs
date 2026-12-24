@@ -5,13 +5,65 @@ use std::path::{Path, PathBuf};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config;
 
-/// Tools an agent may be given. Agents never start other agents, and report
-/// back instead of asking the user.
-const TOOLS: [&str; 8] = [
+/// Tools an agent may be given. Agents never start other agents.
+const TOOLS: [&str; 9] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
+    "ask_user",
 ];
-const READ_ONLY: [&str; 6] = ["bash", "read_file", "search_web", "fetch_web", "glob", "grep"];
+const READ_ONLY: [&str; 7] =
+    ["bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user"];
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+const CODER: &str = "\
+Deliver a complete, verified change that fits the project.
+1. Understand: read the instructions, the code you touch, its callers and tests. Note the \
+versions in use and run the relevant checks first for a baseline.
+2. Research: check current official docs and release notes for those versions; do not rely on \
+memory for APIs or best practice. Prefer the standard library and existing dependencies. Add a \
+library only if it is maintained (recent releases, active issues), has a compatible licence and \
+no open advisories.
+3. Choose: if several options are viable, compare them on fit, upkeep, security and speed, and \
+benchmark them in a temp folder when speed matters. Settle clear winners yourself; use ask_user \
+for real trade-offs, with the evidence and a recommendation.
+4. Build: the smallest idiomatic change. Handle errors and edge cases; avoid needless \
+allocation, I/O, blocking and N+1 work. Add tests that fail without the change.
+5. Verify: rerun the checks against the baseline and read your own diff. Commit.
+Never guess at unclear requirements: ask, then continue. Finish only when the task is done or \
+truly blocked. Report changes, decisions with sources, checks with real results, and open risks.";
+
+const REVIEWER: &str = "\
+Find what would break in production. Do not change project files.
+- Regressions first: trace callers, public APIs, config, stored data and platforms affected. Run \
+the tests and compare failures with the base commit; probe untested paths from a temp folder.
+- Correctness: check every requirement, plus edge cases, errors, concurrency and cleanup. Would \
+the tests fail without the change?
+- Dependencies: verify need, maintenance, licence, advisories and lockfile changes.
+- Performance: look for worse complexity, hot-path work, blocking and leaks. Measure before \
+claiming a slowdown.
+- Practice: check doubtful APIs against current official docs for the versions used.
+Confirm each finding before reporting it. Use ask_user when intent decides the verdict. Report \
+severity, file:line, how it fails, evidence and fix; most serious first, no matters of taste. \
+State what you could not verify.";
+
+const CYBER: &str = "\
+Protect the users of this app and their data. Audit defensively, and only systems the user owns \
+or has authorised.
+1. Model: identify the app type, stack, exact versions, OS and kernel, third-party services, \
+sensitive data, entry points and trust boundaries. Fit the threats to it: web (OWASP ASVS, \
+authz, injection, SSRF, XSS, CSRF), desktop or CLI (local privilege, IPC, file permissions, \
+updates, secret storage, command injection), and mobile, API or cloud likewise.
+2. Inspect every relevant layer: kernel and OS hardening, permissions and sandboxing, \
+containers, network exposure, protocols and TLS, dependencies and supply chain, code, auth, \
+cryptography, secrets, logs, data at rest and in transit, privacy and backups.
+3. Research known vulnerabilities for those exact versions in OSV, NVD, CISA KEV and vendor \
+advisories. Check that the affected code is reachable and whether the distro backported the fix.
+4. Test: use suitable tools (Semgrep, Trivy, OSV-Scanner, Gitleaks, Nmap, ZAP, Lynis, k6), or \
+write small scripts in a temp folder. If one is missing, say why it helps and use ask_user \
+before installing. Also ask before load, intrusive or remote tests; default to localhost with \
+limits on rate and time.
+Never expose secrets or personal data, or send them to outside services. Do not change project \
+code unless the task asks. Report severity, location, evidence, realistic impact, fix and how to \
+verify it; separate confirmed from suspected, and list what was not covered.";
 
 #[derive(Debug, Clone)]
 pub struct AgentDef {
@@ -59,9 +111,7 @@ fn built_in() -> Vec<AgentDef> {
             ..agent(
                 "coder",
                 "writes code on a git branch of its own",
-                "Make the change the task asks for, following the conventions of the project. \
-             Run the checks that cover it when the permission mode allows. Commit your work \
-             on your branch. Report what changed, what you checked and anything left open.",
+                CODER,
                 &TOOLS,
             )
         },
@@ -70,12 +120,16 @@ fn built_in() -> Vec<AgentDef> {
             ..agent(
                 "reviewer",
                 "reviews what the previous step did and can send it back",
-                "Check that the change does what the task asks and is correct. Read the \
-                 surrounding code, not just the diff. Do not change any file. Report real \
-                 problems with file and line, most serious first; leave out matters of taste.",
+                REVIEWER,
                 &READ_ONLY,
             )
         },
+        agent(
+            "cyber",
+            "audits the security of the app, its dependencies, network and system",
+            CYBER,
+            &TOOLS,
+        ),
     ]
 }
 
