@@ -296,32 +296,6 @@ pub fn classify_error(message: &str) -> ErrorKind {
         return ErrorKind::Cancelled;
     }
     if has(&[
-        "invalid request",
-        "invalid_request",
-        "bad request",
-        "malformed",
-        "invalid json",
-        "invalid parameter",
-        "unsupported",
-        "missing required",
-        "rejected tool",
-        "tool call was rejected",
-        "tool call rejected",
-        "rejected the tool",
-        "tool_call_rejected",
-        "returned http 400",
-        "returned http 413",
-        "returned http 422",
-        "status 400",
-        "status 413",
-        "status 422",
-        "http 400",
-        "http 413",
-        "http 422",
-    ]) {
-        return ErrorKind::InvalidRequest;
-    }
-    if has(&[
         "out of credit",
         "no credit",
         "insufficient balance",
@@ -402,6 +376,32 @@ pub fn classify_error(message: &str) -> ErrorKind {
         return ErrorKind::Credentials;
     }
     if has(&[
+        "invalid request",
+        "invalid_request",
+        "bad request",
+        "malformed",
+        "invalid json",
+        "invalid parameter",
+        "unsupported",
+        "missing required",
+        "rejected tool",
+        "tool call was rejected",
+        "tool call rejected",
+        "rejected the tool",
+        "tool_call_rejected",
+        "returned http 400",
+        "returned http 413",
+        "returned http 422",
+        "status 400",
+        "status 413",
+        "status 422",
+        "http 400",
+        "http 413",
+        "http 422",
+    ]) {
+        return ErrorKind::InvalidRequest;
+    }
+    if has(&[
         "timed out",
         "timeout",
         "deadline exceeded",
@@ -468,13 +468,16 @@ pub fn classify_error(message: &str) -> ErrorKind {
 fn classify_http_status(status: u16, body: &str) -> ErrorKind {
     let text = classify_error(body);
     match status {
-        400 | 413 | 422 => {
-            if matches!(text, ErrorKind::ContextLength | ErrorKind::Cancelled) {
-                text
-            } else {
-                ErrorKind::InvalidRequest
-            }
-        }
+        400 | 413 | 422 => match text {
+            ErrorKind::Credits
+            | ErrorKind::SubscriptionLimit
+            | ErrorKind::ContextLength
+            | ErrorKind::Cancelled
+            | ErrorKind::RateLimit
+            | ErrorKind::Auth
+            | ErrorKind::Credentials => text,
+            _ => ErrorKind::InvalidRequest,
+        },
         401 | 403 => ErrorKind::Auth,
         402 => ErrorKind::Credits,
         408 => ErrorKind::Timeout,
@@ -1569,6 +1572,23 @@ mod tests {
         assert_eq!(json_error(&quota).kind, ErrorKind::Credits);
         let context = json!({"error": {"code": "context_length_exceeded", "message": "too long"}});
         assert_eq!(json_error(&context).kind, ErrorKind::ContextLength);
+
+        // Claude Code reports exhausted prepaid credit as an HTTP 400
+        // invalid_request_error; the account problem must still win.
+        let claude_credit = r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+        assert_eq!(classify_error(claude_credit), ErrorKind::Credits);
+        assert!(classify_error(claude_credit).can_fallback());
+        assert_eq!(classify_http_status(400, claude_credit), ErrorKind::Credits);
+        let payload: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_json_error(payload.get("error").unwrap()), ErrorKind::Credits);
+        for body in ["insufficient balance", "quota exceeded", "usage limit reached"] {
+            let kind = classify_http_status(400, body);
+            assert_eq!(kind, if body == "usage limit reached" { ErrorKind::SubscriptionLimit } else { ErrorKind::Credits }, "{body}");
+            assert!(kind.can_fallback(), "{body}");
+        }
     }
 
     #[test]

@@ -1540,6 +1540,7 @@ pub mod tests {
     fn provider_errors_fall_back_to_deepseek_and_finish_the_task() {
         for (label, error) in [
             ("credits", "insufficient balance"),
+            ("claude credit balance", r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#),
             ("quota", "quota exceeded"),
             ("rate limit", "429 Too Many Requests"),
             ("auth", "401 Unauthorized: invalid api key"),
