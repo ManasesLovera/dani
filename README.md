@@ -119,12 +119,13 @@ re-authenticate the Antigravity CLI.
 
 ## Tools
 
-dani exposes eight tools to the model: `bash` (run a shell command),
+dani exposes nine tools to the model: `bash` (run a shell command),
 `read_file`, `write_file`, `edit_file` (replace text in a file; the
 `old_string` must be unique unless `replace_all` is true), `glob` (find files
 by pattern, newest first), `grep` (regex search of file contents, optionally
-filtered by a glob), `search_web` (Exa web search), and `fetch_web` (fetch a
-page and convert HTML to Markdown). `read_file` returns long files in pages,
+filtered by a glob), `search_web` (Exa web search), `fetch_web` (fetch a
+page and convert HTML to Markdown), and `ask_user` (ask you multiple-choice
+questions). `read_file` returns long files in pages,
 continued with `offset` and `limit` (in lines). `glob` and `grep` respect `.gitignore`. The
 model can ask for several calls in one reply (OpenCode Go through native
 function calling, the others through consecutive `<tool_call>` blocks). dani
@@ -153,6 +154,21 @@ it can adjust. There is no limit on tool rounds; interrupt a turn to stop it.
 > [!caution]
 > `auto` mode runs arbitrary shell commands and writes files without asking.
 > Only use it where that is safe.
+
+## Questions
+
+With `ask_user` the model can stop and ask 1 to 4 questions, each with a few
+options, one or several answers, and a free-text choice. It works in every mode.
+The question looks and behaves like the one in the current provider's own CLI:
+
+| Provider | Style | Several answers | Free text | `Esc` |
+| --- | --- | --- | --- | --- |
+| Claude | "Ask" sheet with tabs and a Submit review | `Space` | type on the last row | declines and ends the turn |
+| OpenCode Go | panel with tabs and a Confirm review | `Enter` | `Enter` on the last row | dismisses and ends the turn |
+| Antigravity | numbered "Question 1/2" list | `Space` | `Enter` on "Write-in..." | skips that question |
+
+`Ctrl+O` still switches provider while a question is open. The question changes
+style and keeps the answers given so far.
 
 ## Provider modes
 
@@ -214,6 +230,8 @@ back to the config.
 | `src/ui.rs` | Provider-specific chat views, pickers and command palette |
 | `src/llm.rs` | Streaming clients for OpenCode Go, Claude and Antigravity |
 | `src/claude_view.rs` | Claude Code-style transcript, spinner and approval sheet |
+| `src/question.rs` | Questions from the model: answers and per-provider keys |
+| `src/question_view.rs` | Questions drawn in each provider's style |
 | `src/tools.rs` | Local bash/read/write tools and permission-mode gating |
 | `src/theme.rs` | Claude, OpenCode and Antigravity colour themes |
 | `src/input.rs` | Raw key and bracketed-paste parser |

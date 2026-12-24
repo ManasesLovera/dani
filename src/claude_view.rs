@@ -11,12 +11,13 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::app::{App, ChatMessage, INTRO_HELP, INTRO_STATUS, Role};
 use crate::markdown::{self, LinkRegion};
+use crate::question_view;
 use crate::theme::Theme;
 use crate::tools::{Block, ToolCall};
 use crate::ui;
 
-const GUTTER: &str = "  ⎿  ";
-const INDENT: &str = "     ";
+pub const GUTTER: &str = "  ⎿  ";
+pub const INDENT: &str = "     ";
 const OUTPUT_LINES: usize = 3;
 const DIFF_LINES: usize = 40;
 const WRITE_LINES: usize = 10;
@@ -152,7 +153,7 @@ pub fn transcript_lines(
                 user_message(&mut lines, message, theme, width);
             }
             Role::Assistant => {
-                let active = last == Some(index) && (app.busy() || app.pending_tool.is_some());
+                let active = last == Some(index) && app.awaiting();
                 let results: Vec<&str> = app.messages[index + 1..]
                     .iter()
                     .take_while(|next| !matches!(next.role, Role::User | Role::Assistant))
@@ -237,6 +238,12 @@ fn reply<'a>(
         match &block.call {
             // The last block of a live reply is usually unfinished.
             Err(_) if streaming => {}
+            Ok(ToolCall::AskUser { questions }) => {
+                view.group.flush(view.lines, app.tick, theme, width);
+                if let CallState::Done(result) = state {
+                    question_view::claude_result(view.lines, questions, result, theme, width);
+                }
+            }
             Ok(call) if !matches!(call, ToolCall::WriteFile { .. } | ToolCall::EditFile { .. }) => {
                 view.group.add(call.clone(), state);
             }
@@ -487,6 +494,7 @@ fn detail(call: &ToolCall) -> String {
         ToolCall::FetchWeb { url } => url.clone(),
         ToolCall::Glob { pattern, path } => search_args(pattern, path, &None),
         ToolCall::Grep { pattern, path, glob, .. } => search_args(pattern, path, glob),
+        ToolCall::AskUser { .. } => call.summary(),
     }
 }
 
@@ -538,6 +546,7 @@ fn failed(call: &ToolCall, text: &str) -> bool {
                     || text.starts_with(&format!("Could not read {url}: "))
                     || (text.starts_with("HTTP ") && text.contains(&format!(" for {url}: ")))
             }
+            ToolCall::AskUser { .. } => false,
         }
 }
 
@@ -645,7 +654,7 @@ fn char_width(ch: char) -> usize {
 
 /// Clips to `room` columns. Tabs become spaces and control characters go,
 /// since the terminal buffer cannot hold either.
-fn fit(text: &str, room: usize) -> String {
+pub fn fit(text: &str, room: usize) -> String {
     let clean: String = text
         .replace('\t', "    ")
         .chars()
@@ -668,7 +677,7 @@ fn fit(text: &str, room: usize) -> String {
 
 /// Splits `text` into rows, at spaces where possible. The first row has `first`
 /// columns and the others `rest`; an ellipsis replaces what goes past `max` rows.
-fn wrap(text: &str, first: usize, rest: usize, max: usize) -> Vec<String> {
+pub fn wrap(text: &str, first: usize, rest: usize, max: usize) -> Vec<String> {
     let width_of = |row: &str| row.chars().map(char_width).sum::<usize>();
     let mut rows = vec![String::new()];
     let mut room = first.max(1);

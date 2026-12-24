@@ -8,6 +8,8 @@ mod input;
 mod llm;
 mod logo;
 mod markdown;
+mod question;
+mod question_view;
 mod theme;
 mod tools;
 mod ui;

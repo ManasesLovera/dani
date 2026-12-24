@@ -17,6 +17,7 @@ use crate::input::InputEvent;
 use crate::llm::{
     self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, NativeReply, TurnRole,
 };
+use crate::question::{self, Outcome};
 use crate::theme;
 use crate::tools::{self, ToolCall};
 
@@ -205,6 +206,8 @@ pub struct App {
     pub pending_tool: Option<ToolCall>,
     /// The Claude approval sheet has "No" highlighted instead of "Yes".
     pub deny_selected: bool,
+    /// Questions from the model that the user is answering.
+    pub question: Option<question::Prompt>,
     /// When the current turn's prompt was sent.
     pub turn_started: Option<Instant>,
     /// Tokens generated this turn, as reported by the provider.
@@ -338,6 +341,7 @@ impl App {
             stream_cancel: None,
             pending_tool: None,
             deny_selected: false,
+            question: None,
             turn_started: None,
             turn_tokens: 0,
             reply_counted: false,
@@ -445,6 +449,11 @@ impl App {
     pub fn handle_paste(&mut self, raw: String) {
         self.last_key_tick = self.tick;
 
+        if let Some(prompt) = &mut self.question {
+            prompt.paste(&raw, self.provider);
+            return;
+        }
+
         if self.pending_tool.is_some()
             || self.theme_picker.is_some()
             || self.commands.is_some()
@@ -536,7 +545,14 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.busy() {
                 self.interrupt();
+            } else if self.question.is_some() {
+                self.close_question(Outcome::Cancel);
             }
+            return;
+        }
+
+        if self.question.is_some() {
+            self.handle_question_key(key);
             return;
         }
 
@@ -915,6 +931,9 @@ impl App {
         self.picker = None;
         self.commands = None;
         self.select_model(model, true);
+        if let Some(prompt) = &mut self.question {
+            prompt.restyle(self.provider);
+        }
     }
 
     fn cycle_mode(&mut self) {
@@ -970,7 +989,7 @@ impl App {
 
     /// Sends the oldest queued prompt once the current turn is over.
     pub fn poll_queue(&mut self) {
-        if self.busy() || self.pending_tool.is_some() {
+        if self.awaiting() {
             return;
         }
         if let Some(prompt) = self.queue.pop_front() {
@@ -993,6 +1012,7 @@ impl App {
         });
 
         self.pending_tool = None;
+        self.question = None;
         self.tool_queue.clear();
         self.turn_started = Some(Instant::now());
         self.turn_tokens = 0;
@@ -1053,6 +1073,11 @@ impl App {
     /// True while a response is streaming or a tool is executing.
     pub fn busy(&self) -> bool {
         self.streaming || self.running_tool.is_some()
+    }
+
+    /// The current turn is still going, or waits for the user.
+    pub fn awaiting(&self) -> bool {
+        self.busy() || self.pending_tool.is_some() || self.question.is_some()
     }
 
     fn interrupt(&mut self) {
@@ -1117,6 +1142,43 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_question_key(&mut self, key: KeyEvent) {
+        let ctrl_o =
+            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o');
+        if ctrl_o || is_provider_switch(&key) {
+            self.switch_provider();
+            return;
+        }
+        match key.code {
+            KeyCode::PageUp => self.scroll_up(10),
+            KeyCode::PageDown => self.scroll_down(10),
+            _ => {
+                if let Some(prompt) = &mut self.question {
+                    let outcome = prompt.handle_key(key, self.provider);
+                    self.close_question(outcome);
+                }
+            }
+        }
+    }
+
+    /// Sends the answers back, or ends the turn when the user declined.
+    fn close_question(&mut self, outcome: Outcome) {
+        if outcome == Outcome::Open {
+            return;
+        }
+        let Some(prompt) = self.question.take() else {
+            return;
+        };
+        self.scroll = 0;
+        if outcome == Outcome::Submit {
+            self.push_tool_result(prompt.result(self.provider));
+            self.advance_tools();
+        } else {
+            self.push_tool_result(question::DECLINED.to_string());
+            self.tool_queue.clear();
         }
     }
 
@@ -1203,6 +1265,11 @@ impl App {
                     continue;
                 }
             };
+            if let ToolCall::AskUser { questions } = call {
+                self.question = Some(question::Prompt::new(questions));
+                self.scroll = 0;
+                return;
+            }
             match tools::decision(self.mode(), &call) {
                 tools::ToolDecision::Allow => return self.run_tool(call),
                 tools::ToolDecision::Confirm => {
@@ -1462,7 +1529,8 @@ impl App {
              When asked for a change, gather only the context it needs and then make it \
              with edit_file or write_file. Do not re-read what you already have or \
              reopen decisions you already made. If a small detail is unclear, pick the \
-             sensible option and mention it at the end.\n\
+             sensible option and mention it at the end. Use ask_user only when a decision \
+             is the user's to make and you cannot go on without it.\n\
              Current permission mode is {}. Respect it and keep answers brief.",
             self.mode()
         );
@@ -1493,6 +1561,7 @@ impl App {
              - fetch_web: {{\"url\": string}} fetch a web page and return it as markdown\n\
              - glob: {{\"pattern\": string, \"path\": string?}} list files matching a glob like **/*.rs, newest first (respects .gitignore)\n\
              - grep: {{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?}} regex search of file contents, returns path:line: text (respects .gitignore)\n\
+             - ask_user: {{\"questions\": [{{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{{\"label\": string, \"description\": string}}]}}]}} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label\n\
              After your tools run you receive one \"Tool result:\" message per call, \
              in order, and should continue.\n{outro}"
         )
@@ -1691,6 +1760,7 @@ impl App {
         self.tool_rx = None;
         self.running_tool = None;
         self.pending_tool = None;
+        self.question = None;
         self.tool_queue.clear();
         self.claude_inflight = false;
         self.claude_session = None;
@@ -1866,6 +1936,50 @@ mod tool_batch_tests {
         assert_eq!(app.pending_tool.as_ref().unwrap().summary(), "bash: two");
         // Nothing goes back to the model until the whole batch is done.
         assert!(!app.streaming);
+    }
+
+    /// A question, then a command that needs approval.
+    fn question_and_command() -> App {
+        let args = serde_json::json!({"questions": [
+            {"header": "Color", "question": "Which color?", "options": ["Red", "Blue"]},
+        ]});
+        let ask = tools::canonical_block("ask_user", &args);
+        let bash = tools::canonical_block("bash", &serde_json::json!({"command": "one"}));
+        let mut app = app_with_reply(&format!("{ask}\n{bash}"));
+        app.finish_response();
+        app
+    }
+
+    #[test]
+    fn answering_a_question_continues_the_batch() {
+        let mut app = question_and_command();
+        assert!(app.question.is_some() && app.pending_tool.is_none());
+
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.question.is_none());
+        assert_eq!(
+            app.messages.last().unwrap().text,
+            "User answered your questions:\n· Which color? → Blue"
+        );
+        assert_eq!(app.pending_tool.as_ref().unwrap().summary(), "bash: one");
+    }
+
+    #[test]
+    fn declining_a_question_ends_the_turn() {
+        let mut app = question_and_command();
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.messages.last().unwrap().text, question::DECLINED);
+        assert!(!app.awaiting() && app.tool_queue.is_empty());
+    }
+
+    #[test]
+    fn pasted_text_goes_into_the_question() {
+        let mut app = question_and_command();
+        app.handle_key(KeyEvent::from(KeyCode::Up));
+        app.handle_paste("light\ngreen".to_string());
+        assert_eq!(app.question.as_ref().unwrap().answers[0].custom, "light green");
+        assert!(app.input.is_empty());
     }
 
     #[test]

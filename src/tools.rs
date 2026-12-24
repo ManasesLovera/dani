@@ -8,6 +8,8 @@ use regex::Regex;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
+use crate::question::{self, Question};
+
 const MAX_OUTPUT: usize = 20_000;
 
 #[derive(Debug, Clone)]
@@ -44,6 +46,8 @@ pub enum ToolCall {
         glob: Option<String>,
         ignore_case: bool,
     },
+    /// Answered in the interface, so it never reaches `execute`.
+    AskUser { questions: Vec<Question> },
 }
 
 impl ToolCall {
@@ -57,6 +61,7 @@ impl ToolCall {
             ToolCall::FetchWeb { .. } => "fetch_web",
             ToolCall::Glob { .. } => "glob",
             ToolCall::Grep { .. } => "grep",
+            ToolCall::AskUser { .. } => "ask_user",
         }
     }
 
@@ -114,6 +119,10 @@ impl ToolCall {
                     text.push_str(&format!(" ({glob})"));
                 }
                 text
+            }
+            ToolCall::AskUser { questions } => {
+                let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
+                format!("ask_user: {}", texts.join(" "))
             }
         }
     }
@@ -454,6 +463,9 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         },
+        "ask_user" | "question" => ToolCall::AskUser {
+            questions: question::from_args(args)?,
+        },
         _ => return None,
     };
     Some(call)
@@ -517,6 +529,40 @@ pub fn schemas() -> Value {
                 "ignore_case": {"type": "boolean"},
             }),
             &["pattern"]),
+        tool("ask_user",
+            "Ask the user 1 to 4 multiple-choice questions and wait for the answers. Only for \
+             decisions that block the work and are the user's to make. A free-text choice is \
+             always added, so do not include \"Other\". Put a recommended option first and end \
+             its label with (Recommended).",
+            json!({
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "header": {"type": "string", "description": "Tab label, 12 characters at most."},
+                            "question": {"type": "string"},
+                            "multi_select": {"type": "boolean", "description": "Allow several answers."},
+                            "options": {
+                                "type": "array",
+                                "description": "2 to 4 choices.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "description": {"type": "string"},
+                                    },
+                                    "required": ["label", "description"],
+                                },
+                            },
+                        },
+                        "required": ["header", "question", "options"],
+                    },
+                },
+            }),
+            &["questions"]),
     ])
 }
 
@@ -547,6 +593,7 @@ pub fn execute(call: &ToolCall) -> String {
             glob,
             ignore_case,
         } => run_grep(pattern, path.as_deref(), glob.as_deref(), *ignore_case),
+        ToolCall::AskUser { .. } => question::DECLINED.to_string(),
     }
 }
 

@@ -11,6 +11,7 @@ use crate::catalog::{self, ProviderId};
 use crate::claude_view;
 use crate::logo;
 use crate::markdown::{self, LinkRegion};
+use crate::question_view;
 use crate::theme::{self, Theme};
 use crate::tools::ToolCall;
 
@@ -32,6 +33,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     match app.screen {
         Screen::Splash => draw_splash(frame, app, theme),
+        // The question takes the place of the input, as in each harness.
+        Screen::Chat if app.question.is_some() => question_view::draw(frame, app, theme),
         Screen::Chat => match app.provider {
             ProviderId::Claude => draw_claude_chat(frame, app, theme),
             ProviderId::OpencodeGo => draw_opencode_chat(frame, app, theme),
@@ -290,9 +293,23 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         rule,
     );
 
+    frame.render_widget(Paragraph::new(antigravity_status(app, theme)), status_row);
+
+    let hints = Paragraph::new(Line::from(vec![
+        Span::styled("shift+tab ", Style::default().fg(theme.accent)),
+        Span::styled("mode  ·  ", Style::default().fg(theme.muted)),
+        Span::styled("ctrl+o ", Style::default().fg(theme.accent)),
+        Span::styled("provider  ·  ", Style::default().fg(theme.muted)),
+        Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
+        Span::styled("commands", Style::default().fg(theme.muted)),
+    ]));
+    frame.render_widget(hints, hints_row);
+}
+
+pub fn antigravity_status(app: &App, theme: Theme) -> Line<'static> {
     let model = model_short(app);
     let mode_color = mode_color(app.provider, app.mode());
-    let status_spans = vec![
+    Line::from(vec![
         Span::styled(app.path.clone(), Style::default().fg(theme.path)),
         Span::styled(" | ", Style::default().fg(theme.border)),
         Span::styled(model, Style::default().fg(theme.accent)),
@@ -306,21 +323,10 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
             mode_text(app),
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         ),
-    ];
-    frame.render_widget(Paragraph::new(Line::from(status_spans)), status_row);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("shift+tab ", Style::default().fg(theme.accent)),
-        Span::styled("mode  ·  ", Style::default().fg(theme.muted)),
-        Span::styled("ctrl+o ", Style::default().fg(theme.accent)),
-        Span::styled("provider  ·  ", Style::default().fg(theme.muted)),
-        Span::styled("ctrl+p ", Style::default().fg(theme.accent)),
-        Span::styled("commands", Style::default().fg(theme.muted)),
-    ]));
-    frame.render_widget(hints, hints_row);
+    ])
 }
 
-fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
+pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
     let (lines, links) = if app.provider == ProviderId::Claude {
         claude_view::transcript_lines(app, theme, area.width)
     } else {
@@ -585,6 +591,14 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                     .collect();
 
                 for (nth, block) in calls.iter().enumerate() {
+                    if let Ok(ToolCall::AskUser { questions }) = &block.call {
+                        let result = results.get(nth).map(|&at| app.messages[at].text.as_str());
+                        question_view::result(
+                            &mut lines, app.provider, questions, result, theme, width,
+                        );
+                        drawn.extend(results.get(nth));
+                        continue;
+                    }
                     match &block.call {
                         Ok(call) => {
                             let running =
@@ -1588,6 +1602,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 
 fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
     if app.pending_tool.is_some()
+        || app.question.is_some()
         || app.picker.is_some()
         || app.commands.is_some()
         || app.theme_picker.is_some()
