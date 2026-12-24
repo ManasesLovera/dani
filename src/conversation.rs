@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use crate::agents::AgentRole;
 use crate::app::{ChatMessage, ClaudeSession, ParsedEntry, Role, timestamp};
-use crate::catalog::ProviderId;
+use crate::catalog::{ModelInfo, ProviderId};
 use crate::images::ImageAttachment;
 use crate::llm::{
     self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, NativeReply, TurnRole,
@@ -21,7 +21,7 @@ use crate::question;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 15] = [
+const TOOL_DOCS: [(&str, &str); 16] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -31,9 +31,10 @@ const TOOL_DOCS: [(&str, &str); 15] = [
     ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
     ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
-    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; you get a notice when it ends"),
-    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; you get a notice when it ends"),
+    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
+    ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
     ("list_tasks", "{} show every task and its status"),
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
     ("delete_task", "{\"tasks\": [number]} delete tasks that have ended from the task list, all in one call; only when the user asks for tasks to be deleted; stop a queued or running task first; branches, commits and uncommitted changes are kept, clean worktrees are removed"),
@@ -110,6 +111,8 @@ pub struct Conversation {
     pub mode_override: Option<&'static str>,
     /// A call that waits for the task board.
     pub board_call: Option<ToolCall>,
+    /// The model to switch to once the call in progress finishes.
+    pending_model: Option<&'static ModelInfo>,
 }
 
 impl Conversation {
@@ -154,6 +157,7 @@ impl Conversation {
             agent_catalog: String::new(),
             mode_override: None,
             board_call: None,
+            pending_model: None,
         }
     }
 
@@ -254,6 +258,7 @@ impl Conversation {
     }
 
     pub fn send_request(&mut self) {
+        self.apply_pending_model();
         self.failure = None;
         let messages = self.chat_history();
         let claude = if self.provider == ProviderId::Claude {
@@ -310,6 +315,30 @@ impl Conversation {
     /// True while a response is streaming or a tool or `!` command is running.
     pub fn busy(&self) -> bool {
         self.streaming || self.running_tool.is_some() || self.shell.is_some()
+    }
+
+    /// Switches the model now, or queues the switch until the call in progress
+    /// finishes. Returns false when it is queued.
+    pub fn switch_model(&mut self, model: &'static ModelInfo) -> bool {
+        if self.busy() {
+            self.pending_model = Some(model);
+            false
+        } else {
+            self.apply_model(model);
+            true
+        }
+    }
+
+    /// Applies a queued switch before the next request is built.
+    pub fn apply_pending_model(&mut self) {
+        if let Some(model) = self.pending_model.take() {
+            self.apply_model(model);
+        }
+    }
+
+    fn apply_model(&mut self, model: &'static ModelInfo) {
+        self.provider = model.provider;
+        self.model = model.id;
     }
 
     /// The current turn is still going, or waits for the user.
@@ -396,6 +425,7 @@ impl Conversation {
         self.tool_cancel = None;
         self.running_tool = None;
         self.push_tool_result(result);
+        self.apply_pending_model();
         self.advance_tools();
     }
 
@@ -590,6 +620,7 @@ impl Conversation {
             self.streaming = false;
             self.stream_cancel = None;
             self.settle_claude_session();
+            self.apply_pending_model();
             self.finish_response();
         }
     }
@@ -815,7 +846,8 @@ impl Conversation {
         let agents = format!(
             "You can hand work to agents that run in the background while you talk to the \
              user: spawn_agent for one piece of work, create_tasks for several tasks or \
-             ones that pass from agent to agent. Use them when the user asks for agents or \
+             ones that pass from agent to agent, and set_task_model to switch an agent's \
+             model while it works. Use them when the user asks for agents or \
              parallel work. {}\n",
             self.agent_catalog
         );
@@ -1078,6 +1110,26 @@ mod tests {
         assert!(text.contains("Use conventional commits."), "{text}");
         assert!(text.contains("Project instructions"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_task_model_is_documented_for_all_providers_but_not_agents() {
+        let model = |provider| match provider {
+            ProviderId::OpencodeGo => "deepseek-v4.1-flash",
+            ProviderId::Claude => "claude-sonnet-5-6",
+            ProviderId::Antigravity => "gemini-helium",
+        };
+        for provider in ProviderId::ALL {
+            let main = Conversation::new(provider, model(provider), "high");
+            assert!(main.system_prompt().contains("set_task_model"), "{provider:?}");
+        }
+        let mut agent = Conversation::new(ProviderId::Claude, model(ProviderId::Claude), "high");
+        agent.agent = Some(crate::agents::AgentRole {
+            name: "coder".into(),
+            prompt: "Work.".into(),
+            tools: vec!["bash"],
+        });
+        assert!(!agent.system_prompt().contains("set_task_model"));
     }
 
     #[test]

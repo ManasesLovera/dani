@@ -455,6 +455,7 @@ fn tool_call(
         Ok(call @ ToolCall::SpawnAgent { .. }) => ("Agent", detail(call)),
         Ok(call @ ToolCall::CreateTasks { .. }) => ("Tasks", detail(call)),
         Ok(call @ ToolCall::MessageAgent { .. }) => ("Message", detail(call)),
+        Ok(call @ ToolCall::SetTaskModel { .. }) => ("Model", detail(call)),
         Ok(ToolCall::ListTasks) => ("List tasks", String::new()),
         Ok(call @ ToolCall::StopTask { .. }) => ("Stop", detail(call)),
         Ok(call @ ToolCall::DeleteTask { .. }) => ("Delete", detail(call)),
@@ -532,6 +533,10 @@ fn detail(call: &ToolCall) -> String {
             tasks.iter().map(|task| task.title.as_str()).collect::<Vec<_>>().join(", ")
         }
         ToolCall::MessageAgent { task, .. } | ToolCall::StopTask { task } => format!("task {task}"),
+        ToolCall::SetTaskModel { task, agent, model } => match agent {
+            Some(agent) => format!("task {task} · {agent} · {model}"),
+            None => format!("task {task} · {model}"),
+        },
         ToolCall::DeleteTask { tasks } => {
             let ids: Vec<String> = tasks.iter().map(usize::to_string).collect();
             format!("task {}", ids.join(", "))
