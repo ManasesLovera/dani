@@ -1160,6 +1160,15 @@ impl App {
             return;
         }
 
+        // Global shortcut: jump to the bottom from the chat and its popups.
+        if self.screen == Screen::Chat
+            && key.code == KeyCode::Enter
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.scroll = 0;
+            return;
+        }
+
         if self.open_question().is_some() {
             self.handle_question_key(key);
             return;
@@ -1259,9 +1268,6 @@ impl App {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     self.paste_from_clipboard();
-                }
-                KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.scroll = 0;
                 }
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     self.input.insert_char('\n');
@@ -3200,6 +3206,27 @@ mod jump_to_bottom_tests {
         assert_eq!(app.scroll, 0);
         assert_eq!(app.input, "/mod");
         assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn ctrl_enter_jumps_from_open_popups_without_accepting_them() {
+        let mut app = scrolled_app();
+        app.picker = Some(Picker { selected: 0, query: String::new() });
+        app.handle_key(ctrl_key(KeyCode::Enter));
+        assert_eq!(app.scroll, 0);
+        assert!(app.picker.is_some());
+
+        let mut app = scrolled_app();
+        app.commands = Some(CommandPalette { selected: 0 });
+        app.handle_key(ctrl_key(KeyCode::Enter));
+        assert_eq!(app.scroll, 0);
+        assert!(app.commands.is_some());
+
+        let mut app = scrolled_app();
+        app.theme_picker = Some(ThemePicker { selected: 0 });
+        app.handle_key(ctrl_key(KeyCode::Enter));
+        assert_eq!(app.scroll, 0);
+        assert!(app.theme_picker.is_some());
     }
 }
 

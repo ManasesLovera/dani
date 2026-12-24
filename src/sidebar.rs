@@ -124,9 +124,10 @@ impl App {
             match code {
                 KeyCode::Up => self.sidebar.selected = self.sidebar.selected.saturating_sub(1),
                 KeyCode::Down => self.sidebar.selected = (self.sidebar.selected + 1).min(last),
-                KeyCode::Home => self.sidebar.selected = 0,
-                KeyCode::End => self.sidebar.selected = last,
-                KeyCode::Enter | KeyCode::Right => self.open_task(selected),
+                KeyCode::Home if key.modifiers.is_empty() => self.sidebar.selected = 0,
+                KeyCode::End if key.modifiers.is_empty() => self.sidebar.selected = last,
+                KeyCode::Enter if key.modifiers.is_empty() => self.open_task(selected),
+                KeyCode::Right if key.modifiers.is_empty() => self.open_task(selected),
                 KeyCode::Esc | KeyCode::Left => {
                     // On a narrow screen the panel covers the chat.
                     if self.screen_area.width < WIDE {
@@ -157,8 +158,8 @@ impl App {
             KeyCode::Char('s') if wheel => scroll(-3),
             KeyCode::PageUp => scroll(10),
             KeyCode::PageDown => scroll(-10),
-            KeyCode::Home => self.sidebar.scroll = u16::MAX,
-            KeyCode::End => self.sidebar.scroll = 0,
+            KeyCode::Home if key.modifiers.is_empty() => self.sidebar.scroll = u16::MAX,
+            KeyCode::End if key.modifiers.is_empty() => self.sidebar.scroll = 0,
             KeyCode::Tab => {
                 self.sidebar.step = Some((step + 1) % steps);
                 self.sidebar.scroll = 0;
@@ -674,6 +675,46 @@ mod tests {
 
         ctrl(&mut app, 'x');
         assert_eq!(app.board.task(2).unwrap().state, State::Stopped);
+    }
+
+    #[test]
+    fn ctrl_enter_jumps_to_bottom_from_focused_task_list() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            assert!(app.sidebar.focused);
+            app.scroll = 5;
+            let selected = app.sidebar.selected;
+
+            app.handle_input(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL,
+            )));
+
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert_eq!(app.sidebar.open, None, "{provider:?}");
+            assert_eq!(app.sidebar.selected, selected, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_home_and_ctrl_end_jump_from_focused_task_list() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            app.scroll = 5;
+            app.handle_input(InputEvent::Key(KeyEvent::new(
+                KeyCode::End,
+                KeyModifiers::CONTROL,
+            )));
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            app.scroll = 5;
+            app.handle_input(InputEvent::Key(KeyEvent::new(
+                KeyCode::Home,
+                KeyModifiers::CONTROL,
+            )));
+            assert_eq!(app.scroll, u16::MAX, "{provider:?}");
+        }
     }
 
     #[test]
