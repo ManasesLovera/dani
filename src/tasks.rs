@@ -419,8 +419,9 @@ impl Board {
         }
         if isolated {
             text.push_str(if workspace::available(&main.cwd) {
-                "\nCoding tasks each get a git branch and worktree made from the last commit, \
-                 without the user's uncommitted edits. dani never merges them."
+                "\nCoding tasks each get a git worktree on a conventional branch (`type/slug`) \
+                 made from the last commit, without the user's uncommitted edits. Agents commit \
+                 with Conventional Commits. dani never merges them."
             } else {
                 "\nThis folder is not a git repository with a commit, so the agents all work \
                  directly in it."
@@ -583,9 +584,9 @@ impl Board {
         }
         // Checking out a large repository takes a while.
         let (tx, rx) = channel();
-        let (cwd, id, title) = (main.cwd.clone(), task.id, task.title.clone());
+        let (cwd, title) = (main.cwd.clone(), task.title.clone());
         thread::spawn(move || {
-            let made = workspace::create(&cwd, &home, id, &title, from.as_deref());
+            let made = workspace::create(&cwd, &home, &title, from.as_deref());
             if let Err(unwanted) = tx.send(made)
                 && let Ok(space) = unwanted.0
             {
@@ -1144,7 +1145,7 @@ pub mod tests {
         position(&asked, "coder", "from first");
         position(&asked, "reviewer", "+from first");
         assert!(!dir.join("project/new.txt").exists());
-        assert!(dir.join("trees/project/dani/1-first/new.txt").exists());
+        assert!(dir.join("trees/project/feat/first/new.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -686,7 +686,10 @@ fn all_schemas() -> Value {
             &["questions"]),
         tool("spawn_agent",
             "Start an agent in the background on one piece of work. It cannot see this chat, so \
-             the prompt must hold everything it needs. You get a notice when it ends.",
+             the prompt must hold everything it needs. Coding agents get their own git worktree \
+             on a conventional branch (`type/slug`, chosen from the title's first word, e.g. \
+             `fix/...` or `feat/...`) and commit with Conventional Commits. You get a notice \
+             when it ends.",
             json!({
                 "agent": {"type": "string"},
                 "title": {"type": "string", "description": "A few words."},
@@ -699,7 +702,9 @@ fn all_schemas() -> Value {
              [\"coder\", \"reviewer\"]. An agent works on one task at a time and takes the next as \
              soon as it hands one over; `coder#2` is a second coder, and \
              `coder@deepseek-v4.1-flash` one on that model. A reviewer sends a task \
-             back when it needs changes. You get a notice when each task ends.",
+             back when it needs changes. Coding tasks get their own git worktree on a \
+             conventional branch (`type/slug`, chosen from the title's first word) and \
+             commit with Conventional Commits. You get a notice when each task ends.",
             json!({
                 "tasks": {
                     "type": "array",

@@ -198,11 +198,12 @@ Name it when you ask, as in "have DeepSeek on OpenCode write it and Opus review
 it". `Ctrl+O` still switches only the main chat. Agents without a model of their
 own start on the one the main chat uses.
 
-- Coding tasks get a branch such as `dani/1-fix-login` and a git worktree under
-  `~/dev/worktrees/<project>/`. They start from the last commit, so uncommitted
-  edits are not included. dani never merges or deletes them: use `git merge`,
-  then `git worktree remove` when you are done. Outside a git repository, agents
-  work directly in the folder.
+- Coding tasks get a conventional branch such as `fix/login` (see
+  [AGENTS.md](AGENTS.md)) and a git worktree under `~/dev/worktrees/<project>/`.
+  They start from the last commit, so uncommitted edits are not included, and
+  agents commit with Conventional Commits. dani never merges or deletes them:
+  use `git merge`, then `git worktree remove` when you are done. Outside a git
+  repository, agents work directly in the folder.
 - Agents follow the permission mode of the main chat. Their approvals show up in
   the usual prompt, with the agent's name, once you stop typing. Leaving out the
   two file tools does not stop `reviewer` from changing files through `bash`.
@@ -305,6 +306,7 @@ back to the config.
 
 | Path | Purpose |
 | --- | --- |
+| `AGENTS.md` | Project guide and conventions, loaded into every chat and agent |
 | `src/main.rs` | Terminal lifecycle, event loop and CLI flags |
 | `src/app.rs` | App state, key handling, commands, provider/mode switching |
 | `src/conversation.rs` | One chat with a model: history, streaming, tool rounds |

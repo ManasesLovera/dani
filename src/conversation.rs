@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -717,6 +717,7 @@ impl Conversation {
             self.model,
             self.provider.label(),
         );
+        let project = project_instructions(&self.cwd);
         // Keep this prompt identical between requests: anything that changes, such
         // as a clock, stops providers from reusing their prompt cache.
         let harness = "Harness: the user can switch provider (Ctrl+O: OpenCode Go, Claude, \
@@ -747,7 +748,7 @@ impl Conversation {
         };
         if self.agent.is_some() {
             return self.with_tools(
-                &format!("{intro}{context}"),
+                &format!("{intro}{project}{context}"),
                 "Do exactly what the task asks and nothing more. Keep the report brief.",
             );
         }
@@ -765,7 +766,7 @@ impl Conversation {
             self.mode()
         );
 
-        self.with_tools(&format!("{intro}{context}"), &outro)
+        self.with_tools(&format!("{intro}{project}{context}"), &outro)
     }
 
     /// Adds how to call tools to a system prompt.
@@ -941,6 +942,45 @@ fn close_calls(
     }
 }
 
+/// `AGENTS.md` from the working directory or the nearest folder above it, so
+/// every chat and agent gets the project's instructions.
+fn project_instructions(cwd: &Path) -> String {
+    let Some(file) = cwd
+        .ancestors()
+        .map(|dir| dir.join("AGENTS.md"))
+        .find(|path| path.is_file())
+    else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return String::new();
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    format!("\nProject instructions ({}):\n{text}\n", crate::display_path(&file))
+}
+
 fn new_opencode_session() -> String {
     format!("dani-{}", llm::new_session_id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_instructions_load_agents_md_from_above() {
+        let dir = std::env::temp_dir().join(format!("dani-agents-md-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(project_instructions(&nested), "");
+        std::fs::write(dir.join("AGENTS.md"), "Use conventional commits.\n").unwrap();
+        let text = project_instructions(&nested);
+        assert!(text.contains("Use conventional commits."), "{text}");
+        assert!(text.contains("Project instructions"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

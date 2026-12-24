@@ -45,6 +45,50 @@ pub fn available(dir: &Path) -> bool {
     git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
 }
 
+/// Conventional Commits types, with the words task titles tend to start with.
+const TYPES: [(&str, &[&str]); 9] = [
+    ("fix", &["fix", "fixes", "fixed", "bug", "bugfix", "repair"]),
+    (
+        "feat",
+        &["feat", "feature", "add", "adds", "implement", "introduce", "support", "new"],
+    ),
+    ("docs", &["docs", "doc", "document", "documentation", "readme"]),
+    ("test", &["test", "tests", "testing"]),
+    (
+        "refactor",
+        &["refactor", "rename", "move", "extract", "clean", "cleanup", "simplify"],
+    ),
+    ("perf", &["perf", "optimize", "optimise", "speed", "faster"]),
+    ("style", &["style", "format", "lint"]),
+    ("chore", &["chore", "bump", "upgrade", "update", "tidy", "polish"]),
+    ("ci", &["ci"]),
+];
+
+/// The conventional branch type for a task, and the part of its title to slug.
+fn split_type(title: &str) -> (&'static str, &str) {
+    let title = title.trim();
+    let end = title.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(title.len());
+    let word = title[..end].to_ascii_lowercase();
+    let rest = title[end..]
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '/' | '_'))
+        .trim_start();
+    let kind = TYPES
+        .iter()
+        .find(|(_, words)| words.contains(&word.as_str()))
+        .map(|(kind, _)| *kind);
+    match (kind, rest.is_empty()) {
+        (Some(kind), false) => (kind, rest),
+        (Some(kind), true) => (kind, title),
+        (None, _) => ("feat", title),
+    }
+}
+
+/// A branch name such as `fix/login-timeout`.
+pub fn branch_name(title: &str) -> String {
+    let (kind, rest) = split_type(title);
+    format!("{kind}/{}", slug(rest))
+}
+
 fn slug(title: &str) -> String {
     let mut out = String::new();
     for ch in title.to_lowercase().chars() {
@@ -63,14 +107,14 @@ fn slug(title: &str) -> String {
 
 /// Makes a worktree on a new branch that starts from `from`, or else from the
 /// last commit.
-pub fn create(dir: &Path, home: &Path, id: usize, title: &str, from: Option<&str>) -> Result<Workspace, String> {
+pub fn create(dir: &Path, home: &Path, title: &str, from: Option<&str>) -> Result<Workspace, String> {
     let prefix = git(dir, &["rev-parse", "--show-prefix"])?.trim().to_string();
     let common = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     let common = PathBuf::from(common.trim());
     let project = if common.ends_with(".git") { common.parent().unwrap_or(&common) } else { &common };
     let project = project.file_name().unwrap_or_default();
 
-    let name = format!("dani/{id}-{}", slug(title));
+    let name = branch_name(title);
     let (branch, root) = (1..)
         .map(|nth| if nth == 1 { name.clone() } else { format!("{name}-{nth}") })
         .map(|branch| (home.join(project).join(&branch), branch))
@@ -156,9 +200,17 @@ pub mod tests {
     fn work_lands_on_its_own_branch() {
         let dir = repo("workspace");
         let project = dir.join("project");
-        let first = create(&project.join("sub"), &dir.join("trees"), 1, "Fix: the Thing!", None).unwrap();
-        assert_eq!(first.branch, "dani/1-fix-the-thing");
-        assert_eq!(first.cwd, dir.join("trees/project/dani/1-fix-the-thing/sub"));
+        assert_eq!(branch_name("Fix: the Thing!"), "fix/the-thing");
+        assert_eq!(branch_name("Add the jump button"), "feat/the-jump-button");
+        assert_eq!(branch_name("Docs: rewrite setup"), "docs/rewrite-setup");
+        assert_eq!(branch_name("Refactor the parser"), "refactor/the-parser");
+        assert_eq!(branch_name("Jump to bottom"), "feat/jump-to-bottom");
+        assert_eq!(branch_name("Fix"), "fix/fix");
+
+        let first =
+            create(&project.join("sub"), &dir.join("trees"), "Fix: the Thing!", None).unwrap();
+        assert_eq!(first.branch, "fix/the-thing");
+        assert_eq!(first.cwd, dir.join("trees/project/fix/the-thing/sub"));
 
         std::fs::write(first.cwd.join("a.txt"), "two\n").unwrap();
         std::fs::write(first.cwd.join("b.txt"), "new\n").unwrap();
@@ -168,8 +220,9 @@ pub mod tests {
         assert_eq!(std::fs::read_to_string(project.join("sub/a.txt")).unwrap(), "one\n");
 
         // The same name again gets another branch, and can build on the first.
-        let second = create(&project, &dir.join("trees"), 1, "Fix: the Thing!", Some(&first.branch)).unwrap();
-        assert_eq!(second.branch, "dani/1-fix-the-thing-2");
+        let second =
+            create(&project, &dir.join("trees"), "Fix: the Thing!", Some(&first.branch)).unwrap();
+        assert_eq!(second.branch, "fix/the-thing-2");
         assert_eq!(std::fs::read_to_string(second.cwd.join("sub/a.txt")).unwrap(), "two\n");
         second.discard(&project);
         assert!(!second.root.exists());
