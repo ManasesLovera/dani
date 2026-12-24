@@ -1,6 +1,7 @@
 //! One chat with a model: its history, the reply being streamed and the tools
 //! it runs. The main chat and every agent each have their own.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::agents::AgentRole;
-use crate::app::{ChatMessage, ClaudeSession, Role, timestamp};
+use crate::app::{ChatMessage, ClaudeSession, ParsedEntry, Role, timestamp};
 use crate::catalog::ProviderId;
 use crate::images::ImageAttachment;
 use crate::llm::{
@@ -84,6 +85,9 @@ pub struct Conversation {
     /// The error that ended the latest request, if one did.
     pub failure: Option<String>,
     pub backend: Backend,
+    /// Parsed tool-call replies per message, so frames do not re-parse them.
+    /// Kept per chat: entries of different chats can look the same.
+    pub parsed_cache: RefCell<Vec<Option<ParsedEntry>>>,
     /// Replies in a row that called tools in a format dani cannot run.
     foreign_calls: u8,
     /// Set in an agent's chat; None in the one with the user.
@@ -131,6 +135,7 @@ impl Conversation {
             claude_inflight: false,
             failure: None,
             backend: Arc::new(llm::run),
+            parsed_cache: RefCell::new(Vec::new()),
             foreign_calls: 0,
             agent: None,
             agent_catalog: String::new(),
@@ -163,6 +168,7 @@ impl Conversation {
         self.claude_session = None;
         self.opencode_session = new_opencode_session();
         self.messages.clear();
+        self.parsed_cache.borrow_mut().clear();
         self.scroll = 0;
         self.context_used_pct = None;
         self.context_tokens = None;
@@ -560,7 +566,7 @@ impl Conversation {
     }
 
     /// Number of turns `chat_history` produces, without copying any text.
-    fn chat_turn_count(&self) -> usize {
+    pub fn chat_turn_count(&self) -> usize {
         let mut turns = 0usize;
         let mut open = 0usize;
         let close = |turns: &mut usize, open: &mut usize| {
