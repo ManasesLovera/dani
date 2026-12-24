@@ -485,19 +485,178 @@ fn draw_transcript_selection(
     app.selection = Some(held);
 }
 
+/// Identity of the inputs the transcript drawing depends on. `phase` stands in
+/// for the animation tick, so blinking spinners only invalidate when they change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptKey {
+    provider: ProviderId,
+    theme: Theme,
+    width: u16,
+    fingerprint: u64,
+    phase: u64,
+}
+
+#[derive(Clone)]
+pub struct CachedLink {
+    /// Transcript row where the link's line starts.
+    pub row: usize,
+    pub start: u16,
+    pub end: u16,
+    pub url: String,
+}
+
+pub struct TranscriptCache {
+    pub key: TranscriptKey,
+    pub lines: Vec<Line<'static>>,
+    /// Transcript row where each line starts.
+    pub row_starts: Vec<usize>,
+    pub links: Vec<CachedLink>,
+    pub rows: usize,
+}
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= byte as u64;
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn hash_str(hash: &mut u64, text: &str) {
+    hash_bytes(hash, text.as_bytes());
+    hash_bytes(hash, &[0xff]);
+}
+
+fn messages_fingerprint(app: &App) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    hash_str(&mut hash, &app.model);
+    hash_str(&mut hash, &app.path);
+    hash_bytes(
+        &mut hash,
+        &[
+            app.streaming as u8,
+            app.running_tool.is_some() as u8,
+            app.pending_tool.is_some() as u8,
+            app.question.is_some() as u8,
+        ],
+    );
+    for message in &app.messages {
+        hash_bytes(&mut hash, &[message.role as u8, message.native as u8]);
+        hash_str(&mut hash, &message.text);
+        hash_str(&mut hash, &message.reasoning);
+        hash_bytes(&mut hash, &(message.calls.len() as u64).to_le_bytes());
+        for block in &message.calls {
+            hash_str(&mut hash, &block.name);
+            if let Ok(call) = &block.call {
+                hash_str(&mut hash, &call.summary());
+            }
+        }
+        hash_bytes(&mut hash, &(message.images.len() as u64).to_le_bytes());
+        for image in &message.images {
+            hash_bytes(&mut hash, &(image.id as u64).to_le_bytes());
+            hash_str(&mut hash, &image.label);
+            hash_bytes(&mut hash, &(image.bytes.len() as u64).to_le_bytes());
+            let dimensions = image.dimensions.unwrap_or_default();
+            hash_bytes(&mut hash, &dimensions.0.to_le_bytes());
+            hash_bytes(&mut hash, &dimensions.1.to_le_bytes());
+        }
+    }
+    hash
+}
+
+fn transcript_key(app: &App, theme: Theme, width: u16) -> TranscriptKey {
+    let blink = if app.provider == ProviderId::Claude {
+        if app.awaiting() { app.tick / 12 } else { 0 }
+    } else if app.streaming || app.running_tool.is_some() {
+        app.tick
+    } else {
+        0
+    };
+    TranscriptKey {
+        provider: app.provider,
+        theme,
+        width,
+        fingerprint: messages_fingerprint(app),
+        phase: blink,
+    }
+}
+
+fn line_fingerprint(line: &Line<'_>) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for span in &line.spans {
+        hash_str(&mut hash, &span.content);
+    }
+    hash
+}
+
+/// Wrapped row count per line, reusing known counts for unchanged lines.
+fn count_rows(app: &App, lines: &[Line<'static>], width: u16) -> Vec<usize> {
+    let mut cache = app.line_rows.borrow_mut();
+    if cache.len() > 100_000 {
+        cache.clear();
+    }
+    let mut counts = Vec::with_capacity(lines.len());
+    for line in lines {
+        let key = (width, line_fingerprint(line));
+        let count = match cache.get(&key) {
+            Some(&count) => count,
+            None => {
+                let count = Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(width);
+                cache.insert(key, count);
+                count
+            }
+        };
+        counts.push(count);
+    }
+    counts
+}
+
 pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
-    let (lines, links) = provider_lines(app, theme, area.width);
-    // Scrolling counts screen rows, and a long line wraps into several. Count
-    // them the way the paragraph wraps, or the newest lines end up off screen.
-    let mut row_of = Vec::with_capacity(lines.len());
-    let mut rows = 0usize;
-    for line in &lines {
-        row_of.push(rows);
-        rows += Paragraph::new(line.clone())
-            .wrap(Wrap { trim: false })
-            .line_count(area.width);
+    let key = transcript_key(app, theme, area.width);
+    let cached = app
+        .transcript_cache
+        .borrow()
+        .as_ref()
+        .is_some_and(|cache| cache.key == key);
+    if !cached {
+        let (lines, links) = provider_lines(app, theme, area.width);
+        // Scrolling counts screen rows, and a long line wraps into several.
+        // Count them the way the paragraph wraps, or the newest lines end up
+        // off screen.
+        let counts = count_rows(app, &lines, area.width);
+        let mut row_starts = Vec::with_capacity(lines.len());
+        let mut rows = 0usize;
+        let mut cached_links = Vec::with_capacity(links.len());
+        let mut next_link = 0usize;
+        for (index, count) in counts.iter().enumerate() {
+            while let Some(link) = links.get(next_link)
+                && link.line == index
+            {
+                cached_links.push(CachedLink {
+                    row: rows,
+                    start: link.start,
+                    end: link.end,
+                    url: link.url.clone(),
+                });
+                next_link += 1;
+            }
+            row_starts.push(rows);
+            rows += count;
+        }
+        *app.transcript_cache.borrow_mut() = Some(TranscriptCache {
+            key,
+            lines,
+            row_starts,
+            links: cached_links,
+            rows,
+        });
     }
 
+    let rows = {
+        let cache = app.transcript_cache.borrow();
+        cache.as_ref().expect("cache filled above").rows
+    };
     let max_scroll = rows.saturating_sub(area.height as usize) as u16;
     app.scroll = app.scroll.min(max_scroll);
     let scroll = max_scroll - app.scroll;
@@ -506,10 +665,33 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
         .selection
         .as_ref()
         .is_some_and(|held| held.copy && held.region == Region::Transcript);
-    let kept = copying.then(|| lines.clone());
-    let transcript = Paragraph::new(lines)
+
+    // Only the lines that can land on screen are copied into the widget.
+    let (visible_lines, local_scroll, links, kept) = {
+        let cache = app.transcript_cache.borrow();
+        let cache = cache.as_ref().expect("cache filled above");
+        // An empty transcript (after /clear) has no first line.
+        let first = cache
+            .row_starts
+            .partition_point(|&row| row <= scroll as usize)
+            .saturating_sub(1);
+        let end_row = scroll as usize + area.height as usize;
+        let last = cache
+            .row_starts
+            .partition_point(|&row| row <= end_row)
+            .min(cache.lines.len());
+        let kept = copying.then(|| cache.lines.clone());
+        (
+            cache.lines[first..last].to_vec(),
+            scroll as usize - cache.row_starts.get(first).copied().unwrap_or(0),
+            cache.links.clone(),
+            kept,
+        )
+    };
+
+    let transcript = Paragraph::new(visible_lines)
         .wrap(Wrap { trim: false })
-        .scroll((scroll, 0));
+        .scroll((local_scroll as u16, 0));
     frame.render_widget(transcript, area);
 
     app.transcript_area = area;
@@ -519,7 +701,7 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
     let visible: Vec<(u16, u16, u16, &str)> = links
         .iter()
         .filter_map(|link| {
-            let row = row_of.get(link.line)?.checked_sub(scroll as usize)?;
+            let row = link.row.checked_sub(scroll as usize)?;
             (row < area.height as usize)
                 .then(|| (area.y + row as u16, link.start, link.end, link.url.as_str()))
         })
@@ -701,13 +883,23 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                         ]));
                     }
                 }
-                let (prose, calls, partial) = match message.parsed() {
-                    Some(parsed) => (parsed.text, parsed.calls, false),
-                    None => match message.broken_call() {
-                        Some(at) => (message.text[..at].trim_end().to_string(), Vec::new(), true),
-                        None => (message.text.clone(), Vec::new(), false),
-                    },
-                };
+                let (parsed, broken) = app.parsed_reply(index, message);
+                let (prose, calls, partial): (std::borrow::Cow<'_, str>, &[crate::tools::Block], bool) =
+                    match (&parsed, broken) {
+                        (Some(reply), _) => {
+                            (std::borrow::Cow::Borrowed(reply.text.as_str()), &reply.calls, false)
+                        }
+                        (None, Some(at)) => (
+                            std::borrow::Cow::Borrowed(message.text[..at].trim_end()),
+                            &[],
+                            true,
+                        ),
+                        (None, None) => (
+                            std::borrow::Cow::Borrowed(message.text.as_str()),
+                            &[],
+                            false,
+                        ),
+                    };
 
                 // "Interrupted." is appended by dani, not written by the model.
                 let trimmed = prose.trim_end();
@@ -716,7 +908,12 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                     _ => (trimmed, false),
                 };
 
-                let rendered = markdown::render(body, theme, width.saturating_sub(2) as usize);
+                let columns = width.saturating_sub(2) as usize;
+                let rendered = if is_last && app.streaming {
+                    markdown::render_uncached(body, theme, columns)
+                } else {
+                    markdown::render(body, theme, columns)
+                };
                 let base = lines.len();
                 let mut first = true;
                 for mut line in rendered.lines {
@@ -1030,9 +1227,14 @@ fn input_lines(
 }
 
 fn status_line(app: &App, _theme: Theme) -> Line<'static> {
-    let path = std::env::current_dir()
-        .map(|dir| dir.display().to_string())
-        .unwrap_or_else(|_| app.path.clone());
+    let path = {
+        let cwd = crate::app::cwd();
+        if cwd.as_os_str().is_empty() {
+            app.path.clone()
+        } else {
+            cwd.display().to_string()
+        }
+    };
     let bold = |color| Style::default().fg(color).add_modifier(Modifier::BOLD);
     let separator = || Span::styled(" | ", Style::default());
 

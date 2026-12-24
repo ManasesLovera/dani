@@ -552,11 +552,43 @@ impl Conversation {
             self.claude_session = None;
             return;
         }
-        let synced = self.chat_history().len();
+        let synced = self.chat_turn_count();
         if let Some(session) = &mut self.claude_session {
             session.started = true;
             session.synced = synced;
         }
+    }
+
+    /// Number of turns `chat_history` produces, without copying any text.
+    fn chat_turn_count(&self) -> usize {
+        let mut turns = 0usize;
+        let mut open = 0usize;
+        let close = |turns: &mut usize, open: &mut usize| {
+            *turns += *open;
+            *open = 0;
+        };
+
+        for message in &self.messages {
+            match message.role {
+                Role::User | Role::Notice => {
+                    close(&mut turns, &mut open);
+                    turns += 1;
+                }
+                Role::Assistant if !message.text.is_empty() || !message.calls.is_empty() => {
+                    close(&mut turns, &mut open);
+                    turns += 1;
+                    if let Some(parsed) = message.parsed() {
+                        open += parsed.calls.len();
+                    }
+                }
+                Role::Tool => {
+                    open = open.saturating_sub(1);
+                    turns += 1;
+                }
+                _ => {}
+            }
+        }
+        turns
     }
 
     pub fn chat_history(&self) -> Vec<ChatTurn> {

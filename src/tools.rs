@@ -330,7 +330,11 @@ static DSML_PARAM: LazyLock<Regex> = LazyLock::new(|| {
 /// Byte offset where a tool-call block starts, complete or still streaming.
 pub fn call_marker(text: &str) -> Option<usize> {
     let tagged = text.find(TAG_OPEN);
-    let dsml = DSML_OPEN.find(text).map(|found| found.start());
+    // Most replies have neither marker; skip the regex scan then.
+    let dsml = text
+        .contains("DSML")
+        .then(|| DSML_OPEN.find(text).map(|found| found.start()))
+        .flatten();
     match (tagged, dsml) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -339,7 +343,7 @@ pub fn call_marker(text: &str) -> Option<usize> {
 
 /// True when a reply holds DeepSeek's markup, which is never ordinary prose.
 pub fn has_dsml_marker(text: &str) -> bool {
-    DSML_OPEN.is_match(text)
+    text.contains("DSML") && DSML_OPEN.is_match(text)
 }
 
 /// Tool calls in the markup some models fall back to, on lines of their own.

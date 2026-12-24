@@ -7,7 +7,11 @@
 //! That yields the on-screen cell range of each link, which `apply_links`
 //! turns into OSC 8 terminal hyperlinks (Ctrl+click in most terminals).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::num::NonZeroU16;
+use std::rc::Rc;
+use std::sync::LazyLock;
 
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
@@ -43,12 +47,47 @@ pub struct LinkRegion {
     pub url: String,
 }
 
+#[derive(Clone)]
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub links: Vec<LinkRegion>,
 }
 
+thread_local! {
+    static RENDER_CACHE: RefCell<HashMap<(u64, usize, usize, Theme), Rc<Rendered>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Renders markdown, reusing the result for unchanged text at the same width
+/// and theme so frames and streaming replies do not re-parse old messages.
 pub fn render(text: &str, theme: Theme, width: usize) -> Rendered {
+    let key = (fnv(text.as_bytes()), text.len(), width, theme);
+    if let Some(found) = RENDER_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return (*found).clone();
+    }
+    let rendered = Rc::new(render_uncached(text, theme, width));
+    RENDER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, rendered.clone());
+    });
+    (*rendered).clone()
+}
+
+/// For the reply still streaming: its text changes every frame, so caching it
+/// would only fill the cache with stale prefixes.
+pub fn render_uncached(text: &str, theme: Theme, width: usize) -> Rendered {
     let mut urls = Vec::new();
     let marked = mark_links(text, &mut urls);
 
@@ -97,7 +136,7 @@ fn mark_links(src: &str, urls: &mut Vec<String>) -> String {
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
             out.push_str(line);
-        } else if in_fence {
+        } else if in_fence || !(line.contains('`') || line.contains('[') || line.contains("http")) {
             out.push_str(line);
         } else {
             mark_line(line, urls, &mut out);
@@ -250,7 +289,9 @@ fn extract(lines: Vec<Line<'static>>, urls: &mut Vec<String>, theme: Theme) -> R
     let link_style = Style::default()
         .fg(theme.path)
         .add_modifier(Modifier::UNDERLINED);
-    let bare = Regex::new(r#"https?://[^\s<>"]+"#).expect("valid url regex");
+    static BARE_URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"https?://[^\s<>"]+"#).expect("valid url regex"));
+    let bare = &*BARE_URL;
 
     let mut out_lines = Vec::with_capacity(lines.len());
     let mut links = Vec::new();
@@ -298,19 +339,25 @@ fn extract(lines: Vec<Line<'static>>, urls: &mut Vec<String>, theme: Theme) -> R
         }
 
         // Bare URLs the marker pass could not see (inside code spans/blocks).
-        let plain: String = cells.iter().map(|cell| cell.ch).collect();
-        for found in bare.find_iter(&plain) {
-            let raw = found.as_str();
-            let trimmed = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'']);
-            let first = plain[..found.start()].chars().count();
-            let last = first + trimmed.chars().count();
-            if trimmed.len() > 8
-                && is_safe_url(trimmed)
-                && cells[first..last].iter().all(|cell| cell.link.is_none())
-            {
-                urls.push(trimmed.to_string());
-                for cell in &mut cells[first..last] {
-                    cell.link = Some(urls.len() - 1);
+        let plain: String = if cells.iter().any(|cell| cell.ch == 'h') {
+            cells.iter().map(|cell| cell.ch).collect()
+        } else {
+            String::new()
+        };
+        if plain.contains("http") {
+            for found in bare.find_iter(&plain) {
+                let raw = found.as_str();
+                let trimmed = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'']);
+                let first = plain[..found.start()].chars().count();
+                let last = first + trimmed.chars().count();
+                if trimmed.len() > 8
+                    && is_safe_url(trimmed)
+                    && cells[first..last].iter().all(|cell| cell.link.is_none())
+                {
+                    urls.push(trimmed.to_string());
+                    for cell in &mut cells[first..last] {
+                        cell.link = Some(urls.len() - 1);
+                    }
                 }
             }
         }

@@ -170,7 +170,7 @@ pub fn transcript_lines(
                     .map(|next| next.text.as_str())
                     .collect();
                 let mut view = View { lines: &mut lines, links: &mut links, group: &mut group };
-                reply(&mut view, app, message, &results, active, theme, width);
+                reply(&mut view, app, index, message, &results, active, theme, width);
             }
         }
     }
@@ -188,6 +188,7 @@ struct View<'v, 'a> {
 fn reply<'a>(
     view: &mut View<'_, 'a>,
     app: &App,
+    index: usize,
     message: &'a ChatMessage,
     results: &[&'a str],
     active: bool,
@@ -195,12 +196,11 @@ fn reply<'a>(
     width: u16,
 ) {
     let streaming = active && app.streaming;
-    let (prose, calls, broken) = match message.parsed() {
-        Some(parsed) => (parsed.text, parsed.calls, false),
-        None => match message.broken_call() {
-            Some(at) => (message.text[..at].to_string(), Vec::new(), true),
-            None => (message.text.clone(), Vec::new(), false),
-        },
+    let (parsed, broken_at) = app.parsed_reply(index, message);
+    let (prose, calls, broken): (&str, &[Block], bool) = match (&parsed, broken_at) {
+        (Some(reply), _) => (&reply.text, &reply.calls, false),
+        (None, Some(at)) => (&message.text[..at], &[], true),
+        (None, None) => (&message.text, &[], false),
     };
 
     // "Interrupted." is appended by dani, not written by the model.
@@ -212,7 +212,12 @@ fn reply<'a>(
 
     if !body.trim().is_empty() {
         view.group.flush(view.lines, app.tick, theme, width);
-        let rendered = markdown::render(body, theme, width.saturating_sub(2) as usize);
+        let columns = width.saturating_sub(2) as usize;
+        let rendered = if streaming {
+            markdown::render_uncached(body, theme, columns)
+        } else {
+            markdown::render(body, theme, columns)
+        };
         let base = view.lines.len();
         for (nth, mut line) in rendered.lines.into_iter().enumerate() {
             let prefix = if nth == 0 { "● " } else { "  " };
@@ -230,7 +235,7 @@ fn reply<'a>(
     }
 
     let mut stopped = interrupted;
-    for (nth, block) in calls.into_iter().enumerate() {
+    for (nth, block) in calls.iter().enumerate() {
         let state = match results.get(nth) {
             Some(&"Interrupted.") => {
                 stopped = true;
@@ -537,9 +542,9 @@ fn search_args(pattern: &str, path: &Option<String>, glob: &Option<String>) -> S
 
 /// Paths inside the working directory are shown relative to it.
 fn short_path(path: &str) -> String {
-    std::env::current_dir()
+    std::path::Path::new(path)
+        .strip_prefix(crate::app::cwd())
         .ok()
-        .and_then(|cwd| std::path::Path::new(path).strip_prefix(cwd).ok())
         .map(|rest| rest.display().to_string())
         .filter(|rest| !rest.is_empty())
         .unwrap_or_else(|| path.to_string())

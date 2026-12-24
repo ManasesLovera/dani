@@ -2,7 +2,7 @@ use ratatui::style::Color;
 
 use crate::catalog::ProviderId;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Theme {
     pub bg: Color,
     pub panel: Color,

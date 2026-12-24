@@ -1,5 +1,6 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -88,6 +89,13 @@ pub struct QueuedPrompt {
     pub text: String,
     pub images: Vec<ImageAttachment>,
     pub at: String,
+}
+
+/// The working directory, fixed when dani starts.
+pub fn cwd() -> &'static std::path::Path {
+    static CWD: std::sync::LazyLock<std::path::PathBuf> =
+        std::sync::LazyLock::new(|| std::env::current_dir().unwrap_or_default());
+    &CWD
 }
 
 /// The local date/time with its UTC offset, used for internal message tags.
@@ -228,6 +236,22 @@ pub struct App {
     pub last_key_tick: u64,
     usage_rx: Option<Receiver<llm::UsageUpdate>>,
     next_usage_refresh: Option<Instant>,
+    /// Last rendered transcript, reused while nothing on screen changed.
+    pub transcript_cache: RefCell<Option<crate::ui::TranscriptCache>>,
+    /// Wrapped row count of rendered lines, keyed by width and content hash.
+    pub line_rows: RefCell<std::collections::HashMap<(u16, u64), usize>>,
+    /// Parsed tool-call replies per message, so frames do not re-parse them.
+    pub parsed_cache: RefCell<Vec<Option<ParsedEntry>>>,
+}
+
+pub struct ParsedEntry {
+    len: usize,
+    calls: usize,
+    native: bool,
+    head: [u8; 8],
+    tail: [u8; 8],
+    pub parsed: Option<Rc<tools::ParsedReply>>,
+    pub broken: Option<usize>,
 }
 
 impl std::ops::Deref for App {
@@ -357,6 +381,9 @@ impl App {
             last_key_tick: 0,
             usage_rx: None,
             next_usage_refresh: None,
+            transcript_cache: RefCell::new(None),
+            line_rows: RefCell::new(std::collections::HashMap::new()),
+            parsed_cache: RefCell::new(Vec::new()),
         }
     }
 
@@ -487,6 +514,59 @@ impl App {
     pub fn spinner(&self) -> &'static str {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         FRAMES[(self.tick as usize / 2) % FRAMES.len()]
+    }
+
+    /// Parsed tool calls (or the unreadable-call offset) for one message,
+    /// cached until the message content changes.
+    pub fn parsed_reply(
+        &self,
+        index: usize,
+        message: &ChatMessage,
+    ) -> (Option<Rc<tools::ParsedReply>>, Option<usize>) {
+        let bytes = message.text.as_bytes();
+        // First and last 8 bytes, zero-padded.
+        let mut head = [0u8; 8];
+        let mut tail = [0u8; 8];
+        let len = bytes.len().min(8);
+        head[..len].copy_from_slice(&bytes[..len]);
+        tail[8 - len..].copy_from_slice(&bytes[bytes.len() - len..]);
+        let mut cache = self.parsed_cache.borrow_mut();
+        if cache.len() != self.messages.len() {
+            cache.resize_with(self.messages.len(), || None);
+        }
+        let fresh = cache[index].as_ref().is_some_and(|entry| {
+            entry.len == message.text.len()
+                && entry.calls == message.calls.len()
+                && entry.native == message.native
+                && entry.head == head
+                && entry.tail == tail
+        });
+        if !fresh {
+            let parsed = if message.calls.is_empty() {
+                tools::parse(&message.text).map(Rc::new)
+            } else {
+                Some(Rc::new(tools::ParsedReply {
+                    text: message.text.clone(),
+                    calls: message.calls.clone(),
+                }))
+            };
+            let broken = if parsed.is_none() {
+                message.broken_call()
+            } else {
+                None
+            };
+            cache[index] = Some(ParsedEntry {
+                len: message.text.len(),
+                calls: message.calls.len(),
+                native: message.native,
+                head,
+                tail,
+                parsed,
+                broken,
+            });
+        }
+        let entry = cache[index].as_ref().expect("filled above");
+        (entry.parsed.clone(), entry.broken)
     }
 
     pub fn cursor_visible(&self) -> bool {
@@ -1434,6 +1514,7 @@ impl App {
         self.next_image_id = 1;
         self.notice = None;
         self.queue.clear();
+        self.parsed_cache.borrow_mut().clear();
     }
 
     fn cleanup_temp_images(&self) {

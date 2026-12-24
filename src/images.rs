@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 /// Maximum accepted image size (20 MiB), matching Claude / Antigravity / OpenCode limits.
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -18,8 +19,8 @@ pub struct ImageAttachment {
     pub path: PathBuf,
     /// Verified MIME type (`image/png`, `image/jpeg`, `image/gif`, `image/webp`).
     pub mime: String,
-    /// Raw image bytes.
-    pub bytes: Vec<u8>,
+    /// Raw image bytes, shared so cloning a message stays cheap.
+    pub bytes: Arc<[u8]>,
     /// Pixel dimensions `(width, height)` when parsed from the header.
     pub dimensions: Option<(u32, u32)>,
     /// True when dani created `path` as a temporary file and owns cleaning it up.
@@ -108,7 +109,7 @@ pub fn load_from_path(raw_path: &Path, id: usize) -> Result<ImageAttachment, Str
         label,
         path: abs,
         mime: mime.to_string(),
-        bytes,
+        bytes: bytes.into(),
         dimensions,
         temporary: false,
     })
@@ -145,7 +146,7 @@ pub fn from_clipboard_bytes(bytes: Vec<u8>, id: usize) -> Result<ImageAttachment
         label: format!("clipboard.{ext}"),
         path,
         mime: mime.to_string(),
-        bytes,
+        bytes: bytes.into(),
         dimensions,
         temporary: true,
     })

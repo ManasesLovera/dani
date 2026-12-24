@@ -1168,7 +1168,7 @@ mod tests {
             label: "shot.png".to_string(),
             path: PathBuf::from("/tmp/shot.png"),
             mime: "image/png".to_string(),
-            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec().into(),
             dimensions: Some((1, 1)),
             temporary: false,
         };
