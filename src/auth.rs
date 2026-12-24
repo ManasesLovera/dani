@@ -31,6 +31,41 @@ pub fn status(provider: ProviderId) -> AuthStatus {
     }
 }
 
+/// Why a provider cannot be used because its credentials are absent or broken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthError {
+    pub provider: ProviderId,
+    pub message: String,
+}
+
+impl AuthError {
+    pub fn new(provider: ProviderId) -> Self {
+        let message = match provider {
+            ProviderId::OpencodeGo => {
+                "OpenCode Go API key not found in ~/.local/share/opencode/auth.json"
+            }
+            ProviderId::Claude => "Claude OAuth token not found in ~/.claude/.credentials.json",
+            ProviderId::Antigravity => "Antigravity credentials not found",
+        };
+        Self { provider, message: message.to_string() }
+    }
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Checks that the provider has usable credentials.
+pub fn check(provider: ProviderId) -> Result<(), AuthError> {
+    if status(provider).is_ready() {
+        Ok(())
+    } else {
+        Err(AuthError::new(provider))
+    }
+}
+
 fn opencode_go_status() -> AuthStatus {
     let Some(auth) = data_home()
         .map(|home| home.join("opencode").join("auth.json"))

@@ -97,6 +97,8 @@ pub struct Conversation {
     claude_inflight: bool,
     /// The error that ended the latest request, if one did.
     pub failure: Option<String>,
+    /// The parsed kind of `failure`, when the provider knew it.
+    pub failure_kind: Option<llm::ErrorKind>,
     pub backend: Backend,
     /// Parsed tool-call replies per message, so frames do not re-parse them.
     /// Kept per chat: entries of different chats can look the same.
@@ -150,6 +152,7 @@ impl Conversation {
             opencode_session: new_opencode_session(),
             claude_inflight: false,
             failure: None,
+            failure_kind: None,
             backend: Arc::new(llm::run),
             parsed_cache: RefCell::new(Vec::new()),
             foreign_calls: 0,
@@ -260,6 +263,7 @@ impl Conversation {
     pub fn send_request(&mut self) {
         self.apply_pending_model();
         self.failure = None;
+        self.failure_kind = None;
         let messages = self.chat_history();
         let claude = if self.provider == ProviderId::Claude {
             let session = self.claude_session.get_or_insert_with(|| ClaudeSession {
@@ -310,6 +314,45 @@ impl Conversation {
 
         let backend = self.backend.clone();
         thread::spawn(move || backend(request, tx, worker_cancel));
+    }
+
+    /// Switches the model mid-conversation, keeping the full history in a
+    /// form every provider can read. Provider session state is dropped so the
+    /// next provider starts from the complete turn list.
+    pub fn reset_model(&mut self, provider: ProviderId, model: &'static str) {
+        self.pending_model = None;
+        if self.provider == provider && self.model == model {
+            return;
+        }
+        self.provider = provider;
+        self.model = model;
+        self.claude_session = None;
+        self.claude_inflight = false;
+        self.opencode_session = new_opencode_session();
+        self.parsed_cache.borrow_mut().clear();
+    }
+
+    /// Drops the failed assistant reply so the same history can be retried or
+    /// sent to a fallback model without losing earlier turns or tool results.
+    pub fn discard_failed_reply(&mut self) {
+        self.failure = None;
+        self.failure_kind = None;
+        self.streaming = false;
+        self.stream_rx = None;
+        self.stream_cancel = None;
+        self.tool_rx = None;
+        self.running_tool = None;
+        self.pending_tool = None;
+        self.question = None;
+        self.board_call = None;
+        self.tool_queue.clear();
+        self.turn_started = None;
+        if self.messages.last().is_some_and(|message| message.role == Role::Assistant) {
+            self.messages.pop();
+        }
+        self.parsed_cache.borrow_mut().clear();
+        self.claude_session = None;
+        self.claude_inflight = false;
     }
 
     /// True while a response is streaming or a tool or `!` command is running.
@@ -503,6 +546,12 @@ impl Conversation {
     pub fn finish_response(&mut self) {
         self.finish_assistant();
 
+        // A failed reply is discarded or retried by its task; never parse it
+        // for tool calls or continue the turn from its error text.
+        if self.failure.is_some() {
+            return;
+        }
+
         let Some(index) = self
             .messages
             .iter()
@@ -599,8 +648,15 @@ impl Conversation {
                 }
                 Ok(LlmEvent::Usage(usage)) => self.apply_usage_update(usage),
                 Ok(LlmEvent::Error(err)) => {
+                    let kind = llm::classify_error(&err);
                     self.set_assistant_error(&err);
                     self.failure = Some(err);
+                    self.failure_kind = Some(kind);
+                }
+                Ok(LlmEvent::Failure { kind, message }) => {
+                    self.set_assistant_error(&message);
+                    self.failure = Some(message);
+                    self.failure_kind = Some(kind);
                 }
                 Ok(LlmEvent::Done) => {
                     keep = false;
