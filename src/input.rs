@@ -537,4 +537,31 @@ mod tests {
         let evs = events(&[b"\x1b[200~\x1b[201~"]);
         assert_eq!(evs, vec![InputEvent::Paste(String::new())]);
     }
+
+    #[test]
+    fn ctrl_enter_parses_from_kitty_and_modify_other_keys() {
+        let kitty = keys(b"\x1b[13;5u");
+        assert_eq!(kitty[0].code, KeyCode::Enter);
+        assert_eq!(kitty[0].modifiers, KeyModifiers::CONTROL);
+
+        let other = keys(b"\x1b[27;5;13~");
+        assert_eq!(other[0].code, KeyCode::Enter);
+        assert_eq!(other[0].modifiers, KeyModifiers::CONTROL);
+
+        // Kitty event type suffix does not hide the modifier.
+        let typed = keys(b"\x1b[13;5:1u");
+        assert_eq!(typed[0].code, KeyCode::Enter);
+        assert_eq!(typed[0].modifiers, KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn plain_enter_stays_unmodified() {
+        let kitty = keys(b"\x1b[13u");
+        assert_eq!(kitty[0].code, KeyCode::Enter);
+        assert_eq!(kitty[0].modifiers, KeyModifiers::NONE);
+
+        let raw = keys(b"\r");
+        assert_eq!(raw[0].code, KeyCode::Enter);
+        assert_eq!(raw[0].modifiers, KeyModifiers::NONE);
+    }
 }
