@@ -298,7 +298,7 @@ impl App {
         let theme_choice = saved
             .theme
             .as_deref()
-            .and_then(|slug| theme::CLAUDE_THEMES.iter().position(|(id, _)| *id == slug))
+            .and_then(|slug| theme::THEMES.iter().position(|(id, _)| *id == slug))
             .unwrap_or(1);
 
         let mut messages = vec![
@@ -1216,7 +1216,7 @@ impl App {
     }
 
     fn handle_theme_key(&mut self, key: KeyEvent) {
-        let len = theme::CLAUDE_THEMES.len();
+        let len = theme::THEMES.len();
 
         match key.code {
             KeyCode::Esc => self.theme_picker = None,
@@ -1241,7 +1241,7 @@ impl App {
     }
 
     pub fn theme_slug(&self) -> &'static str {
-        theme::CLAUDE_THEMES[self.theme_choice.min(theme::CLAUDE_THEMES.len() - 1)].0
+        theme::THEMES[self.theme_choice.min(theme::THEMES.len() - 1)].0
     }
 
     fn save_preferences(&self) {
