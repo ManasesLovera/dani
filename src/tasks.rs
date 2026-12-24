@@ -47,7 +47,7 @@ pub struct Step {
     def: AgentDef,
     pub chat: Option<Conversation>,
     pub report: Option<String>,
-    /// Messages to deliver when the current turn ends.
+    /// Messages to deliver when the step starts, or when its current turn ends.
     inbox: Vec<String>,
 }
 
@@ -98,6 +98,22 @@ impl Step {
             Some(chat) => catalog::find_model(chat.provider, chat.model),
             None => self.def.model,
         }
+    }
+
+    /// Whether `name` means this step; a model or number it leaves out may be any.
+    fn answers_to(&self, name: &str) -> bool {
+        let number = |worker: &str| {
+            worker.split_once('#').map(|(_, rest)| rest.split('@').next().unwrap_or_default().trim().to_string())
+        };
+        let (agent, model) = parse_worker(name);
+        self.def.name == agent
+            && number(name).is_none_or(|wanted| number(&self.worker) == Some(wanted))
+            && model.is_none_or(|wanted| {
+                self.model().is_some_and(|model| {
+                    catalog::resolve(wanted, model.provider)
+                        .is_ok_and(|found| (found.provider, found.id) == (model.provider, model.id))
+                })
+            })
     }
 }
 
@@ -187,6 +203,8 @@ impl Task {
             Some(text) => format!("{}\n\n{text}", self.briefing()),
             None => self.briefing(),
         };
+        let held = std::mem::take(&mut self.steps[self.current].inbox).join("\n\n");
+        let text = format!("{}\n\n{held}", text.trim_end()).trim().to_string();
         let cwd = self.workspace.as_ref().map(|space| space.cwd.clone());
         let step = &mut self.steps[self.current];
         let chat = step.chat.get_or_insert_with(|| {
@@ -450,47 +468,53 @@ impl Board {
     pub fn message(&mut self, id: usize, agent: Option<&str>, message: &str) -> Result<String, String> {
         let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
         let task = &mut self.tasks[index];
+        let live = matches!(task.state, State::Running | State::Queued);
         let named = match agent {
-            Some(name) => Some(
-                task.steps
-                    .iter()
-                    .position(|step| step.worker == name)
-                    .or_else(|| task.steps.iter().position(|step| step.def.name == parse_worker(name).0))
-                    .ok_or_else(|| format!("task {id} has no agent {name:?}"))?,
-            ),
+            Some(name) => {
+                // Of several steps that fit, the one whose turn comes first.
+                let from = if live { task.current } else { 0 };
+                let find = |fits: &dyn Fn(&Step) -> bool| {
+                    (from..task.steps.len()).chain((0..from).rev()).find(|&at| fits(&task.steps[at]))
+                };
+                let found = find(&|step| step.worker == name).or_else(|| find(&|step| step.answers_to(name)));
+                Some(found.ok_or_else(|| {
+                    let names: Vec<&str> = task.steps.iter().map(|step| step.worker.as_str()).collect();
+                    format!("task {id} has no agent {name:?}; its agents: {}", names.join(", "))
+                })?)
+            }
             None => None,
         };
         let text = format!("Message about this task:\n{message}");
-        match task.state {
-            State::Running if named.is_none_or(|step| step == task.current) => {
-                let step = &mut task.steps[task.current];
-                step.inbox.push(text);
-                return Ok(format!("{} gets the message when its current turn ends.", step.worker));
-            }
-            State::Running => {
-                return Err(format!("task {id} is with {} right now; message that agent or wait", task.step().worker));
-            }
-            State::Queued => {
-                // A step that has not started adds its own briefing.
-                let earlier = task.outbox.take().unwrap_or_else(|| match task.step().chat {
-                    Some(_) => task.briefing(),
-                    None => String::new(),
-                });
-                task.outbox = Some(format!("{earlier}\n\n{text}").trim().to_string());
-                return Ok(format!("{} gets the message when it starts on task {id}.", task.step().worker));
-            }
-            _ => {}
+        if live {
+            let at = named.unwrap_or(task.current);
+            let working = task.state == State::Running && !matches!(task.phase, Phase::Preparing(_));
+            let current = task.step().worker.clone();
+            let step = &mut task.steps[at];
+            step.inbox.push(text);
+            let worker = &step.worker;
+            return Ok(if at < task.current {
+                format!(
+                    "{worker} already had its turn and task {id} is now with {current}. The message is held \
+                     and only delivered if the task returns to {worker}."
+                )
+            } else if at == task.current && working {
+                format!("{worker} gets the message when its current turn ends.")
+            } else {
+                format!("{worker} gets the message when it starts on task {id}.")
+            });
         }
         // Later steps run again on what comes out of this one.
         let worker = task.steps.iter().rposition(|step| !step.def.review);
         task.current = named.or(worker).unwrap_or(task.current);
-        task.outbox = Some(text);
+        task.steps[task.current].inbox.push(text);
+        // The messages alone, without a briefing on what changed.
+        task.outbox = Some(String::new());
         task.state = State::Queued;
         task.note.clear();
         task.rounds = 0;
         task.urgent = true;
         task.asked_verdict = false;
-        Ok(format!("Task {id} is back with {}.", task.step().worker))
+        Ok(format!("Task {id} is back with {}, which gets the message when it starts.", task.step().worker))
     }
 
     pub fn stop(&mut self, id: usize) -> Result<String, String> {
@@ -1119,6 +1143,131 @@ pub mod tests {
         assert_eq!(app.board.tasks[0].state, State::Done);
         assert_eq!(app.board.tasks[1].state, State::Stopped);
         position(&asked, "general", "also this");
+    }
+
+    /// How often `who` was sent `text`.
+    fn times(asked: &Asked, who: &str, text: &str) -> usize {
+        let asked = asked.lock().unwrap();
+        asked.iter().filter(|(name, _)| name == who).map(|(_, sent)| sent.matches(text).count()).sum()
+    }
+
+    /// The message to `who` that holds `text`.
+    fn sent(asked: &Asked, who: &str, text: &str) -> String {
+        let at = position(asked, who, text);
+        asked.lock().unwrap()[at].1.clone()
+    }
+
+    /// Every agent is content with the work.
+    fn approving(who: &str, _: &str) -> Result<String, String> {
+        Ok(if who == "reviewer" { "VERDICT: APPROVE" } else { "ok" }.to_string())
+    }
+
+    #[test]
+    fn messages_wait_for_steps_that_have_not_started() {
+        let (mut app, asked) = app(approving);
+        create(&mut app, &[("base", &["general"], None), ("top", PIPELINE, Some("base"))]);
+        // Task 2 waits for task 1, and neither has started.
+        for (agent, text) in
+            [(None, "note-a"), (Some("reviewer"), "note-b"), (Some("coder"), "note-c"), (Some("reviewer"), "note-d")]
+        {
+            let result = app.board.message(2, agent, text).unwrap();
+            assert!(result.contains("when it starts on task 2"), "{result}");
+        }
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), 2);
+        for (who, first, second) in [("coder", "note-a", "note-c"), ("reviewer", "note-b", "note-d")] {
+            assert_eq!((times(&asked, who, first), times(&asked, who, second)), (1, 1));
+            // Both come with the briefing, in order.
+            let prompt = sent(&asked, who, first);
+            assert!(prompt.contains("do top") && prompt.find(first) < prompt.find(second), "{prompt}");
+        }
+        assert_eq!(times(&asked, "coder", "note-b") + times(&asked, "reviewer", "note-a"), 0);
+    }
+
+    #[test]
+    fn a_later_agent_can_be_messaged_while_another_works() {
+        let (mut app, asked) = app(|who, message| {
+            if who == "coder" {
+                thread::sleep(Duration::from_millis(40));
+            }
+            approving(who, message)
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        turn(&mut app);
+        assert!(app.board.message(1, Some("coder"), "note-a").unwrap().contains("current turn ends"));
+        assert!(app.board.message(1, Some("reviewer"), "note-b").unwrap().contains("when it starts"));
+        assert_eq!(app.board.tasks[0].current, 0);
+        run_until(&mut app, settled);
+        assert_eq!((times(&asked, "coder", "note-a"), times(&asked, "reviewer", "note-b")), (1, 1));
+    }
+
+    #[test]
+    fn a_message_to_an_earlier_agent_is_held_until_the_task_returns() {
+        let (mut app, asked) = app(|who, message| {
+            if who == "reviewer" && !message.contains("came back") {
+                thread::sleep(Duration::from_millis(60));
+                return Ok("line 3 is wrong\nVERDICT: CHANGES".to_string());
+            }
+            approving(who, message)
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, |app| app.board.tasks[0].current == 1 && app.board.tasks[0].state == State::Running);
+        let result = app.board.message(1, Some("coder"), "note-a").unwrap();
+        assert!(result.contains("only delivered if the task returns to coder"), "{result}");
+        // The reviewer goes on undisturbed.
+        assert_eq!((app.board.tasks[0].state, app.board.tasks[0].current), (State::Running, 1));
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(times(&asked, "coder", "note-a"), 1);
+        // Along with the review, not instead of it.
+        assert!(sent(&asked, "coder", "note-a").contains("line 3 is wrong"));
+    }
+
+    #[test]
+    fn held_messages_survive_a_stop_and_a_restart() {
+        let (mut app, asked) = app(approving);
+        create(&mut app, &[("one", PIPELINE, None)]);
+        app.board.message(1, Some("reviewer"), "note-a").unwrap();
+        app.board.message(1, None, "note-b").unwrap();
+        app.board.stop(1).unwrap();
+        assert!(app.board.message(1, None, "note-c").unwrap().contains("back with coder"));
+        app.board.stop(1).unwrap();
+        app.board.message(1, None, "note-d").unwrap();
+        run_until(&mut app, settled);
+        assert_eq!(times(&asked, "reviewer", "note-a"), 1);
+        let prompt = sent(&asked, "coder", "note-b");
+        let at = ["do one", "note-b", "note-c", "note-d"].map(|text| prompt.find(text));
+        assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{prompt}");
+
+        // An agent that knows the task gets just the message.
+        app.board.message(1, Some("coder"), "note-e").unwrap();
+        run_until(&mut app, settled);
+        assert_eq!(sent(&asked, "coder", "note-e"), "Message about this task:\nnote-e");
+    }
+
+    #[test]
+    fn messages_find_numbered_and_model_specific_agents() {
+        let (mut app, _) = app(approving);
+        create(&mut app, &[("one", &["coder", "coder#2", "coder@deepseek#3", "reviewer"], None)]);
+        for (name, step) in [
+            ("coder", 0),
+            ("coder#2", 1),
+            ("coder#3", 2),
+            ("coder@deepseek", 2),
+            ("coder#3@deepseek", 2),
+            ("coder@deepseek-v4.1-flash#3", 2),
+            ("reviewer", 3),
+        ] {
+            app.board.message(1, Some(name), "hi").unwrap();
+            let steps = &mut app.board.tasks[0].steps;
+            let got = steps.iter_mut().position(|step| !std::mem::take(&mut step.inbox).is_empty());
+            assert_eq!(got, Some(step), "{name}");
+        }
+        for name in ["general", "coder#4", "reviewer@deepseek", "coder#2@deepseek", ""] {
+            let err = app.board.message(1, Some(name), "hi").unwrap_err();
+            assert!(err.ends_with("its agents: coder, coder#2, coder@deepseek-v4.1-flash#3, reviewer"), "{err}");
+        }
+        assert_eq!(app.board.message(9, None, "hi").unwrap_err(), "there is no task 9");
     }
 
     #[test]

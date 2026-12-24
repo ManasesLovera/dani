@@ -723,10 +723,12 @@ fn all_schemas() -> Value {
             }),
             &["tasks"]),
         tool("message_agent",
-            "Send a message about a task. A task that has ended starts again with it.",
+            "Send a message to any agent of a task, at any time. The one working gets it when its \
+             current turn ends, a later one when it starts, and one that already had its turn only \
+             if the task returns to it. A task that has ended starts again with it.",
             json!({
                 "task": {"type": "integer"},
-                "agent": {"type": "string", "description": "Which of its agents; by default the one working."},
+                "agent": {"type": "string", "description": "Which of its agents, such as `coder` or `coder#2`; by default the one whose turn it is."},
                 "message": {"type": "string"},
             }),
             &["task", "message"]),
