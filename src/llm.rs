@@ -175,7 +175,7 @@ impl AgyProcess {
     fn spawn(
         request: &ChatRequest,
         extra_dirs: &BTreeSet<PathBuf>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, LlmError> {
         Self::spawn_program("agy", request, extra_dirs)
     }
 
@@ -183,7 +183,7 @@ impl AgyProcess {
         program: &str,
         request: &ChatRequest,
         extra_dirs: &BTreeSet<PathBuf>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, LlmError> {
         let mut command = Command::new(program);
         command.current_dir(&request.cwd);
         for dir in extra_dirs {
@@ -298,7 +298,7 @@ impl AgyProcess {
                 .map_err(|err| TurnError::fatal(format!("invalid agy event: {err}")))?;
             if parser
                 .handle(&value, tx)
-                .map_err(TurnError::fatal)?
+                .map_err(TurnError::from_llm)?
                 == AgyTurn::Finished
             {
                 return Ok(());
@@ -320,17 +320,24 @@ impl Drop for AgyProcess {
 }
 
 struct TurnError {
+    kind: ErrorKind,
     message: String,
     retryable: bool,
 }
 
 impl TurnError {
     fn retry(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retryable: true }
+        Self { kind: ErrorKind::Endpoint, message: message.into(), retryable: true }
     }
 
     fn fatal(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retryable: false }
+        let message = message.into();
+        let kind = classify_error(&message);
+        Self { kind, message, retryable: false }
+    }
+
+    fn from_llm(err: LlmError) -> Self {
+        Self { kind: err.kind, message: err.message, retryable: false }
     }
 }
 
@@ -385,6 +392,117 @@ pub struct UsageUpdate {
     pub seven_day_used_pct: Option<f32>,
 }
 
+/// What kind of failure ended a request, so a sub-task knows whether another
+/// provider can solve it or the request itself is at fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Out of credits, insufficient balance, quota exceeded.
+    Credits,
+    /// Subscription usage limit reached.
+    SubscriptionLimit,
+    /// 429 or another rate limit.
+    RateLimit,
+    /// 401/403 or invalid/expired auth.
+    Auth,
+    /// Missing or broken credentials.
+    Credentials,
+    /// Network or endpoint failure.
+    Network,
+    /// Request timed out.
+    Timeout,
+    /// Provider 5xx error.
+    Server,
+    /// Provider endpoint/binary unavailable.
+    Endpoint,
+    /// Context length exceeded (request problem, never fall back).
+    ContextLength,
+    /// Invalid request body or rejected tool call (never fall back).
+    InvalidRequest,
+    /// User cancellation (never fall back).
+    Cancelled,
+    /// Anything else (never fall back).
+    Unknown,
+}
+
+impl ErrorKind {
+    /// Whether another provider might be able to run the same request.
+    pub fn can_fallback(self) -> bool {
+        matches!(
+            self,
+            ErrorKind::Credits
+                | ErrorKind::SubscriptionLimit
+                | ErrorKind::RateLimit
+                | ErrorKind::Auth
+                | ErrorKind::Credentials
+                | ErrorKind::Network
+                | ErrorKind::Timeout
+                | ErrorKind::Server
+                | ErrorKind::Endpoint
+        )
+    }
+
+    /// Whether retrying the same provider briefly makes sense before switching.
+    pub fn retryable(self) -> bool {
+        matches!(
+            self,
+            ErrorKind::RateLimit
+                | ErrorKind::Network
+                | ErrorKind::Timeout
+                | ErrorKind::Server
+                | ErrorKind::Endpoint
+        )
+    }
+
+    /// Short reason shown in task notices.
+    pub fn reason(self) -> &'static str {
+        match self {
+            ErrorKind::Credits => "out of credits",
+            ErrorKind::SubscriptionLimit => "subscription usage limit reached",
+            ErrorKind::RateLimit => "rate limit reached",
+            ErrorKind::Auth => "invalid or expired auth",
+            ErrorKind::Credentials => "missing credentials",
+            ErrorKind::Network => "network error",
+            ErrorKind::Timeout => "timed out",
+            ErrorKind::Server => "provider server error",
+            ErrorKind::Endpoint => "provider unavailable",
+            ErrorKind::ContextLength => "context length exceeded",
+            ErrorKind::InvalidRequest => "invalid request",
+            ErrorKind::Cancelled => "cancelled",
+            ErrorKind::Unknown => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LlmError {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl LlmError {
+    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+
+    fn from_message(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let kind = classify_error(&message);
+        Self { kind, message }
+    }
+}
+
+impl From<String> for LlmError {
+    fn from(message: String) -> Self {
+        Self::from_message(message)
+    }
+}
+
+impl From<&str> for LlmError {
+    fn from(message: &str) -> Self {
+        Self::from_message(message)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum LlmEvent {
     Delta(String),
@@ -393,6 +511,8 @@ pub enum LlmEvent {
     Usage(UsageUpdate),
     ToolCall { name: String, arguments: String },
     Error(String),
+    /// A provider failure with its parsed kind.
+    Failure { kind: ErrorKind, message: String },
     Done,
 }
 
@@ -436,9 +556,327 @@ pub fn run(request: ChatRequest, tx: Sender<LlmEvent>, cancel: Arc<AtomicBool>) 
     };
 
     if let Err(err) = result {
-        let _ = tx.send(LlmEvent::Error(err));
+        if err.kind == ErrorKind::Unknown {
+            let _ = tx.send(LlmEvent::Error(err.message));
+        } else {
+            let _ = tx.send(LlmEvent::Failure { kind: err.kind, message: err.message });
+        }
     }
     let _ = tx.send(LlmEvent::Done);
+}
+
+/// Classifies a provider error message into one a fallback can act on.
+pub fn classify_error(message: &str) -> ErrorKind {
+    let text = message.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+
+    // Problems with the request itself or with the user cancelling must stay
+    // on the current model instead of switching.
+    if has(&[
+        "context length",
+        "context_length",
+        "context window",
+        "maximum context",
+        "prompt is too long",
+        "input is too long",
+        "reduce the length",
+        "too many tokens",
+        "token limit",
+        "max_tokens",
+        "context_length_exceeded",
+    ]) {
+        return ErrorKind::ContextLength;
+    }
+    if has(&[
+        "cancel", "interrupt", "aborted", "stopped by user", "user stopped", "operation was canceled",
+    ]) {
+        return ErrorKind::Cancelled;
+    }
+    if has(&[
+        "out of credit",
+        "no credit",
+        "insufficient balance",
+        "insufficient_quota",
+        "quota exceeded",
+        "quota",
+        "credit balance",
+        "billing",
+        "payment required",
+        "insufficient funds",
+        "spend limit",
+        "exceeded your current quota",
+        "returned http 402",
+        "status 402",
+        "http 402",
+    ]) {
+        return ErrorKind::Credits;
+    }
+    if has(&[
+        "rate limit",
+        "rate_limit",
+        "rate-limit",
+        "too many requests",
+        "resource exhausted",
+        "resource_exhausted",
+        "returned http 429",
+        "status 429",
+        "http 429",
+    ]) {
+        return ErrorKind::RateLimit;
+    }
+    if has(&[
+        "usage limit",
+        "subscription",
+        "hit your limit",
+        "plan limit",
+        "weekly limit",
+        "5-hour limit",
+        "five hour limit",
+        "seven day limit",
+        "limit reached",
+        "limit exceeded",
+        "maximum usage",
+    ]) {
+        return ErrorKind::SubscriptionLimit;
+    }
+    if has(&[
+        "invalid api key",
+        "incorrect api key",
+        "invalid_api_key",
+        "authentication",
+        "unauthorized",
+        "forbidden",
+        "expired token",
+        "token expired",
+        "invalid token",
+        "access denied",
+        "returned http 401",
+        "returned http 403",
+        "status 401",
+        "status 403",
+        "http 401",
+        "http 403",
+    ]) {
+        return ErrorKind::Auth;
+    }
+    if has(&[
+        "credential",
+        "not signed in",
+        "missing api key",
+        "api key not found",
+        "no api key",
+        "missing auth",
+        "oauth token",
+        "could not find api key",
+        "login",
+    ]) {
+        return ErrorKind::Credentials;
+    }
+    if has(&[
+        "invalid request",
+        "invalid_request",
+        "bad request",
+        "malformed",
+        "invalid json",
+        "invalid parameter",
+        "unsupported",
+        "missing required",
+        "rejected tool",
+        "tool call was rejected",
+        "tool call rejected",
+        "rejected the tool",
+        "tool_call_rejected",
+        "returned http 400",
+        "returned http 413",
+        "returned http 422",
+        "status 400",
+        "status 413",
+        "status 422",
+        "http 400",
+        "http 413",
+        "http 422",
+    ]) {
+        return ErrorKind::InvalidRequest;
+    }
+    if has(&[
+        "timed out",
+        "timeout",
+        "deadline exceeded",
+        "returned http 408",
+        "returned http 504",
+        "status 408",
+        "status 504",
+        "http 408",
+        "http 504",
+    ]) {
+        return ErrorKind::Timeout;
+    }
+    if has(&[
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "overloaded",
+        "server error",
+        "returned http 5",
+        "status 500",
+        "status 502",
+        "status 503",
+        "status 529",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 529",
+    ]) {
+        return ErrorKind::Server;
+    }
+    if has(&[
+        "request failed",
+        "connection",
+        "network",
+        "dns",
+        "error sending request",
+        "stream read failed",
+        "broken pipe",
+        "connection reset",
+        "failed to connect",
+        "unreachable",
+    ]) {
+        return ErrorKind::Network;
+    }
+    if has(&[
+        "could not start",
+        "could not read",
+        "not found",
+        "no such file",
+        "endpoint",
+        "unavailable",
+        "returned http 404",
+        "returned http 405",
+        "status 404",
+        "status 405",
+        "http 404",
+        "http 405",
+    ]) {
+        return ErrorKind::Endpoint;
+    }
+    ErrorKind::Unknown
+}
+
+fn classify_http_status(status: u16, body: &str) -> ErrorKind {
+    let text = classify_error(body);
+    match status {
+        400 | 413 | 422 => match text {
+            ErrorKind::Credits
+            | ErrorKind::SubscriptionLimit
+            | ErrorKind::ContextLength
+            | ErrorKind::Cancelled
+            | ErrorKind::RateLimit
+            | ErrorKind::Auth
+            | ErrorKind::Credentials => text,
+            _ => ErrorKind::InvalidRequest,
+        },
+        401 | 403 => ErrorKind::Auth,
+        402 => ErrorKind::Credits,
+        408 => ErrorKind::Timeout,
+        429 => match text {
+            ErrorKind::Credits | ErrorKind::SubscriptionLimit | ErrorKind::Auth => text,
+            _ => ErrorKind::RateLimit,
+        },
+        404 | 405 => match text {
+            ErrorKind::Auth | ErrorKind::Credits | ErrorKind::ContextLength | ErrorKind::Cancelled => {
+                text
+            }
+            _ => ErrorKind::Endpoint,
+        },
+        500..=599 => ErrorKind::Server,
+        _ => text,
+    }
+}
+
+fn classify_json_error(value: &Value) -> ErrorKind {
+    let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+    let code = field("code").to_ascii_lowercase();
+    let kind = field("type").to_ascii_lowercase();
+    match (code.as_str(), kind.as_str()) {
+        (
+            "insufficient_quota"
+            | "insufficient_balance"
+            | "billing_hard_limit_reached"
+            | "payment_required"
+            | "credit_balance_too_low",
+            _,
+        )
+        | (_, "insufficient_quota" | "billing_error" | "payment_required") => {
+            return ErrorKind::Credits;
+        }
+        (
+            c,
+            _,
+        ) if matches!(
+            c,
+            "rate_limit_exceeded" | "too_many_requests" | "resource_exhausted"
+        ) => return ErrorKind::RateLimit,
+        (
+            _,
+            t,
+        ) if matches!(
+            t,
+            "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" | "resource_exhausted"
+        ) => return ErrorKind::RateLimit,
+        (_, "authentication_error" | "permission_error" | "invalid_api_key" | "unauthorized")
+        | ("invalid_api_key" | "unauthorized", _) => return ErrorKind::Auth,
+        (_, "overloaded_error" | "api_error" | "internal_error" | "server_error") => {
+            return ErrorKind::Server;
+        }
+        (_, "not_found_error" | "model_not_found") => return ErrorKind::Endpoint,
+        _ => {}
+    }
+
+    let mut parts = Vec::new();
+    collect_error_strings(value, 0, &mut parts);
+    let combined = parts.join(" ");
+    if combined.is_empty() {
+        ErrorKind::Unknown
+    } else {
+        classify_error(&combined)
+    }
+}
+
+fn collect_error_strings(value: &Value, depth: usize, parts: &mut Vec<String>) {
+    if depth > 2 {
+        return;
+    }
+    for key in ["type", "code", "message", "reason", "detail", "result"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str) {
+            parts.push(text.to_string());
+        }
+    }
+    if let Some(inner) = value.get("error").filter(|inner| inner.is_object()) {
+        collect_error_strings(inner, depth + 1, parts);
+    }
+}
+
+fn json_error(value: &Value) -> LlmError {
+    let detail = value.get("error").unwrap_or(value);
+    let kind = classify_json_error(detail);
+    let message = detail
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .or_else(|| value.get("result").and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_else(|| value.to_string());
+    LlmError::new(kind, message)
+}
+
+fn http_error(provider: &str, status: reqwest::StatusCode, detail: &str) -> LlmError {
+    let kind = classify_http_status(status.as_u16(), detail);
+    LlmError::new(kind, format!("{provider} returned HTTP {status}: {}", snippet(detail)))
+}
+
+fn request_error(prefix: &str, err: &reqwest::Error) -> LlmError {
+    let kind = if err.is_timeout() { ErrorKind::Timeout } else { ErrorKind::Network };
+    LlmError::new(kind, format!("{prefix}: {err}"))
 }
 
 /// Shared so connections (and their TLS handshakes) are reused between turns.
@@ -454,9 +892,12 @@ fn opencode_go(
     request: &ChatRequest,
     tx: &Sender<LlmEvent>,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<(), LlmError> {
     let key = auth::opencode_go_key().ok_or_else(|| {
-        "OpenCode Go API key not found in ~/.local/share/opencode/auth.json".to_string()
+        LlmError::new(
+            ErrorKind::Credentials,
+            auth::AuthError::new(ProviderId::OpencodeGo).message,
+        )
     })?;
     let client = CLIENT.as_ref().map_err(Clone::clone)?;
 
@@ -489,7 +930,7 @@ fn opencode_go(
         "https://opencode.ai/inference/go/openai/v1/chat/completions",
         "https://opencode.ai/zen/go/v1/chat/completions",
     ];
-    let mut last_error = String::new();
+    let mut last_error: Option<LlmError> = None;
 
     for url in urls {
         let response = client
@@ -499,7 +940,7 @@ fn opencode_go(
             .header("x-opencode-session", &request.session)
             .json(&body)
             .send()
-            .map_err(|err| format!("OpenCode Go request failed: {err}"))?;
+            .map_err(|err| request_error("OpenCode Go request failed", &err))?;
 
         if response.status().is_success() {
             return read_openai_sse(response, &request.model, tx, cancel);
@@ -507,14 +948,15 @@ fn opencode_go(
 
         let status = response.status();
         let detail = response.text().unwrap_or_default();
-        last_error = format!("OpenCode Go returned HTTP {status}: {}", snippet(&detail));
+        let error = http_error("OpenCode Go", status, &detail);
 
         if status.as_u16() != 404 && status.as_u16() != 405 {
-            return Err(last_error);
+            return Err(error);
         }
+        last_error = Some(error);
     }
 
-    Err(last_error)
+    Err(last_error.unwrap_or_else(|| LlmError::new(ErrorKind::Endpoint, "OpenCode Go unavailable")))
 }
 
 /// Maps an OpenAI `usage` object onto a context share and a dollar cost.
@@ -702,7 +1144,7 @@ fn read_openai_sse(
     model: &str,
     tx: &Sender<LlmEvent>,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<(), LlmError> {
     let mut reader = BufReader::new(response);
     let mut done = false;
     let mut calls: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
@@ -714,7 +1156,8 @@ fn read_openai_sse(
             return Ok(());
         }
 
-        let line = line.map_err(|err| format!("OpenCode Go stream read failed: {err}"))?;
+        let line = line
+            .map_err(|err| LlmError::new(ErrorKind::Network, format!("OpenCode Go stream read failed: {err}")))?;
         let Some(data) = line.strip_prefix("data:") else {
             continue;
         };
@@ -731,7 +1174,7 @@ fn read_openai_sse(
             .map_err(|err| format!("invalid OpenCode Go event: {err}"))?;
 
         if let Some(error) = value.get("error") {
-            return Err(error_message(error));
+            return Err(json_error(&json!({ "error": error })));
         }
 
         // OpenAI-compatible servers send the running totals under `usage`,
@@ -873,7 +1316,7 @@ fn claude(
     request: &ChatRequest,
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), LlmError> {
     let mut command = Command::new("claude");
     command.current_dir(&request.cwd);
 
@@ -977,7 +1420,7 @@ fn parse_claude_event(
     value: &Value,
     tx: &Sender<LlmEvent>,
     saw_text: &mut bool,
-) -> Result<(), String> {
+) -> Result<(), LlmError> {
     match value.get("type").and_then(Value::as_str) {
         Some("stream_event") => {
             let event = value.get("event").unwrap_or(value);
@@ -1025,11 +1468,17 @@ fn parse_claude_event(
             if value.get("is_error").and_then(Value::as_bool) == Some(true)
                 || value.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
             {
-                return Err(value
+                let message = value
                     .get("result")
                     .and_then(Value::as_str)
-                    .unwrap_or("Claude returned an error")
-                    .to_string());
+                    .unwrap_or("Claude returned an error");
+                let kind = classify_json_error(value);
+                let kind = if kind == ErrorKind::Unknown {
+                    classify_error(message)
+                } else {
+                    kind
+                };
+                return Err(LlmError::new(kind, message));
             }
 
             if let Some(context_used_pct) = claude_context_used(value) {
@@ -1049,7 +1498,7 @@ fn parse_claude_event(
                 let _ = tx.send(LlmEvent::Delta(text.to_string()));
             }
         }
-        Some("error") => return Err(error_message(value)),
+        Some("error") => return Err(json_error(value)),
         _ => {}
     }
 
@@ -1060,7 +1509,7 @@ fn antigravity(
     request: &ChatRequest,
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), LlmError> {
     antigravity_with(EnvAgy, request, tx, cancel)
 }
 
@@ -1070,7 +1519,7 @@ trait AgyLauncher {
         &self,
         request: &ChatRequest,
         extra_dirs: &BTreeSet<PathBuf>,
-    ) -> Result<AgyProcess, String>;
+    ) -> Result<AgyProcess, LlmError>;
 }
 
 struct EnvAgy;
@@ -1080,7 +1529,7 @@ impl AgyLauncher for EnvAgy {
         &self,
         request: &ChatRequest,
         extra_dirs: &BTreeSet<PathBuf>,
-    ) -> Result<AgyProcess, String> {
+    ) -> Result<AgyProcess, LlmError> {
         AgyProcess::spawn(request, extra_dirs)
     }
 }
@@ -1090,7 +1539,7 @@ fn antigravity_with(
     request: &ChatRequest,
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), LlmError> {
     // Grant workspace read access to parent directories of any attached images
     // (including temporary clipboard files) so `agy`'s multimodal `read_file`
     // tool can inspect them without permission prompts.
@@ -1119,7 +1568,7 @@ fn antigravity_oneshot(
     prompt: &str,
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), LlmError> {
     let mut command = Command::new("agy");
     command.current_dir(&request.cwd);
     for dir in extra_dirs {
@@ -1162,7 +1611,7 @@ fn antigravity_persistent(
     extra_dirs: &BTreeSet<PathBuf>,
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), LlmError> {
     let mut fresh = !resume.resume;
     if !resume.resume {
         resume.handle.replace(None);
@@ -1227,7 +1676,7 @@ fn antigravity_persistent(
                 } else {
                     format!(": {}", snippet(&stderr))
                 };
-                return Err(format!("{}{detail}", err.message));
+                return Err(LlmError::new(err.kind, format!("{}{detail}", err.message)));
             }
         }
     }
@@ -1266,7 +1715,7 @@ impl AgyParser {
         self.saw_text
     }
 
-    fn handle(&mut self, value: &Value, tx: &Sender<LlmEvent>) -> Result<AgyTurn, String> {
+    fn handle(&mut self, value: &Value, tx: &Sender<LlmEvent>) -> Result<AgyTurn, LlmError> {
         match value.get("event").and_then(Value::as_str) {
             Some("step_update") => {
                 let step = value.get("step_update").unwrap_or(value);
@@ -1304,7 +1753,13 @@ impl AgyParser {
                         .filter(|text| !text.trim().is_empty())
                         .or_else(|| result.get("error").and_then(Value::as_str))
                         .unwrap_or("Antigravity returned an error");
-                    return Err(detail.to_string());
+                    let kind = classify_json_error(result);
+                    let kind = if kind == ErrorKind::Unknown {
+                        classify_error(detail)
+                    } else {
+                        kind
+                    };
+                    return Err(LlmError::new(kind, detail));
                 }
                 if !self.reported_usage
                     && let Some(usage) = result.get("usage")
@@ -1322,7 +1777,7 @@ impl AgyParser {
                 }
                 return Ok(AgyTurn::Finished);
             }
-            Some("error") => return Err(error_message(value)),
+            Some("error") => return Err(json_error(value)),
             _ => {}
         }
         Ok(AgyTurn::Continue)
@@ -1368,8 +1823,8 @@ fn run_json_stream(
     stdin_payload: Option<&str>,
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
-    parser: &mut dyn FnMut(&Value, &Sender<LlmEvent>, &mut bool) -> Result<(), String>,
-) -> Result<(), String> {
+    parser: &mut dyn FnMut(&Value, &Sender<LlmEvent>, &mut bool) -> Result<(), LlmError>,
+) -> Result<(), LlmError> {
     let program = command.get_program().to_string_lossy().to_string();
     command
         .stdin(if stdin_payload.is_some() {
@@ -1443,10 +1898,14 @@ fn run_json_stream(
         .unwrap_or_default();
 
     if !status.success() {
-        return Err(format!(
-            "{program} exited with {status}: {}",
-            snippet(&stderr)
-        ));
+        let detail = stderr.trim();
+        let message = format!("{program} exited with {status}: {}", snippet(&stderr));
+        let kind = if classify_error(detail) == ErrorKind::Unknown {
+            ErrorKind::Endpoint
+        } else {
+            classify_error(detail)
+        };
+        return Err(LlmError::new(kind, message));
     }
 
     Ok(())
@@ -1586,14 +2045,6 @@ fn claude_tokens(value: &Value) -> Option<(u64, u64)> {
     Some((tokens, window))
 }
 
-fn error_message(value: &Value) -> String {
-    if let Some(message) = value.get("message").and_then(Value::as_str) {
-        return message.to_string();
-    }
-
-    value.to_string()
-}
-
 fn snippet(text: &str) -> String {
     let cleaned = text.trim().replace('\n', " ");
     cleaned.chars().take(800).collect()
@@ -1609,6 +2060,57 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_errors_are_classified_for_fallback() {
+        for (message, kind) in [
+            ("insufficient balance", ErrorKind::Credits),
+            ("HTTP 429 Too Many Requests", ErrorKind::RateLimit),
+            ("401 Unauthorized", ErrorKind::Auth),
+            ("API key not found", ErrorKind::Credentials),
+            ("connection reset by peer", ErrorKind::Network),
+            ("request timed out", ErrorKind::Timeout),
+            ("502 Bad Gateway", ErrorKind::Server),
+            ("context length exceeded", ErrorKind::ContextLength),
+            ("invalid request body", ErrorKind::InvalidRequest),
+            ("user cancelled", ErrorKind::Cancelled),
+        ] {
+            let found = classify_error(message);
+            assert_eq!(found, kind, "{message}");
+            assert_eq!(
+                found.can_fallback(),
+                !matches!(
+                    kind,
+                    ErrorKind::ContextLength | ErrorKind::InvalidRequest | ErrorKind::Cancelled
+                ),
+                "{message}"
+            );
+        }
+        assert_eq!(classify_http_status(429, r#"{"error":{"code":"insufficient_quota"}}"#), ErrorKind::Credits);
+        assert_eq!(classify_http_status(400, "maximum context length exceeded"), ErrorKind::ContextLength);
+        assert_eq!(classify_http_status(503, "overloaded"), ErrorKind::Server);
+        let quota = json!({"error": {"type": "insufficient_quota", "message": "You exceeded your quota"}});
+        assert_eq!(json_error(&quota).kind, ErrorKind::Credits);
+        let context = json!({"error": {"code": "context_length_exceeded", "message": "too long"}});
+        assert_eq!(json_error(&context).kind, ErrorKind::ContextLength);
+
+        // Claude Code reports exhausted prepaid credit as an HTTP 400
+        // invalid_request_error; the account problem must still win.
+        let claude_credit = r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+        assert_eq!(classify_error(claude_credit), ErrorKind::Credits);
+        assert!(classify_error(claude_credit).can_fallback());
+        assert_eq!(classify_http_status(400, claude_credit), ErrorKind::Credits);
+        let payload: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_json_error(payload.get("error").unwrap()), ErrorKind::Credits);
+        for body in ["insufficient balance", "quota exceeded", "usage limit reached"] {
+            let kind = classify_http_status(400, body);
+            assert_eq!(kind, if body == "usage limit reached" { ErrorKind::SubscriptionLimit } else { ErrorKind::Credits }, "{body}");
+            assert!(kind.can_fallback(), "{body}");
+        }
+    }
 
     #[test]
     fn opencode_usage_maps_tokens_and_list_cost() {
@@ -1864,7 +2366,7 @@ mod tests {
     ) -> Result<Vec<LlmEvent>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         for event in events {
-            parser.handle(event, &tx)?;
+            parser.handle(event, &tx).map_err(|err| err.message)?;
         }
         drop(tx);
         Ok(rx.try_iter().collect())
@@ -2024,7 +2526,7 @@ mod tests {
             &self,
             request: &ChatRequest,
             extra_dirs: &BTreeSet<PathBuf>,
-        ) -> Result<AgyProcess, String> {
+        ) -> Result<AgyProcess, LlmError> {
             AgyProcess::spawn_program(self.0.to_str().unwrap(), request, extra_dirs)
         }
     }
@@ -2069,7 +2571,8 @@ mod tests {
     ) -> Result<(String, Vec<UsageUpdate>), String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        antigravity_with(ScriptAgy(script.to_path_buf()), request, &tx, &cancel)?;
+        antigravity_with(ScriptAgy(script.to_path_buf()), request, &tx, &cancel)
+            .map_err(|err| err.message)?;
         drop(tx);
         let events: Vec<LlmEvent> = rx.try_iter().collect();
         Ok(agy_events(&events))

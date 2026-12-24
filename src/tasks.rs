@@ -1,23 +1,45 @@
 //! The task board: which agent works on what. dani moves tasks from step to
 //! step itself, so hand-offs are immediate and need no model.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use regex::Regex;
+
 use crate::agents::{AgentDef, AgentRole};
-use crate::app::{Role, timestamp};
+use crate::app::{ChatMessage, Role, timestamp};
 use crate::auth;
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::conversation::Conversation;
-use crate::tools::{TaskSpec, ToolCall};
+use crate::tools::{self, TaskSpec, ToolCall};
 use crate::workspace::{self, Changes, Workspace};
 
 /// Times a review can send a task back before the user has to look.
 const MAX_ROUNDS: usize = 2;
 const MAX_REPORT: usize = 6_000;
 const MAX_TASKS: usize = 50;
+
+/// Models a sub-task may fall back to when its provider is unavailable.
+/// Claude is explicitly never a fallback model.
+const FALLBACK_MODELS: [(ProviderId, &str); 2] = [
+    (ProviderId::OpencodeGo, "deepseek-v4.1-flash"),
+    (ProviderId::Antigravity, "gemini-helium"),
+];
+
+/// How many times a transient provider error is retried before switching.
+const MAX_RETRIES: u8 = 2;
+const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// A model a step has failed on, with the reason for the notice/error.
+#[derive(Debug, Clone)]
+struct FailedModel {
+    provider: ProviderId,
+    model: &'static str,
+    reason: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -47,8 +69,16 @@ pub struct Step {
     def: AgentDef,
     pub chat: Option<Conversation>,
     pub report: Option<String>,
-    /// Messages to deliver when the current turn ends.
+    /// The model the step was created with; its names still address it.
+    origin: Option<&'static ModelInfo>,
+    /// Messages to deliver when the step starts, or when its current turn ends.
     inbox: Vec<String>,
+    /// Models that failed during this step, in order, for fallback.
+    failed: Vec<FailedModel>,
+    /// Retries already used on the current transient failure.
+    retries: u8,
+    /// When the pending retry may run.
+    retry_at: Option<Instant>,
 }
 
 pub struct Task {
@@ -63,6 +93,8 @@ pub struct Task {
     pub after: Option<usize>,
     pub workspace: Option<Workspace>,
     pub changes: Changes,
+    /// The GitHub pull request it opened, if any.
+    pub pr: Option<u32>,
     /// Why it needs attention.
     pub note: String,
     phase: Phase,
@@ -82,6 +114,30 @@ fn parse_worker(worker: &str) -> (&str, Option<&str>) {
     (name, model.filter(|model| !model.is_empty()))
 }
 
+/// The number that makes `coder#2` a second worker, without its model.
+fn worker_number(worker: &str) -> Option<&str> {
+    let number = worker.split_once('#')?.1.split('@').next().unwrap_or_default().trim();
+    (!number.is_empty()).then_some(number)
+}
+
+/// Who a worker is, ignoring its model: `coder@glm-5.4#2` is `coder#2`.
+fn worker_key(worker: &str) -> String {
+    let (name, _) = parse_worker(worker);
+    match worker_number(worker) {
+        Some(number) => format!("{name}#{number}"),
+        None => name.to_string(),
+    }
+}
+
+/// The same worker with its model replaced.
+fn worker_with_model(worker: &str, model: &ModelInfo) -> String {
+    let (name, _) = parse_worker(worker);
+    match worker_number(worker) {
+        Some(number) => format!("{name}@{}#{number}", model.id),
+        None => format!("{name}@{}", model.id),
+    }
+}
+
 impl Step {
     /// The worker without its model, for narrow places.
     pub fn label(&self) -> String {
@@ -92,13 +148,94 @@ impl Step {
         }
     }
 
-    /// The model it runs on; None follows the main chat once it starts.
+    /// The model it runs on; None uses the main chat's model at start.
     pub fn model(&self) -> Option<&'static ModelInfo> {
         match &self.chat {
             Some(chat) => catalog::find_model(chat.provider, chat.model),
             None => self.def.model,
         }
     }
+
+    fn current_model(&self) -> Option<(ProviderId, &'static str)> {
+        match &self.chat {
+            Some(chat) => Some((chat.provider, chat.model)),
+            None => self.def.model.map(|model| (model.provider, model.id)),
+        }
+    }
+
+    fn record_failed(&mut self, provider: ProviderId, model: &'static str, reason: &str) {
+        if !self.failed.iter().any(|failed| failed.provider == provider && failed.model == model) {
+            self.failed.push(FailedModel { provider, model, reason: reason.to_string() });
+        }
+    }
+
+    /// Moves the step to `next`, returning the model it was on.
+    fn switch_model(&mut self, next: &'static ModelInfo) -> Option<(ProviderId, &'static str)> {
+        let old = self.current_model();
+        self.def.model = Some(next);
+        if let Some(chat) = &mut self.chat {
+            chat.reset_model(next.provider, next.id);
+        }
+        self.retries = 0;
+        self.retry_at = None;
+        old
+    }
+
+    fn fell_back(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    /// Whether `name` means this step; a model or number it leaves out may be any.
+    fn answers_to(&self, name: &str) -> bool {
+        let number = |worker: &str| {
+            worker.split_once('#').map(|(_, rest)| rest.split('@').next().unwrap_or_default().trim().to_string())
+        };
+        let (agent, model) = parse_worker(name);
+        self.def.name == agent
+            && number(name).is_none_or(|wanted| number(&self.worker) == Some(wanted))
+            && model.is_none_or(|wanted| {
+                let fits = |model: &ModelInfo| {
+                    catalog::resolve(wanted, model.provider)
+                        .is_ok_and(|found| (found.provider, found.id) == (model.provider, model.id))
+                };
+                self.model().is_some_and(fits) || self.origin.is_some_and(fits)
+            })
+    }
+}
+
+/// The first fallback in the chain that is neither the current model nor one
+/// already tried on this step.
+fn next_fallback(
+    current: (ProviderId, &'static str),
+    failed: &[FailedModel],
+) -> Option<&'static ModelInfo> {
+    FALLBACK_MODELS.iter().find_map(|(provider, id)| {
+        if *provider == ProviderId::Claude {
+            return None;
+        }
+        let model = catalog::find_model(*provider, id)?;
+        if model.id == current.1 || failed.iter().any(|failed| failed.model == model.id) {
+            return None;
+        }
+        Some(model)
+    })
+}
+
+/// Whether any fallback model is usable, for a task whose primary provider has
+/// no credentials at creation time.
+fn fallback_available(model: &ModelInfo, ready: fn(ProviderId) -> bool) -> bool {
+    FALLBACK_MODELS.iter().any(|(provider, id)| {
+        *provider != ProviderId::Claude
+            && *id != model.id
+            && ready(*provider)
+            && catalog::find_model(*provider, id).is_some()
+    })
+}
+
+fn exhausted_error(kind: crate::llm::ErrorKind, failed: &[FailedModel]) -> String {
+    let tried: Vec<String> =
+        failed.iter().map(|failed| format!("{} ({})", failed.model, failed.reason)).collect();
+    format!("{}: tried {}", kind.reason(), tried.join("; "))
 }
 
 impl Task {
@@ -112,6 +249,23 @@ impl Task {
 
     fn chat_mut(&mut self) -> Option<&mut Conversation> {
         self.steps[self.current].chat.as_mut()
+    }
+
+    /// The step an agent name means, by its full name, its name and number
+    /// without a model, or its agent definition.
+    fn find_step(&self, agent: &str) -> Option<usize> {
+        let key = worker_key(agent);
+        self.steps
+            .iter()
+            .position(|step| step.worker == agent)
+            .or_else(|| self.steps.iter().position(|step| worker_key(&step.worker) == key))
+            .or_else(|| {
+                if agent.contains('#') {
+                    return None;
+                }
+                let name = parse_worker(agent).0;
+                self.steps.iter().position(|step| step.def.name == name)
+            })
     }
 
     /// The agent waits for the user to approve a tool.
@@ -186,15 +340,22 @@ impl Task {
         text
     }
 
-    fn begin(&mut self, main: &Conversation) {
+    fn begin(
+        &mut self,
+        main: &Conversation,
+        ready: fn(ProviderId) -> bool,
+    ) -> Result<Vec<String>, String> {
         let text = match self.outbox.take() {
             Some(text) if self.step().chat.is_some() => text,
             Some(text) => format!("{}\n\n{text}", self.briefing()),
             None => self.briefing(),
         };
+        let held = std::mem::take(&mut self.steps[self.current].inbox).join("\n\n");
+        let text = format!("{}\n\n{held}", text.trim_end()).trim().to_string();
         let cwd = self.workspace.as_ref().map(|space| space.cwd.clone());
+        let task_id = self.id;
         let step = &mut self.steps[self.current];
-        let chat = step.chat.get_or_insert_with(|| {
+        step.chat.get_or_insert_with(|| {
             let def = &step.def;
             let (provider, model) =
                 def.model.map_or((main.provider, main.model), |model| (model.provider, model.id));
@@ -209,9 +370,40 @@ impl Task {
             });
             chat
         });
+
+        // A task whose provider has no credentials falls back at start too,
+        // instead of failing when another model can do the work.
+        let mut notices = Vec::new();
+        loop {
+            let Some((provider, model)) = step.current_model() else {
+                break;
+            };
+            if ready(provider) {
+                break;
+            }
+            let reason = crate::llm::ErrorKind::Credentials.reason();
+            step.record_failed(provider, model, reason);
+            let Some(next) = next_fallback((provider, model), &step.failed) else {
+                return Err(exhausted_error(crate::llm::ErrorKind::Credentials, &step.failed));
+            };
+            if !ready(next.provider) {
+                step.record_failed(next.provider, next.id, reason);
+                continue;
+            }
+            if let Some((_, old)) = step.switch_model(next) {
+                notices.push(format!(
+                    "Task {task_id}: {old} unavailable ({reason}), switched to {}",
+                    next.id
+                ));
+            }
+        }
+        step.retry_at = None;
+        step.retries = 0;
+        let chat = step.chat.as_mut().expect("chat was created above");
         chat.mode_override = Some(main.mode());
         chat.send_prompt(text, Vec::new(), timestamp());
         self.phase = Phase::Working;
+        Ok(notices)
     }
 }
 
@@ -221,6 +413,47 @@ fn cut(text: &str) -> String {
     }
     let end = (0..=MAX_REPORT).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
     format!("{}\n… (cut)", text[..end].trim())
+}
+
+/// The number of the last GitHub pull request URL in `text`; None when there
+/// is none, so issue, commit or prose numbers do not count.
+pub fn pr_number(text: &str) -> Option<u32> {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:https?://)?(?:www\.)?github\.com/[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*/pull/([0-9]+)\b",
+        )
+        .expect("valid PR URL regex")
+    });
+    URL.captures_iter(text)
+        .filter(|found| {
+            let at = found.get(0).map_or(0, |whole| whole.start());
+            !text[..at].chars().next_back().is_some_and(|prev| prev.is_ascii_alphanumeric() || matches!(prev, '.' | '-' | '_'))
+        })
+        .filter_map(|found| found.get(1)?.as_str().parse().ok())
+        .last()
+}
+
+/// An assistant message without any inline tool-call markup.
+fn assistant_prose(message: &ChatMessage) -> &str {
+    if !message.calls.is_empty() {
+        return &message.text;
+    }
+    match tools::call_marker(&message.text) {
+        Some(at) => &message.text[..at],
+        None => &message.text,
+    }
+}
+
+/// True when a bash command runs `gh pr create`.
+fn opens_pr(call: &ToolCall) -> bool {
+    let ToolCall::Bash { command } = call else { return false };
+    static CREATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[;&|()\n`$])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh\s+pr\s+create(?:\s|$)",
+        )
+        .expect("valid gh pr create regex")
+    });
+    CREATE.is_match(command)
 }
 
 /// Reads the last verdict line; None when the reviewer gave none.
@@ -252,7 +485,7 @@ pub struct Board {
 
 impl Board {
     pub fn new(defs: Vec<AgentDef>, limit: usize, home: PathBuf) -> Self {
-        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, limit: limit.max(1), home, ready: |provider| auth::status(provider).is_ready() }
+        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, limit: limit.max(1), home, ready: |provider| auth::check(provider).is_ok() }
     }
 
     pub fn task(&self, id: usize) -> Option<&Task> {
@@ -303,9 +536,10 @@ impl Board {
             format!("{} ({}{model})", def.name, def.description)
         }).collect();
         format!(
-            "Agents: {}. They use this chat's model by default, but any of them can run on any \
-             model of any provider, whichever this chat uses; choose one when the user asks for \
-             it. Models: {}.",
+            "Agents: {}. They use a default model for this chat's provider unless they name \
+             one, but any of them can run on any model of any provider, whichever this chat \
+             uses; choose one when the user asks for it, and use set_task_model to switch a \
+             task's agent while it works. Models: {}.",
             agents.join("; "),
             catalog::list(self.ready)
         )
@@ -334,6 +568,9 @@ impl Board {
             }
             ToolCall::CreateTasks { tasks } => self.create(tasks, main),
             ToolCall::MessageAgent { task, agent, message } => self.message(*task, agent.as_deref(), message),
+            ToolCall::SetTaskModel { task, agent, model } => {
+                self.set_model(*task, agent.as_deref(), model, main)
+            }
             ToolCall::ListTasks => Ok(self.list()),
             ToolCall::StopTask { task } => self.stop(*task),
             _ => Err("this call is not about tasks".to_string()),
@@ -366,12 +603,17 @@ impl Board {
                         let model = catalog::resolve(model, main.provider)?;
                         def.model = Some(model);
                         // However it was written, the same model is the same worker.
-                        let number = worker.split_once('#').map(|(_, rest)| rest.split('@').next().unwrap_or(rest));
-                        let number = number.map(|number| format!("#{number}")).unwrap_or_default();
-                        worker = format!("{name}@{}{number}", model.id);
+                        worker = worker_with_model(&worker, model);
+                    }
+                    // Fix the default when the task is created, so a later
+                    // switch of the main chat does not change it.
+                    if def.model.is_none() {
+                        def.model = catalog::agent_default_model(main.provider)
+                            .or_else(|| catalog::find_model(main.provider, main.model));
                     }
                     if let Some(model) = def.model
                         && !(self.ready)(model.provider)
+                        && !fallback_available(model, self.ready)
                     {
                         return Err(format!(
                             "{} needs {}, and the user is not signed in to it",
@@ -379,12 +621,17 @@ impl Board {
                             model.provider.label()
                         ));
                     }
+                    let origin = def.model;
                     Ok(Step {
                         worker,
                         def,
                         chat: None,
                         report: None,
+                        origin,
                         inbox: Vec::new(),
+                        failed: Vec::new(),
+                        retries: 0,
+                        retry_at: None,
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -412,6 +659,7 @@ impl Board {
                 after,
                 workspace: None,
                 changes: Changes::default(),
+                pr: None,
                 note: String::new(),
                 phase: Phase::Idle,
                 urgent: false,
@@ -455,47 +703,136 @@ impl Board {
     pub fn message(&mut self, id: usize, agent: Option<&str>, message: &str) -> Result<String, String> {
         let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
         let task = &mut self.tasks[index];
+        let live = matches!(task.state, State::Running | State::Queued);
         let named = match agent {
-            Some(name) => Some(
-                task.steps
-                    .iter()
-                    .position(|step| step.worker == name)
-                    .or_else(|| task.steps.iter().position(|step| step.def.name == parse_worker(name).0))
-                    .ok_or_else(|| format!("task {id} has no agent {name:?}"))?,
-            ),
+            Some(name) => {
+                // Of several steps that fit, the one whose turn comes first.
+                let from = if live { task.current } else { 0 };
+                let find = |fits: &dyn Fn(&Step) -> bool| {
+                    (from..task.steps.len()).chain((0..from).rev()).find(|&at| fits(&task.steps[at]))
+                };
+                let found = find(&|step| step.worker == name).or_else(|| find(&|step| step.answers_to(name)));
+                Some(found.ok_or_else(|| {
+                    let names: Vec<&str> = task.steps.iter().map(|step| step.worker.as_str()).collect();
+                    format!("task {id} has no agent {name:?}; its agents: {}", names.join(", "))
+                })?)
+            }
             None => None,
         };
         let text = format!("Message about this task:\n{message}");
-        match task.state {
-            State::Running if named.is_none_or(|step| step == task.current) => {
-                let step = &mut task.steps[task.current];
-                step.inbox.push(text);
-                return Ok(format!("{} gets the message when its current turn ends.", step.worker));
-            }
-            State::Running => {
-                return Err(format!("task {id} is with {} right now; message that agent or wait", task.step().worker));
-            }
-            State::Queued => {
-                // A step that has not started adds its own briefing.
-                let earlier = task.outbox.take().unwrap_or_else(|| match task.step().chat {
-                    Some(_) => task.briefing(),
-                    None => String::new(),
-                });
-                task.outbox = Some(format!("{earlier}\n\n{text}").trim().to_string());
-                return Ok(format!("{} gets the message when it starts on task {id}.", task.step().worker));
-            }
-            _ => {}
+        if live {
+            let at = named.unwrap_or(task.current);
+            let working = task.state == State::Running && !matches!(task.phase, Phase::Preparing(_));
+            let current = task.step().worker.clone();
+            let step = &mut task.steps[at];
+            step.inbox.push(text);
+            let worker = &step.worker;
+            return Ok(if at < task.current {
+                format!(
+                    "{worker} already had its turn and task {id} is now with {current}. The message is held \
+                     and only delivered if the task returns to {worker}."
+                )
+            } else if at == task.current && working {
+                format!("{worker} gets the message when its current turn ends.")
+            } else {
+                format!("{worker} gets the message when it starts on task {id}.")
+            });
         }
         // Later steps run again on what comes out of this one.
         let worker = task.steps.iter().rposition(|step| !step.def.review);
         task.current = named.or(worker).unwrap_or(task.current);
-        task.outbox = Some(text);
+        task.steps[task.current].inbox.push(text);
+        // The messages alone, without a briefing on what changed.
+        task.outbox = Some(String::new());
         task.state = State::Queued;
         task.note.clear();
         task.rounds = 0;
         task.urgent = true;
         task.asked_verdict = false;
-        Ok(format!("Task {id} is back with {}.", task.step().worker))
+        Ok(format!("Task {id} is back with {}, which gets the message when it starts.", task.step().worker))
+    }
+
+    pub fn set_model(
+        &mut self,
+        id: usize,
+        agent: Option<&str>,
+        query: &str,
+        main: &Conversation,
+    ) -> Result<String, String> {
+        let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
+        let model = catalog::resolve(query, main.provider)?;
+        if !(self.ready)(model.provider) {
+            return Err(format!(
+                "{} needs {}, and the user is not signed in to it",
+                model.id,
+                model.provider.label()
+            ));
+        }
+        let task = &mut self.tasks[index];
+        let at = match agent {
+            Some(name) => task
+                .find_step(name)
+                .ok_or_else(|| format!("task {id} has no agent {name:?}"))?,
+            None => task.current,
+        };
+        let (state, current) = (task.state, task.current == at);
+        let step = &mut task.steps[at];
+        let worker = worker_with_model(&step.worker, model);
+        step.worker = worker.clone();
+        step.def.model = Some(model);
+        let label = step.label();
+        if let Some(chat) = &mut step.chat {
+            if let Some(role) = &mut chat.agent {
+                role.name = worker;
+            }
+            let call = if chat.streaming {
+                Some("LLM call")
+            } else if chat.running_tool.is_some() {
+                Some("tool call")
+            } else {
+                None
+            };
+            if !chat.switch_model(model) {
+                let call = call.unwrap_or("call");
+                return Ok(format!(
+                    "{} on task {id} switches to {} ({}); it takes effect as soon as the current \
+                     {call} finishes, before the next request.",
+                    label,
+                    model.id,
+                    model.provider.label()
+                ));
+            }
+            return Ok(if state == State::Running && current {
+                format!(
+                    "{} on task {id} now uses {} ({}).",
+                    label,
+                    model.id,
+                    model.provider.label()
+                )
+            } else {
+                format!(
+                    "{} on task {id} will use {} ({}) when the task returns to it.",
+                    label,
+                    model.id,
+                    model.provider.label()
+                )
+            });
+        }
+        Ok(if matches!(state, State::Running | State::Queued) {
+            format!(
+                "{} on task {id} will use {} ({}) when its step starts.",
+                label,
+                model.id,
+                model.provider.label()
+            )
+        } else {
+            format!(
+                "{} on task {id} will use {} ({}) if the task returns to it.",
+                label,
+                model.id,
+                model.provider.label()
+            )
+        })
     }
 
     pub fn stop(&mut self, id: usize) -> Result<String, String> {
@@ -510,6 +847,65 @@ impl Board {
             text.push_str(&format!(" Its work so far is in {}.", space.root.display()));
         }
         Ok(text + &self.waiting_on(id))
+    }
+
+    /// Deletes tasks that have ended; their branches stay. Removing worktrees
+    /// can take a while, so that is left to the job it returns, which then
+    /// reports on every task.
+    pub fn delete(&mut self, ids: &[usize], dir: &Path) -> impl FnOnce() -> String + Send + use<> {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        // Tasks build on earlier ones, so going backwards lets both go at once.
+        let mut taken: Vec<_> = ids.into_iter().rev().map(|id| (id, self.take(id))).collect();
+        taken.reverse();
+        let dir = dir.to_path_buf();
+        move || {
+            let mut lines = Vec::new();
+            if !taken.iter().any(|(_, task)| task.is_ok()) {
+                lines.push("Error: no task was deleted.".to_string());
+            }
+            for (id, task) in taken {
+                lines.push(match task {
+                    Err(err) => format!("Task {id} not deleted: {err}."),
+                    Ok(None) => format!("Task {id} deleted."),
+                    Ok(Some(space)) => match space.remove(&dir) {
+                        Ok(()) => format!("Task {id} deleted. Branch {} is kept.", space.branch),
+                        Err(why) => format!(
+                            "Task {id} deleted. Branch {} is kept, and so is its worktree in {}: {why}",
+                            space.branch,
+                            space.root.display()
+                        ),
+                    },
+                });
+            }
+            lines.join("\n")
+        }
+    }
+
+    /// Takes a task that has ended off the board, unless another needs it.
+    fn take(&mut self, id: usize) -> Result<Option<Workspace>, String> {
+        let index = self.index(id).ok_or("there is no such task")?;
+        let task = &self.tasks[index];
+        if !matches!(task.state, State::Done | State::Failed | State::Stopped) {
+            return Err("it has not ended; stop it first".to_string());
+        }
+        // Without this task, one that has yet to branch off it would start
+        // from the last commit instead.
+        let needs = |other: &&Task| {
+            let isolated = other.steps.iter().any(|step| step.def.worktree);
+            other.after == Some(id)
+                && other.workspace.is_none()
+                && (other.started.is_none() || (isolated && task.workspace.is_some()))
+        };
+        if let Some(other) = self.tasks.iter().find(needs) {
+            return Err(format!(
+                "task {} builds on it and has not started its work; let that one start, or stop \
+                 it and delete both",
+                other.id
+            ));
+        }
+        Ok(self.tasks.remove(index).workspace)
     }
 
     pub fn stop_all(&mut self) {
@@ -575,7 +971,10 @@ impl Board {
             return None;
         }
         let busy = |worker: &str| {
-            self.tasks.iter().any(|task| task.state == State::Running && task.step().worker == worker)
+            let key = worker_key(worker);
+            self.tasks
+                .iter()
+                .any(|task| task.state == State::Running && worker_key(&task.step().worker) == key)
         };
         (0..self.tasks.len())
             .filter(|&index| {
@@ -591,19 +990,25 @@ impl Board {
             .and_then(|id| self.task(id)?.workspace.as_ref())
             .map(|space| space.branch.clone());
         let home = self.home.clone();
-        let task = &mut self.tasks[index];
-        task.state = State::Running;
-        task.urgent = false;
-        task.ended = None;
-        task.started.get_or_insert_with(Instant::now);
-
-        let isolated = task.steps.iter().any(|step| step.def.worktree);
-        if task.workspace.is_some() || !isolated || !workspace::available(&main.cwd) {
-            return task.begin(main);
+        let (isolated, prepare) = {
+            let task = &mut self.tasks[index];
+            task.state = State::Running;
+            task.urgent = false;
+            task.ended = None;
+            task.started.get_or_insert_with(Instant::now);
+            let isolated = task.steps.iter().any(|step| step.def.worktree);
+            let prepare = !(task.workspace.is_some()
+                || !isolated
+                || !workspace::available(&main.cwd));
+            (isolated, prepare)
+        };
+        let _ = isolated;
+        if !prepare {
+            return self.begin_task(index, main);
         }
         // Checking out a large repository takes a while.
         let (tx, rx) = channel();
-        let (cwd, title) = (main.cwd.clone(), task.title.clone());
+        let (cwd, title) = (main.cwd.clone(), self.tasks[index].title.clone());
         thread::spawn(move || {
             let made = workspace::create(&cwd, &home, &title, from.as_deref());
             if let Err(unwanted) = tx.send(made)
@@ -613,7 +1018,16 @@ impl Board {
             }
             crate::llm::wake();
         });
-        task.phase = Phase::Preparing(rx);
+        self.tasks[index].phase = Phase::Preparing(rx);
+    }
+
+    fn begin_task(&mut self, index: usize, main: &Conversation) {
+        let ready = self.ready;
+        let started = self.tasks[index].begin(main, ready);
+        match started {
+            Ok(notices) => self.notices.extend(notices),
+            Err(err) => self.finish(index, State::Failed, err),
+        }
     }
 
     fn poll_task(&mut self, index: usize, main: &Conversation) {
@@ -623,7 +1037,7 @@ impl Board {
             Phase::Preparing(rx) => match rx.try_recv() {
                 Ok(Ok(space)) => {
                     task.workspace = Some(space);
-                    task.begin(main);
+                    return self.begin_task(index, main);
                 }
                 Ok(Err(err)) => self.finish(index, State::Failed, err),
                 Err(TryRecvError::Empty) => {}
@@ -633,26 +1047,70 @@ impl Board {
             },
             Phase::Working => {
                 let step = &mut task.steps[task.current];
-                let Some(chat) = &mut step.chat else { return };
-                chat.mode_override = Some(main.mode());
-                chat.poll_llm();
-                chat.poll_tool();
-                if chat.awaiting() {
+                if let Some(at) = step.retry_at {
+                    if Instant::now() < at {
+                        return;
+                    }
+                    step.retry_at = None;
+                    if let Some(chat) = step.chat.as_mut() {
+                        chat.mode_override = Some(main.mode());
+                        chat.send_request();
+                    }
                     return;
                 }
-                if let Some(err) = chat.failure.clone() {
-                    return self.finish(index, State::Failed, err);
+                let (failed, created) = {
+                    let Some(chat) = step.chat.as_mut() else { return };
+                    chat.mode_override = Some(main.mode());
+                    chat.poll_llm();
+                    let before = chat.messages.len();
+                    let running = chat.running_tool.clone();
+                    chat.poll_tool();
+                    let created = if chat.messages.len() > before
+                        && running.as_ref().is_some_and(opens_pr)
+                    {
+                        pr_number(&chat.messages[before].text)
+                    } else {
+                        None
+                    };
+                    let failed = chat.failure.clone().map(|err| {
+                        (err.clone(), chat.failure_kind.unwrap_or_else(|| crate::llm::classify_error(&err)))
+                    });
+                    let succeeded = chat.failure.is_none() && !chat.streaming;
+                    if succeeded {
+                        step.retries = 0;
+                    }
+                    (failed, created)
+                };
+                if task.pr.is_none()
+                    && let Some(found) = created
+                {
+                    task.pr = Some(found);
+                }
+                if let Some((err, kind)) = failed {
+                    return self.handle_failure(index, kind, err);
+                }
+                let Some(chat) = step.chat.as_mut() else { return };
+                if chat.awaiting() {
+                    return;
                 }
                 if !step.inbox.is_empty() {
                     let text = std::mem::take(&mut step.inbox).join("\n\n");
                     return chat.send_prompt(text, Vec::new(), timestamp());
                 }
-                step.report = chat
+                let report = chat
                     .messages
                     .iter()
                     .rev()
-                    .find(|message| message.role == Role::Assistant)
-                    .map(|message| message.text.trim().to_string());
+                    .find(|message| message.role == Role::Assistant);
+                let report_pr = if task.pr.is_none() {
+                    report.and_then(|message| pr_number(assistant_prose(message)))
+                } else {
+                    None
+                };
+                step.report = report.map(|message| message.text.trim().to_string());
+                if let Some(found) = report_pr {
+                    task.pr = Some(found);
+                }
                 // The turn is over; keep the transcript but stop the idle CLI.
                 chat.forget_antigravity();
                 match &task.workspace {
@@ -682,6 +1140,68 @@ impl Board {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.hand_off(index),
             },
+        }
+    }
+
+    /// Retries or switches a task step whose model failed, or ends the task
+    /// with every model that was tried.
+    fn handle_failure(&mut self, index: usize, kind: crate::llm::ErrorKind, err: String) {
+        if !kind.can_fallback() {
+            return self.finish(index, State::Failed, err);
+        }
+        let ready = self.ready;
+        let task_id = self.tasks[index].id;
+        let mut notice = None;
+        let mut fatal = None;
+        {
+            let current = self.tasks[index].current;
+            let step = &mut self.tasks[index].steps[current];
+            let Some((provider, model)) = step.current_model() else {
+                return self.finish(index, State::Failed, err);
+            };
+            if kind.retryable() && step.retries < MAX_RETRIES {
+                if let Some(chat) = step.chat.as_mut() {
+                    chat.discard_failed_reply();
+                }
+                let delay = RETRY_DELAY * (1u32 << step.retries);
+                step.retries += 1;
+                step.retry_at = Some(Instant::now() + delay);
+                return;
+            }
+            step.record_failed(provider, model, kind.reason());
+            loop {
+                let Some(next) = next_fallback((provider, model), &step.failed) else {
+                    fatal = Some(exhausted_error(kind, &step.failed));
+                    break;
+                };
+                if !ready(next.provider) {
+                    step.record_failed(
+                        next.provider,
+                        next.id,
+                        crate::llm::ErrorKind::Credentials.reason(),
+                    );
+                    continue;
+                }
+                if let Some(chat) = step.chat.as_mut() {
+                    chat.discard_failed_reply();
+                }
+                let old = step.switch_model(next).map(|(_, old)| old).unwrap_or(model);
+                if let Some(chat) = step.chat.as_mut() {
+                    chat.send_request();
+                }
+                notice = Some(format!(
+                    "Task {task_id}: {old} unavailable ({}), switched to {}",
+                    kind.reason(),
+                    next.id
+                ));
+                break;
+            }
+        }
+        if let Some(notice) = notice {
+            self.notices.push(notice);
+        }
+        if let Some(err) = fatal {
+            self.finish(index, State::Failed, err);
         }
     }
 
@@ -767,6 +1287,18 @@ impl Board {
             if let Some(report) = &step.report {
                 text.push_str(&format!("\n\nReport from {}:\n{}", step.worker, cut(report)));
             }
+            if step.fell_back() {
+                let tried: Vec<String> = step
+                    .failed
+                    .iter()
+                    .map(|failed| format!("{} ({})", failed.model, failed.reason))
+                    .collect();
+                let used = step.model().map(|model| model.id).unwrap_or("");
+                text.push_str(&format!(
+                    "\nModel fallback used: tried {}; finished on {used}",
+                    tried.join(", ")
+                ));
+            }
         }
         let id = task.id;
         if state != State::Done {
@@ -783,7 +1315,7 @@ pub mod tests {
     use super::*;
     use crate::app::{App, Screen};
     use crate::catalog::ProviderId;
-    use crate::llm::LlmEvent;
+    use crate::llm::{ChatRequest, LlmEvent};
     use crate::tools::canonical_block;
     use serde_json::json;
 
@@ -850,6 +1382,29 @@ pub mod tests {
             })
             .collect();
         app.board.handle(&ToolCall::CreateTasks { tasks }, &app.chat)
+    }
+
+    /// Records every request sent to a model.
+    fn record(app: &mut App) -> Arc<Mutex<Vec<ChatRequest>>> {
+        let seen: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
+        let (log, inner) = (seen.clone(), app.backend.clone());
+        app.backend = Arc::new(move |request, tx, cancel| {
+            log.lock().unwrap().push(request.clone());
+            inner(request, tx, cancel);
+        });
+        seen
+    }
+
+    fn agent_requests<'a>(requests: &'a [ChatRequest]) -> Vec<&'a ChatRequest> {
+        requests.iter().filter(|request| request.tools.is_some()).collect()
+    }
+
+    fn find_request<'a>(requests: &'a [&ChatRequest], needle: &str) -> &'a ChatRequest {
+        requests
+            .iter()
+            .copied()
+            .find(|request| request.messages.first().is_some_and(|turn| turn.text.contains(needle)))
+            .unwrap_or_else(|| panic!("no request with {needle:?}"))
     }
 
     fn position(asked: &Asked, who: &str, text: &str) -> usize {
@@ -960,10 +1515,19 @@ pub mod tests {
             _ => Ok("noted".to_string()),
         });
         create(&mut app, &[("base", &["coder"], None), ("top", &["coder"], Some("base"))]);
-        run_until(&mut app, |app| app.messages.iter().any(|message| message.role == Role::Notice));
+        run_until(&mut app, |app| {
+            app.board.tasks[0].state == State::Failed
+                && app.messages.iter().any(|message| {
+                    message.role == Role::Notice && message.text.contains("failed: out of credit")
+                })
+        });
         assert_eq!(app.board.tasks[0].state, State::Failed);
         assert_eq!(app.board.tasks[1].state, State::Queued);
-        let notice = app.messages.iter().find(|message| message.role == Role::Notice).unwrap();
+        let notice = app
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Notice && message.text.contains("failed: out of credit"))
+            .unwrap();
         assert!(notice.text.contains("failed: out of credit") && notice.text.contains("task 2"), "{}", notice.text);
     }
 
@@ -1130,6 +1694,131 @@ pub mod tests {
         position(&asked, "general", "also this");
     }
 
+    /// How often `who` was sent `text`.
+    fn times(asked: &Asked, who: &str, text: &str) -> usize {
+        let asked = asked.lock().unwrap();
+        asked.iter().filter(|(name, _)| name == who).map(|(_, sent)| sent.matches(text).count()).sum()
+    }
+
+    /// The message to `who` that holds `text`.
+    fn sent(asked: &Asked, who: &str, text: &str) -> String {
+        let at = position(asked, who, text);
+        asked.lock().unwrap()[at].1.clone()
+    }
+
+    /// Every agent is content with the work.
+    fn approving(who: &str, _: &str) -> Result<String, String> {
+        Ok(if who == "reviewer" { "VERDICT: APPROVE" } else { "ok" }.to_string())
+    }
+
+    #[test]
+    fn messages_wait_for_steps_that_have_not_started() {
+        let (mut app, asked) = app(approving);
+        create(&mut app, &[("base", &["general"], None), ("top", PIPELINE, Some("base"))]);
+        // Task 2 waits for task 1, and neither has started.
+        for (agent, text) in
+            [(None, "note-a"), (Some("reviewer"), "note-b"), (Some("coder"), "note-c"), (Some("reviewer"), "note-d")]
+        {
+            let result = app.board.message(2, agent, text).unwrap();
+            assert!(result.contains("when it starts on task 2"), "{result}");
+        }
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), 2);
+        for (who, first, second) in [("coder", "note-a", "note-c"), ("reviewer", "note-b", "note-d")] {
+            assert_eq!((times(&asked, who, first), times(&asked, who, second)), (1, 1));
+            // Both come with the briefing, in order.
+            let prompt = sent(&asked, who, first);
+            assert!(prompt.contains("do top") && prompt.find(first) < prompt.find(second), "{prompt}");
+        }
+        assert_eq!(times(&asked, "coder", "note-b") + times(&asked, "reviewer", "note-a"), 0);
+    }
+
+    #[test]
+    fn a_later_agent_can_be_messaged_while_another_works() {
+        let (mut app, asked) = app(|who, message| {
+            if who == "coder" {
+                thread::sleep(Duration::from_millis(40));
+            }
+            approving(who, message)
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        turn(&mut app);
+        assert!(app.board.message(1, Some("coder"), "note-a").unwrap().contains("current turn ends"));
+        assert!(app.board.message(1, Some("reviewer"), "note-b").unwrap().contains("when it starts"));
+        assert_eq!(app.board.tasks[0].current, 0);
+        run_until(&mut app, settled);
+        assert_eq!((times(&asked, "coder", "note-a"), times(&asked, "reviewer", "note-b")), (1, 1));
+    }
+
+    #[test]
+    fn a_message_to_an_earlier_agent_is_held_until_the_task_returns() {
+        let (mut app, asked) = app(|who, message| {
+            if who == "reviewer" && !message.contains("came back") {
+                thread::sleep(Duration::from_millis(60));
+                return Ok("line 3 is wrong\nVERDICT: CHANGES".to_string());
+            }
+            approving(who, message)
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, |app| app.board.tasks[0].current == 1 && app.board.tasks[0].state == State::Running);
+        let result = app.board.message(1, Some("coder"), "note-a").unwrap();
+        assert!(result.contains("only delivered if the task returns to coder"), "{result}");
+        // The reviewer goes on undisturbed.
+        assert_eq!((app.board.tasks[0].state, app.board.tasks[0].current), (State::Running, 1));
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(times(&asked, "coder", "note-a"), 1);
+        // Along with the review, not instead of it.
+        assert!(sent(&asked, "coder", "note-a").contains("line 3 is wrong"));
+    }
+
+    #[test]
+    fn held_messages_survive_a_stop_and_a_restart() {
+        let (mut app, asked) = app(approving);
+        create(&mut app, &[("one", PIPELINE, None)]);
+        app.board.message(1, Some("reviewer"), "note-a").unwrap();
+        app.board.message(1, None, "note-b").unwrap();
+        app.board.stop(1).unwrap();
+        assert!(app.board.message(1, None, "note-c").unwrap().contains("back with coder"));
+        app.board.stop(1).unwrap();
+        app.board.message(1, None, "note-d").unwrap();
+        run_until(&mut app, settled);
+        assert_eq!(times(&asked, "reviewer", "note-a"), 1);
+        let prompt = sent(&asked, "coder", "note-b");
+        let at = ["do one", "note-b", "note-c", "note-d"].map(|text| prompt.find(text));
+        assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{prompt}");
+
+        // An agent that knows the task gets just the message.
+        app.board.message(1, Some("coder"), "note-e").unwrap();
+        run_until(&mut app, settled);
+        assert_eq!(sent(&asked, "coder", "note-e"), "Message about this task:\nnote-e");
+    }
+
+    #[test]
+    fn messages_find_numbered_and_model_specific_agents() {
+        let (mut app, _) = app(approving);
+        create(&mut app, &[("one", &["coder", "coder#2", "coder@deepseek#3", "reviewer"], None)]);
+        for (name, step) in [
+            ("coder", 0),
+            ("coder#2", 1),
+            ("coder#3", 2),
+            ("coder@deepseek", 2),
+            ("coder#3@deepseek", 2),
+            ("coder@deepseek-v4.1-flash#3", 2),
+            ("reviewer", 3),
+        ] {
+            app.board.message(1, Some(name), "hi").unwrap();
+            let steps = &mut app.board.tasks[0].steps;
+            let got = steps.iter_mut().position(|step| !std::mem::take(&mut step.inbox).is_empty());
+            assert_eq!(got, Some(step), "{name}");
+        }
+        for name in ["general", "coder#4", "reviewer@deepseek", "coder#2@deepseek", ""] {
+            let err = app.board.message(1, Some(name), "hi").unwrap_err();
+            assert!(err.ends_with("its agents: coder, coder#2, coder@deepseek-v4.1-flash#3, reviewer"), "{err}");
+        }
+        assert_eq!(app.board.message(9, None, "hi").unwrap_err(), "there is no task 9");
+    }
+
     #[test]
     fn an_agent_that_calls_tools_in_another_format_is_corrected() {
         let foreign = "<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>";
@@ -1248,6 +1937,1006 @@ pub mod tests {
         assert!(!dir.join("project/new.txt").exists());
         assert!(dir.join("trees/project/feat/first/new.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// See the whole request for each agent call, so fallback tests can make
+    /// specific models fail and inspect the history the fallbacks receive.
+    fn model_app(
+        script: impl Fn(&crate::llm::ChatRequest) -> Result<String, String> + Send + Sync + 'static,
+    ) -> (App, Arc<Mutex<Vec<(ProviderId, String, Vec<crate::llm::ChatTurn>)>>>) {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.provider = ProviderId::Claude;
+        app.model = crate::catalog::default_model(ProviderId::Claude).id;
+        app.mode_index = [0; 3];
+        app.messages.clear();
+        app.cwd = std::env::temp_dir();
+        app.board =
+            Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, 4, app.cwd.clone());
+        app.board.ready = |_| true;
+        let requests: Arc<Mutex<Vec<(ProviderId, String, Vec<crate::llm::ChatTurn>)>>> =
+            Default::default();
+        let log = requests.clone();
+        app.backend = Arc::new(move |request, tx, _| {
+            if request.tools.is_some() {
+                log.lock().unwrap().push((
+                    request.provider,
+                    request.model.clone(),
+                    request.messages.clone(),
+                ));
+                let _ = match script(&request) {
+                    Ok(text) => tx.send(LlmEvent::Delta(text)),
+                    Err(err) => tx.send(LlmEvent::Error(err)),
+                };
+            } else {
+                let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+            }
+            let _ = tx.send(LlmEvent::Done);
+        });
+        (app, requests)
+    }
+
+    fn switch_notices(app: &App) -> Vec<String> {
+        app.messages
+            .iter()
+            .filter(|message| message.role == Role::Notice)
+            .map(|message| message.text.clone())
+            .filter(|text| text.contains("switched to"))
+            .collect()
+    }
+
+    #[test]
+    fn provider_errors_fall_back_to_deepseek_and_finish_the_task() {
+        for (label, error) in [
+            ("credits", "insufficient balance"),
+            ("claude credit balance", r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#),
+            ("quota", "quota exceeded"),
+            ("rate limit", "429 Too Many Requests"),
+            ("auth", "401 Unauthorized: invalid api key"),
+        ] {
+            let (mut app, requests) = model_app(move |request| {
+                if request.provider == ProviderId::Claude {
+                    Err(error.to_string())
+                } else {
+                    Ok(format!("done on {}", request.model))
+                }
+            });
+            create(&mut app, &[("work", &["coder"], None)]);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{label}");
+            let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+            assert_eq!(
+                (chat.provider, chat.model),
+                (ProviderId::OpencodeGo, "deepseek-v4.1-flash"),
+                "{label}"
+            );
+            assert_eq!(
+                app.board.tasks[0].steps[0].report.as_deref(),
+                Some("done on deepseek-v4.1-flash"),
+                "{label}"
+            );
+            let agent_models: Vec<String> = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, model, _)| model.clone())
+                .collect();
+            assert_eq!(agent_models[0], "claude-sonnet-5-6", "{label}");
+            assert!(agent_models.contains(&"deepseek-v4.1-flash".to_string()), "{label}");
+            // Rate limits retry briefly before switching; credit/auth errors switch at once.
+            let primary_calls =
+                agent_models.iter().filter(|model| model.as_str() == "claude-sonnet-5-6").count();
+            if label == "rate limit" {
+                assert_eq!(primary_calls, MAX_RETRIES as usize + 1, "{label}");
+            } else {
+                assert_eq!(primary_calls, 1, "{label}");
+            }
+            let notices = switch_notices(&app);
+            assert_eq!(notices.len(), 1, "{label}: {notices:#?}");
+            assert!(notices[0].contains("switched to deepseek-v4.1-flash"), "{label}: {}", notices[0]);
+        }
+    }
+
+    #[test]
+    fn full_fallback_chain_is_deepseek_then_helium() {
+        let (mut app, requests) = model_app(|request| {
+            if request.model == "gemini-helium" {
+                Ok("helium done".to_string())
+            } else {
+                Err("insufficient balance".to_string())
+            }
+        });
+        create(&mut app, &[("work", &["coder@claude/claude-sonnet-5-6"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+        assert_eq!((chat.provider, chat.model), (ProviderId::Antigravity, "gemini-helium"));
+        let models: Vec<String> =
+            requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+        assert_eq!(
+            models,
+            ["claude-sonnet-5-6", "deepseek-v4.1-flash", "gemini-helium"]
+        );
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 2, "{notices:#?}");
+        assert!(notices[0].contains("claude-sonnet-5-6 unavailable (out of credits), switched to deepseek-v4.1-flash"), "{}", notices[0]);
+        assert!(notices[1].contains("deepseek-v4.1-flash unavailable (out of credits), switched to gemini-helium"), "{}", notices[1]);
+        // The final notice does not hide the fallback.
+        let final_notice = app
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Notice && message.text.contains("finished"))
+            .unwrap();
+        assert!(final_notice.text.contains("Model fallback used"), "{}", final_notice.text);
+        assert!(final_notice.text.contains("gemini-helium"), "{}", final_notice.text);
+    }
+
+    #[test]
+    fn a_task_on_a_provider_model_uses_the_chain_and_never_claude() {
+        for (start, expected) in [
+            ("coder@deepseek-v4.1-flash", vec!["deepseek-v4.1-flash", "gemini-helium"]),
+            ("coder@antigravity/gemini-4-neon", vec!["gemini-4-neon", "deepseek-v4.1-flash", "gemini-helium"]),
+        ] {
+            let (mut app, requests) = model_app(|request| {
+                if request.model == "gemini-helium" {
+                    Ok("ok".to_string())
+                } else {
+                    Err("quota exceeded".to_string())
+                }
+            });
+            create(&mut app, &[("work", &[start], None)]);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{start}");
+            let models: Vec<String> =
+                requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+            assert_eq!(models, expected, "{start}");
+            assert!(models.iter().all(|model| !model.contains("claude")), "{start}: {models:?}");
+            assert_eq!(app.board.tasks[0].steps[0].chat.as_ref().unwrap().model, "gemini-helium");
+        }
+
+        // Every model in the chain failing fails cleanly without ever trying Claude.
+        let (mut app, requests) = model_app(|_| Err("insufficient balance".to_string()));
+        create(&mut app, &[("work", &["coder@antigravity/gemini-helium"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Failed);
+        let note = &app.board.tasks[0].note;
+        assert!(note.contains("gemini-helium") && note.contains("deepseek-v4.1-flash"), "{note}");
+        assert!(note.contains("tried"), "{note}");
+        let models: Vec<String> =
+            requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+        assert_eq!(models, ["gemini-helium", "deepseek-v4.1-flash"]);
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        assert!(notices[0].contains("switched to deepseek-v4.1-flash"), "{notices:#?}");
+    }
+
+    #[test]
+    fn request_errors_and_cancellation_do_not_switch_models() {
+        for error in [
+            "context length exceeded: maximum context window",
+            "invalid request body",
+            "user cancelled the request",
+            "operation was interrupted",
+        ] {
+            let (mut app, requests) = model_app(move |_| Err(error.to_string()));
+            create(&mut app, &[("work", &["coder"], None)]);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Failed, "{error}");
+            let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+            assert_eq!(
+                (chat.provider, chat.model),
+                (ProviderId::Claude, "claude-sonnet-5-6"),
+                "{error}"
+            );
+            let models: Vec<String> =
+                requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+            assert_eq!(models, ["claude-sonnet-5-6"], "{error}: {models:?}");
+            assert!(switch_notices(&app).is_empty(), "{error}");
+        }
+    }
+
+    #[test]
+    fn history_stays_valid_across_claude_opencode_and_antigravity_without_restart() {
+        let (mut app, requests) = model_app(|request| {
+            match request.model.as_str() {
+                "claude-sonnet-5-6" => {
+                    if request.messages.iter().any(|turn| turn.native.is_some()) {
+                        Err("insufficient balance".to_string())
+                    } else {
+                        Ok(canonical_block("bash", &json!({"command": "echo first-tool"})))
+                    }
+                }
+                "deepseek-v4.1-flash" => Err("401 Unauthorized".to_string()),
+                "gemini-helium" => Ok("all done on helium".to_string()),
+                other => panic!("unexpected model {other}"),
+            }
+        });
+        create(&mut app, &[("work", &["coder"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.report.as_deref(), Some("all done on helium"));
+        let chat = step.chat.as_ref().unwrap();
+        assert_eq!((chat.provider, chat.model), (ProviderId::Antigravity, "gemini-helium"));
+        // The main chat stays on its own model while the task falls back.
+        assert_eq!((app.provider, app.model), (ProviderId::Claude, "claude-sonnet-5-6"));
+
+        // The step was never restarted: one prompt, the tool call and its result
+        // survive every switch, and no failed assistant reply is left behind.
+        assert_eq!(
+            chat.messages.iter().filter(|message| message.role == Role::User).count(),
+            1
+        );
+        assert_eq!(chat.messages.len(), 4, "{:#?}", chat.messages.iter().map(|m| (&m.role, &m.text)).collect::<Vec<_>>());
+        let requests = requests.lock().unwrap();
+        let models: Vec<&str> = requests.iter().map(|(_, model, _)| model.as_str()).collect();
+        assert_eq!(
+            models,
+            ["claude-sonnet-5-6", "claude-sonnet-5-6", "deepseek-v4.1-flash", "gemini-helium"]
+        );
+        for (provider, model, turns) in requests.iter().skip(2) {
+            let call = turns
+                .iter()
+                .find(|turn| turn.native.as_ref().is_some_and(|reply| !reply.calls.is_empty()))
+                .unwrap_or_else(|| panic!("no tool call in {provider:?}/{model} history"));
+            let call_id = &call.native.as_ref().unwrap().calls[0].id;
+            let result = turns
+                .iter()
+                .find(|turn| turn.tool_call_id.as_deref() == Some(call_id.as_str()))
+                .unwrap_or_else(|| panic!("unpaired call in {provider:?}/{model} history"));
+            assert!(result.text.contains("first-tool"), "{provider:?}/{model}: {}", result.text);
+            assert_eq!(turns.iter().filter(|turn| turn.role == crate::llm::TurnRole::User).count(), 2);
+            assert!(call.text.contains("<tool_call>") || model == "deepseek-v4.1-flash");
+        }
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 2, "{notices:#?}");
+    }
+
+    #[test]
+    fn missing_credentials_at_start_use_the_fallback_chain() {
+        let (mut app, requests) = model_app(|request| {
+            if request.model == "gemini-helium" {
+                Ok("helium ran it".to_string())
+            } else {
+                panic!("should not call {}", request.model)
+            }
+        });
+        // Primary Claude and first fallback DeepSeek have no credentials.
+        app.board.ready = |provider| provider == ProviderId::Antigravity;
+        // An explicit model whose provider is unavailable is still accepted
+        // when a fallback can run it.
+        let started = create(&mut app, &[("work", &["coder@claude/claude-sonnet-5-6"], None)]);
+        assert!(started.starts_with("Started"), "{started}");
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.chat.as_ref().unwrap().model, "gemini-helium");
+        assert_eq!(step.report.as_deref(), Some("helium ran it"));
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().all(|(_, model, _)| model == "gemini-helium"));
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        assert!(notices[0].contains("unavailable (missing credentials), switched to gemini-helium"), "{}", notices[0]);
+    }
+
+    #[test]
+    fn transient_provider_error_retries_same_model_before_switching() {
+        let attempts = Arc::new(Mutex::new(0usize));
+        let counter = attempts.clone();
+        let (mut app, requests) = model_app(move |request| {
+            if request.provider == ProviderId::Claude {
+                let mut seen = counter.lock().unwrap();
+                *seen += 1;
+                if *seen == 1 {
+                    return Err("429 Too Many Requests".to_string());
+                }
+                Ok("recovered on primary".to_string())
+            } else {
+                Ok("should not fall back".to_string())
+            }
+        });
+        create(&mut app, &[("work", &["coder"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+        assert_eq!((chat.provider, chat.model), (ProviderId::Claude, "claude-sonnet-5-6"));
+        assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("recovered on primary"));
+        let models: Vec<String> =
+            requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+        assert_eq!(models, ["claude-sonnet-5-6", "claude-sonnet-5-6"]);
+        assert!(switch_notices(&app).is_empty());
+    }
+
+    #[test]
+    fn a_task_sent_back_for_changes_stays_on_the_fallback_model() {
+        let (mut app, requests) = model_app(move |request| {
+            if request.system.contains("You are coder") {
+                if request.provider == ProviderId::Claude {
+                    return Err("insufficient balance".to_string());
+                }
+                let last = request.messages.last().map(|turn| turn.text.as_str()).unwrap_or("");
+                if last.contains("asked for changes") {
+                    Ok("fixed the bug".to_string())
+                } else {
+                    Ok("wrote the code".to_string())
+                }
+            } else if request.system.contains("You are reviewer") {
+                let last = request.messages.last().map(|turn| turn.text.as_str()).unwrap_or("");
+                if last.contains("fixed the bug") {
+                    Ok("VERDICT: APPROVE".to_string())
+                } else {
+                    Ok("one problem\nVERDICT: CHANGES".to_string())
+                }
+            } else {
+                Ok("ok".to_string())
+            }
+        });
+        create(
+            &mut app,
+            &[("work", &["coder", "reviewer@deepseek-v4.1-flash"], None)],
+        );
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.tasks[0].note);
+        let coder = &app.board.tasks[0].steps[0];
+        assert_eq!(coder.report.as_deref(), Some("fixed the bug"));
+        assert_eq!(coder.chat.as_ref().unwrap().model, "deepseek-v4.1-flash");
+        // Only the first switch was needed; the returned step stayed on DeepSeek.
+        let notices = switch_notices(&app);
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        let coder_models: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, turns)| !turns[0].text.contains("Report from"))
+            .filter(|(_, _, turns)| turns[0].text.contains("do work"))
+            .map(|(_, model, _)| model.clone())
+            .collect();
+        assert!(coder_models.len() >= 2, "{coder_models:?}");
+        assert_eq!(coder_models[0], "claude-sonnet-5-6");
+        assert!(
+            coder_models[1..].iter().all(|model| model == "deepseek-v4.1-flash"),
+            "{coder_models:?}"
+        );
+    }
+
+    #[test]
+    fn background_agents_default_by_main_provider() {
+        for (main, expected) in [
+            (ProviderId::Claude, "claude-sonnet-5-6"),
+            (ProviderId::OpencodeGo, "deepseek-v4.1-flash"),
+            (ProviderId::Antigravity, "gemini-helium"),
+        ] {
+            let (mut app, _) = app(|_, _| Ok("ok".into()));
+            app.provider = main;
+            app.model = catalog::default_model(main).id;
+            let seen = record(&mut app);
+            create(&mut app, &[("one", &["coder"], None)]);
+            assert_eq!(app.board.tasks[0].steps[0].model().unwrap().id, expected);
+            run_until(&mut app, settled);
+            let requests = seen.lock().unwrap();
+            let agents = agent_requests(&requests);
+            assert_eq!(agents.len(), 1, "{agents:#?}");
+            assert_eq!((agents[0].provider, agents[0].model.as_str()), (main, expected));
+            assert_eq!((app.provider, app.model), (main, catalog::default_model(main).id));
+        }
+    }
+
+    #[test]
+    fn the_model_deletes_ended_tasks_and_hears_about_each_number() {
+        for provider in ProviderId::ALL {
+            let (mut app, asked) = app(|who, message| {
+                if message.contains("do slow") {
+                    thread::sleep(Duration::from_secs(1));
+                }
+                Ok(match who {
+                    "dani" if message.contains("clean up") => {
+                        canonical_block("delete_task", &json!({"tasks": [3, 1, 2, 9, 1]}))
+                    }
+                    _ => "ok".to_string(),
+                })
+            });
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            create(&mut app, &[("a", &["general"], None), ("b", &["general"], None)]);
+            run_until(&mut app, settled);
+            create(&mut app, &[("slow", &["general"], None)]);
+            app.send_prompt("clean up".into(), Vec::new(), timestamp());
+            run_until(&mut app, |app| app.messages.iter().any(|message| message.role == Role::Tool));
+            let result = &app.messages.iter().find(|message| message.role == Role::Tool).unwrap().text;
+            assert_eq!(
+                result,
+                "Task 1 deleted.\nTask 2 deleted.\nTask 3 not deleted: it has not ended; stop it \
+                 first.\nTask 9 not deleted: there is no such task."
+            );
+            assert!(app.board.list().starts_with("3. slow") && !app.board.list().contains('\n'));
+            run_until(&mut app, settled);
+            position(&asked, "dani", "Task 1 deleted.");
+
+            // Numbers are not used again, even with nothing left.
+            assert_eq!(app.board.delete(&[3], &app.chat.cwd)(), "Task 3 deleted.");
+            assert_eq!(app.board.list(), "No tasks.");
+            assert!(create(&mut app, &[("new", &["general"], None)]).contains("task 4: new"));
+            let refused = app.board.delete(&[4], &app.chat.cwd)();
+            assert!(refused.starts_with("Error: no task was deleted."), "{refused}");
+            assert!(app.board.task(4).is_some());
+        }
+    }
+
+    #[test]
+    fn explicit_models_win_and_defaults_are_fixed_at_creation() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let seen = record(&mut app);
+        create(
+            &mut app,
+            &[("default", &["general"], None), ("explicit", &["general@glm-5.4"], None)],
+        );
+        // Change the main chat before any task has started.
+        app.provider = ProviderId::Antigravity;
+        app.model = catalog::default_model(ProviderId::Antigravity).id;
+        let spawned = app.board.handle(
+            &ToolCall::SpawnAgent {
+                agent: "general".into(),
+                title: "spawned".into(),
+                prompt: "hi".into(),
+                model: Some("gemini-4-carbon".into()),
+            },
+            &app.chat,
+        );
+        assert!(spawned.starts_with("Started"), "{spawned}");
+        run_until(&mut app, settled);
+        let requests = seen.lock().unwrap();
+        let agents = agent_requests(&requests);
+        let default = find_request(&agents, "Task: default");
+        assert_eq!(
+            (default.provider, default.model.as_str()),
+            (ProviderId::Claude, "claude-sonnet-5-6")
+        );
+        let explicit = find_request(&agents, "Task: explicit");
+        assert_eq!(
+            (explicit.provider, explicit.model.as_str()),
+            (ProviderId::OpencodeGo, "glm-5.4")
+        );
+        let spawned = find_request(&agents, "Task: spawned");
+        assert_eq!(
+            (spawned.provider, spawned.model.as_str()),
+            (ProviderId::Antigravity, "gemini-4-carbon")
+        );
+        assert_eq!((app.provider, app.model), (ProviderId::Antigravity, "gemini-4-neon"));
+    }
+
+    #[test]
+    fn a_switch_before_the_step_starts_is_used_when_it_starts() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let seen = record(&mut app);
+        create(&mut app, &[("one", &["general"], None)]);
+        let result = app.board.handle(
+            &ToolCall::SetTaskModel {
+                task: 1,
+                agent: Some("general".into()),
+                model: "antigravity/gemini-helium".into(),
+            },
+            &app.chat,
+        );
+        assert!(result.contains("when its step starts") && result.contains("gemini-helium"), "{result}");
+        assert_eq!(app.board.tasks[0].steps[0].model().unwrap().id, "gemini-helium");
+        assert_eq!(app.board.tasks[0].steps[0].worker, "general@gemini-helium");
+        run_until(&mut app, settled);
+        let requests = seen.lock().unwrap();
+        let agents = agent_requests(&requests);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(
+            (agents[0].provider, agents[0].model.as_str()),
+            (ProviderId::Antigravity, "gemini-helium")
+        );
+    }
+
+    #[test]
+    fn task_fails_when_no_model_in_the_chain_is_available() {
+        let (mut app, requests) = model_app(|_| panic!("no model should be called"));
+        app.board.ready = |_| false;
+        // With a default model fixed at creation and no fallback signed in,
+        // creating the task is already refused.
+        let refused = create(&mut app, &[("work", &["coder"], None)]);
+        assert!(refused.contains("not signed in"), "{refused}");
+        assert!(app.board.tasks.is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn set_task_model_does_not_interrupt_a_streaming_call() {
+        let (mut app, _) = app(|who, _| {
+            if who.starts_with("general") {
+                thread::sleep(Duration::from_millis(120));
+            }
+            Ok("ok".to_string())
+        });
+        app.provider = ProviderId::OpencodeGo;
+        app.model = catalog::default_model(ProviderId::OpencodeGo).id;
+        let seen = record(&mut app);
+        create(&mut app, &[("one", &["general"], None)]);
+        run_until(&mut app, |app| {
+            app.board.tasks[0].steps[0]
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.streaming)
+        });
+        let result = app.board.handle(
+            &ToolCall::SetTaskModel {
+                task: 1,
+                agent: None,
+                model: "claude/opus".into(),
+            },
+            &app.chat,
+        );
+        assert!(result.contains("LLM call") && result.contains("takes effect"), "{result}");
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.model().unwrap().id, "deepseek-v4.1-flash");
+        assert_eq!(step.chat.as_ref().unwrap().model, "deepseek-v4.1-flash");
+        run_until(&mut app, settled);
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.model().unwrap().id, "claude-opus-5-6");
+        assert_eq!(step.chat.as_ref().unwrap().provider, ProviderId::Claude);
+        let requests = seen.lock().unwrap();
+        let agents = agent_requests(&requests);
+        assert_eq!(agents.len(), 1, "the call was interrupted or restarted: {agents:#?}");
+        assert_eq!(
+            (agents[0].provider, agents[0].model.as_str()),
+            (ProviderId::OpencodeGo, "deepseek-v4.1-flash")
+        );
+    }
+
+    #[test]
+    fn switching_between_tool_calls_keeps_every_call_paired_with_its_result() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "general" if message.starts_with("Tool result") => "done".to_string(),
+                "general" => [
+                    canonical_block("bash", &json!({"command": "sleep 0.2"})),
+                    canonical_block("bash", &json!({"command": "echo two"})),
+                ]
+                .join("\n"),
+                _ => "ok".to_string(),
+            })
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let seen = record(&mut app);
+        create(&mut app, &[("one", &["general"], None)]);
+        run_until(&mut app, |app| {
+            app.board.tasks[0].steps[0]
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.running_tool.is_some())
+        });
+        let result = app.board.handle(
+            &ToolCall::SetTaskModel {
+                task: 1,
+                agent: None,
+                model: "opencode-go/deepseek-v4.1-flash".into(),
+            },
+            &app.chat,
+        );
+        assert!(result.contains("tool call") && result.contains("takes effect"), "{result}");
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.model().unwrap().id, "claude-sonnet-5-6");
+        assert_eq!(step.worker, "general@deepseek-v4.1-flash");
+        run_until(&mut app, settled);
+
+        let requests = seen.lock().unwrap();
+        let agents = agent_requests(&requests);
+        assert_eq!(agents.len(), 2, "{agents:#?}");
+        assert_eq!(
+            (agents[0].provider, agents[0].model.as_str()),
+            (ProviderId::Claude, "claude-sonnet-5-6")
+        );
+        assert_eq!(
+            (agents[1].provider, agents[1].model.as_str()),
+            (ProviderId::OpencodeGo, "deepseek-v4.1-flash")
+        );
+        let assistant = agents[1].messages.iter().find(|turn| turn.native.is_some()).unwrap();
+        let ids: Vec<String> = assistant
+            .native
+            .as_ref()
+            .unwrap()
+            .calls
+            .iter()
+            .map(|call| call.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let results: Vec<&crate::llm::ChatTurn> =
+            agents[1].messages.iter().filter(|turn| turn.tool_call_id.is_some()).collect();
+        assert_eq!(results.len(), 2);
+        let result_ids: Vec<String> =
+            results.iter().map(|turn| turn.tool_call_id.clone().unwrap()).collect();
+        assert_eq!(result_ids, ids);
+        assert!(results[1].text.contains("two"), "{:?}", results[1].text);
+    }
+
+    #[test]
+    fn a_switch_takes_effect_when_an_ended_step_returns() {
+        let (mut app, _) = app(|who, message| {
+            if who.starts_with("coder") {
+                return Ok(if message.contains("fix it") { "fixed" } else { "wrote" }.to_string());
+            }
+            if who.starts_with("reviewer") {
+                if message.contains("do one") {
+                    thread::sleep(Duration::from_millis(120));
+                    return Ok("fix it\nVERDICT: CHANGES".to_string());
+                }
+                return Ok("VERDICT: APPROVE".to_string());
+            }
+            Ok("ok".to_string())
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let seen = record(&mut app);
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, |app| {
+            let task = &app.board.tasks[0];
+            task.state == State::Running && task.current == 1 && task.steps[0].chat.is_some()
+        });
+        let result = app.board.handle(
+            &ToolCall::SetTaskModel {
+                task: 1,
+                agent: Some("coder".into()),
+                model: "antigravity/gemini-helium".into(),
+            },
+            &app.chat,
+        );
+        assert!(result.contains("returns to it") && result.contains("gemini-helium"), "{result}");
+        assert_eq!(app.board.tasks[0].steps[0].model().unwrap().id, "gemini-helium");
+        run_until(&mut app, settled);
+        assert_eq!(app.board.count(State::Done), 1);
+
+        let requests = seen.lock().unwrap();
+        let coders: Vec<&ChatRequest> = requests
+            .iter()
+            .filter(|request| request.tools.is_some() && request.system.starts_with("You are coder"))
+            .collect();
+        assert_eq!(coders.len(), 2, "{coders:#?}");
+        assert_eq!(
+            (coders[0].provider, coders[0].model.as_str()),
+            (ProviderId::Claude, "claude-sonnet-5-6")
+        );
+        assert_eq!(
+            (coders[1].provider, coders[1].model.as_str()),
+            (ProviderId::Antigravity, "gemini-helium")
+        );
+        assert!(coders[1].messages.iter().any(|turn| turn.text.contains("wrote")));
+        assert!(coders[1].messages.iter().any(|turn| turn.text.contains("fix it")));
+    }
+
+    #[test]
+    fn switching_keeps_worker_names_matching_and_scheduling() {
+        let (mut app, _) = app(|who, _| {
+            if who.starts_with("coder") {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok("ok".into())
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(
+            &mut app,
+            &[
+                ("one", &["coder#2"], None),
+                ("two", &["coder#2"], None),
+                ("pipeline", &["coder#7", "coder#8"], None),
+            ],
+        );
+        let result = app.board.handle(
+            &ToolCall::SetTaskModel {
+                task: 1,
+                agent: Some("coder#2".into()),
+                model: "opencode/deepseek".into(),
+            },
+            &app.chat,
+        );
+        assert!(result.contains("coder#2") && result.contains("deepseek-v4.1-flash"), "{result}");
+        assert_eq!(app.board.tasks[0].steps[0].worker, "coder@deepseek-v4.1-flash#2");
+        assert_eq!(app.board.tasks[0].steps[0].label(), "coder#2");
+        let other = app.board.handle(
+            &ToolCall::SetTaskModel {
+                task: 3,
+                agent: Some("coder#8".into()),
+                model: "antigravity/gemini-helium".into(),
+            },
+            &app.chat,
+        );
+        assert!(other.contains("coder#8") && !other.starts_with("Error:"), "{other}");
+        let task = &app.board.tasks[2];
+        assert_eq!(task.find_step("coder#8"), Some(1));
+        assert_eq!(task.find_step("coder#7"), Some(0));
+
+        // The original and model-carrying names still address the step.
+        for name in ["coder#2", "coder@claude-sonnet-5-6#2", "coder@deepseek-v4.1-flash#2"] {
+            let sent = app
+                .board
+                .handle(
+                    &ToolCall::MessageAgent {
+                        task: 1,
+                        agent: Some(name.into()),
+                        message: "go on".into(),
+                    },
+                    &app.chat,
+                )
+;
+            assert!(sent.contains("gets the message"), "{name}: {sent}");
+        }
+
+        let mut together = false;
+        for _ in 0..5000 {
+            turn(&mut app);
+            together |= app.board.tasks[0].state == State::Running
+                && app.board.tasks[1].state == State::Running;
+            if settled(&app) {
+                break;
+            }
+        }
+        assert!(!together, "two coder#2 workers ran at once after a model switch");
+        assert_eq!(app.board.count(State::Done), 3);
+    }
+
+    #[test]
+    fn set_task_model_reports_bad_input_without_changing_the_task() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["coder"], None)]);
+        let call = |task, agent: Option<&str>, model: &str| ToolCall::SetTaskModel {
+            task,
+            agent: agent.map(str::to_string),
+            model: model.into(),
+        };
+        let err = |app: &mut App, call: ToolCall| app.board.handle(&call, &app.chat);
+        assert!(err(&mut app, call(9, None, "claude/opus")).contains("no task 9"));
+        assert!(err(&mut app, call(1, Some("painter"), "claude/opus")).contains("has no agent"));
+        assert!(err(&mut app, call(1, None, "nope")).contains("no model"));
+        app.board.ready = |provider| provider != ProviderId::Antigravity;
+        assert!(err(&mut app, call(1, None, "antigravity/gemini-helium")).contains("not signed in"));
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.model().unwrap().id, "claude-sonnet-5-6");
+        assert_eq!(step.worker, "coder");
+    }
+
+    #[test]
+    fn a_task_stays_while_another_has_yet_to_build_on_it() {
+        let dir = crate::workspace::tests::repo("delete");
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.contains("do first") => {
+                    canonical_block("write_file", &json!({"path": "new.txt", "content": "from first"}))
+                }
+                "coder" if message.contains("do second") => {
+                    canonical_block("bash", &json!({"command": "cat new.txt"}))
+                }
+                _ => "ok".to_string(),
+            })
+        });
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        create(&mut app, &[("first", &["coder"], None), ("second", &["coder"], Some("first"))]);
+        // Hold the second one back until the first has ended.
+        app.board.stop(2).unwrap();
+        run_until(&mut app, settled);
+        let refused = app.board.delete(&[1], &app.chat.cwd)();
+        assert!(refused.contains("Task 1 not deleted: task 2 builds on it"), "{refused}");
+
+        app.board.message(2, None, "go on").unwrap();
+        run_until(&mut app, settled);
+        position(&asked, "coder", "from first");
+
+        // Once it has a branch of its own, the first can go. Its branch stays.
+        let trees = dir.join("trees/project/feat");
+        let done = app.board.delete(&[1], &app.chat.cwd)();
+        assert_eq!(done, "Task 1 deleted. Branch feat/first is kept.");
+        assert!(!trees.join("first").exists() && trees.join("second").exists());
+        assert!(workspace::create(&app.cwd, &app.board.home, "again", Some("feat/first")).is_ok());
+
+        // Uncommitted work keeps its worktree, and the result says where.
+        let second = trees.join("second");
+        std::fs::write(second.join("draft.txt"), "draft").unwrap();
+        let kept = app.board.delete(&[2], &app.chat.cwd)();
+        assert!(kept.contains(&second.display().to_string()) && kept.contains("uncommitted"), "{kept}");
+        assert!(second.join("draft.txt").exists() && app.board.tasks.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_and_the_stopped_one_that_waits_for_it_go_together() {
+        let (mut app, _) = app(|_, _| Ok("ok".to_string()));
+        create(&mut app, &[("base", &["general"], None), ("top", &["general"], Some("base"))]);
+        app.board.stop(1).unwrap();
+        assert!(app.board.delete(&[1], &app.chat.cwd)().contains("task 2 builds on it"));
+        app.board.stop(2).unwrap();
+        let done = app.board.delete(&[1, 2], &app.chat.cwd)();
+        assert_eq!(done, "Task 1 deleted.\nTask 2 deleted.");
+    }
+
+    fn gh_pr_create(number: u32) -> String {
+        canonical_block(
+            "bash",
+            &json!({"command": format!("gh() {{ echo https://github.com/acme/dani/pull/{number}; }}; gh pr create --fill")}),
+        )
+    }
+
+    #[test]
+    fn pull_request_numbers_come_only_from_github_pr_urls() {
+        assert_eq!(pr_number("https://github.com/acme/dani/pull/6"), Some(6));
+        assert_eq!(
+            pr_number("Creating pull request for feat/x into main in acme/dani\n\nhttps://github.com/acme/dani/pull/6\n"),
+            Some(6)
+        );
+        assert_eq!(pr_number("github.com/acme/dani/pull/12/files"), Some(12));
+        assert_eq!(pr_number("https://www.github.com/acme/dani/pull/7#discussion"), Some(7));
+        assert_eq!(
+            pr_number("old https://github.com/acme/dani/pull/2 then https://github.com/acme/dani/pull/9"),
+            Some(9)
+        );
+        for text in [
+            "fixed #6",
+            "closes https://github.com/acme/dani/issues/6",
+            "commit https://github.com/acme/dani/commit/6",
+            "https://github.com/acme/dani/pull/not-a-number",
+            "https://notgithub.com/acme/dani/pull/6",
+            "https://github.com.evil/acme/dani/pull/6",
+            "diff --git a/x.rs b/x.rs\n+#6",
+        ] {
+            assert_eq!(pr_number(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_keeps_the_pr_number_it_opened_through_later_steps() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => gh_pr_create(6),
+                "coder" => "done".to_string(),
+                "reviewer" => {
+                    thread::sleep(Duration::from_millis(20));
+                    "VERDICT: APPROVE".to_string()
+                }
+                _ => "ok".to_string(),
+            })
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, |app| {
+            let task = &app.board.tasks[0];
+            task.state == State::Running && task.current == 1
+        });
+        assert_eq!(app.board.tasks[0].pr, Some(6));
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(6));
+    }
+
+    #[test]
+    fn prose_and_issue_numbers_are_not_pr_numbers() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who == "coder" {
+                "Fixes #6; see https://github.com/acme/dani/issues/6"
+            } else {
+                "VERDICT: APPROVE"
+            }
+            .to_string())
+        });
+        create(&mut app, &[("two", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].pr, None);
+    }
+
+    #[test]
+    fn a_pr_url_in_the_prompt_is_not_a_pull_request() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who == "coder" { "no changes" } else { "VERDICT: APPROVE" }.to_string())
+        });
+        create(&mut app, &[("follow https://github.com/acme/dani/pull/5", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, None);
+    }
+
+    #[test]
+    fn a_pr_url_in_a_written_file_is_not_a_pull_request() {
+        let dir = crate::workspace::tests::repo("prnotes");
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => canonical_block(
+                    "write_file",
+                    &json!({"path": "NOTES.md", "content": "https://github.com/acme/dani/pull/42\n"}),
+                ),
+                "coder" => "wrote notes".to_string(),
+                "reviewer" => "VERDICT: APPROVE".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        create(&mut app, &[("notes", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arbitrary_tool_output_does_not_replace_an_opened_pr() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => gh_pr_create(6),
+                "coder" if message.contains("pull/6") => {
+                    canonical_block("bash", &json!({"command": "echo https://github.com/acme/dani/pull/5"}))
+                }
+                "coder" if message.contains("pull/5") => "done".to_string(),
+                "coder" => "done".to_string(),
+                "reviewer" => "VERDICT: APPROVE".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        create(&mut app, &[("follow https://github.com/other/repo/pull/1", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(6));
+    }
+
+    #[test]
+    fn later_steps_do_not_replace_an_opened_pr() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => gh_pr_create(6),
+                "coder" => "Opened https://github.com/acme/dani/pull/6".to_string(),
+                "reviewer" if message.starts_with("Task:") => {
+                    canonical_block("bash", &json!({"command": "echo https://github.com/acme/dani/pull/42"}))
+                }
+                "reviewer" => "Saw https://github.com/acme/dani/pull/43\n\nVERDICT: APPROVE".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(6));
+    }
+
+    #[test]
+    fn a_step_report_with_a_pr_url_is_recorded() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who == "coder" {
+                "Opened https://github.com/acme/dani/pull/8"
+            } else {
+                "VERDICT: APPROVE"
+            }
+            .to_string())
+        });
+        create(&mut app, &[("report", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].pr, Some(8));
+    }
+
+    #[test]
+    fn ordinary_tool_urls_and_view_commands_are_not_pr_creation() {
+        let (mut app, _) = app(|who, message| {
+            Ok(if who == "coder" {
+                if message.starts_with("Task:") {
+                    canonical_block(
+                        "bash",
+                        &json!({"command": "echo gh pr create https://github.com/acme/dani/pull/9"}),
+                    )
+                } else {
+                    "echoed".to_string()
+                }
+            } else {
+                "VERDICT: APPROVE".to_string()
+            })
+        });
+        create(&mut app, &[("quiet", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, None);
     }
 
     /// Three tasks: one done, one being reviewed, one the coder works on.

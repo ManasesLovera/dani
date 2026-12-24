@@ -6,7 +6,9 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 
-use crate::app::{App, COMMANDS, CommandPalette, Picker, Role, Screen, ThemePicker};
+use crate::app::{
+    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Screen, SlashCommand, ThemePicker,
+};
 use crate::catalog::{self, ProviderId};
 use crate::claude_view;
 use crate::logo;
@@ -22,6 +24,10 @@ const LOGO_BG: Color = Color::Rgb(7, 4, 14);
 /// display width of the real glyph so cached line wrapping stays valid.
 pub(crate) const SPINNER_MARKER: &str = "\u{e0b0}";
 pub(crate) const BLINK_MARKER: &str = "\u{e0b1}";
+/// Most rows the slash command list takes.
+const SLASH_ROWS: u16 = 8;
+/// Columns before a command name in the slash list, which hold the marker.
+const SLASH_INDENT: usize = 4;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -203,6 +209,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(Paragraph::new(attached), attach_row);
 
     app.input_area = input_row;
+    app.prompt_top = top_rule.y;
     let fresh = !app.messages.iter().any(|message| message.role == Role::User);
     let placeholder = if fresh { "Try \"fix typecheck errors\"" } else { "" };
     draw_input(frame, app, theme, placeholder, input_row);
@@ -281,6 +288,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     }
 
     app.input_area = inner_chunks[2];
+    app.prompt_top = panel.y;
     draw_input(frame, app, theme, "\"fix typecheck errors\"", inner_chunks[2]);
 
     let model = model_short(app);
@@ -379,6 +387,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     }
 
     app.input_area = input_row;
+    app.prompt_top = attach_row.y;
     draw_input(frame, app, theme, "\"Ask anything\"", input_row);
 
     frame.render_widget(
@@ -1029,6 +1038,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
             }
             Role::Tool => tool_result_lines(&mut lines, &message.text, theme, width),
             Role::Notice => lines.push(notice_line(&message.text, theme)),
+            Role::Shell => shell_lines(&mut lines, message, theme, width),
             Role::System => {
                 for text_line in message.text.lines() {
                     lines.push(Line::from(Span::styled(
@@ -1072,6 +1082,33 @@ pub fn notice_line(text: &str, theme: Theme) -> Line<'static> {
         Span::styled("● ", Style::default().fg(color)),
         Span::styled(text.to_string(), Style::default().fg(theme.fg)),
     ])
+}
+
+/// A `!` command with all of its output, as the user asked to see it.
+pub fn shell_lines(
+    lines: &mut Vec<Line<'static>>,
+    message: &crate::app::ChatMessage,
+    theme: Theme,
+    width: u16,
+) {
+    for (index, line) in message.shell_command().lines().enumerate() {
+        let prefix = if index == 0 { "! " } else { "  " };
+        lines.push(user_message_line(prefix, line, index == 0, width, theme));
+    }
+    let (output, first) = match message.text.strip_prefix("exit 0\n") {
+        Some(output) => (output, theme.muted),
+        None if message.text.is_empty() => ("running…", theme.muted),
+        // The exit status of a failed command stands out.
+        None => (message.text.as_str(), theme.warn),
+    };
+    for (index, line) in output.lines().enumerate() {
+        let (prefix, color) = if index == 0 { ("  ⎿ ", first) } else { ("    ", theme.muted) };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(theme.muted)),
+            // Tabs are not drawn, which would glue columns together.
+            Span::styled(line.replace('\t', "    "), Style::default().fg(color)),
+        ]));
+    }
 }
 
 /// A tool call that is still streaming (or malformed): never show the raw
@@ -2093,56 +2130,70 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
     }
 
     let screen = frame.area();
-    let height = (matches.len().min(8) as u16 + 2).min(app.input_area.y.max(3));
-    let width = screen.width.min(72);
-    let area = Rect::new(
-        app.input_area.x,
-        app.input_area.y.saturating_sub(height),
-        width.min(screen.width.saturating_sub(app.input_area.x)),
-        height,
-    );
+    let width = screen.width as usize;
+    let max_rows = app.prompt_top.min(SLASH_ROWS) as usize;
+    let selected = app.slash_selected.min(matches.len() - 1);
+    let items: Vec<Vec<Line>> = matches
+        .iter()
+        .enumerate()
+        .map(|(index, command)| slash_item(command, index == selected, width, theme))
+        .collect();
+
+    // Whole commands only, scrolled just far enough to reach the selected one.
+    let mut start = 0;
+    let mut rows: usize = items[..=selected].iter().map(Vec::len).sum();
+    while rows > max_rows && start < selected {
+        rows -= items[start].len();
+        start += 1;
+    }
+    let mut end = selected + 1;
+    while end < items.len() && rows + items[end].len() <= max_rows {
+        rows += items[end].len();
+        end += 1;
+    }
+    let height = rows.min(max_rows) as u16;
+    let area = Rect::new(screen.x, app.prompt_top - height, screen.width, height);
     frame.render_widget(Clear, area);
     app.overlay.set(area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.panel));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let lines: Vec<Line> = items.into_iter().take(end).skip(start).flatten().collect();
+    frame.render_widget(Paragraph::new(lines).style(Style::default().bg(theme.bg)), area);
+}
 
-    let selected = app.slash_selected.min(matches.len() - 1);
-    let items: Vec<ListItem> = matches
+/// One command of the slash list: its name, and its description in a second
+/// column of up to two rows. Too narrow a screen leaves only the name.
+fn slash_item(
+    command: &SlashCommand,
+    selected: bool,
+    width: usize,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let longest = SLASH_COMMANDS.iter().map(|c| c.name.len()).max().unwrap_or(0);
+    let column = (width * 2 / 5).max(SLASH_INDENT + longest + 2);
+    let room = width.saturating_sub(column + 1);
+    let described = room >= 12;
+
+    let name_room = if described { column - 2 } else { width }.saturating_sub(SLASH_INDENT);
+    let label = match command.arg {
+        Some(arg) if command.name.len() + 1 + arg.len() <= name_room => {
+            format!("{} {arg}", command.name)
+        }
+        _ => command.name.to_string(),
+    };
+    let marker = if selected { "  ❯ " } else { "    " };
+    let style = Style::default().fg(if selected { theme.accent2 } else { theme.muted });
+    let name = format!("{marker}{label}");
+    if !described {
+        return vec![Line::styled(name, style)];
+    }
+    claude_view::wrap(command.description, room, room, 2)
         .iter()
         .enumerate()
-        .map(|(index, command)| {
-            let (name_color, desc_color) = if index == selected {
-                (theme.accent, theme.accent)
-            } else {
-                (theme.fg, theme.muted)
-            };
-            let label = match command.arg {
-                Some(arg) => format!("{} {arg}", command.name),
-                None => command.name.to_string(),
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{label:<22}"), Style::default().fg(name_color)),
-                Span::styled(command.description, Style::default().fg(desc_color)),
-            ]))
+        .map(|(row, text)| {
+            let left = if row == 0 { name.as_str() } else { "" };
+            Line::styled(format!("{left:<column$}{}", text.trim()), style)
         })
-        .collect();
-
-    let list = List::new(items)
-        .highlight_style(
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("> ");
-    let mut state = ListState::default();
-    state.select(Some(selected));
-    frame.render_stateful_widget(list, inner, &mut state);
+        .collect()
 }
 
 #[cfg(test)]
@@ -2311,6 +2362,94 @@ mod layout_tests {
         }
     }
 
+    fn slash_screen(app: &mut App, width: u16, height: u16) -> (Vec<String>, ratatui::buffer::Buffer) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let rows = (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .map(|row| row.trim_end().to_string())
+            .collect();
+        (rows, buffer)
+    }
+
+    #[test]
+    fn slash_list_is_two_plain_columns_above_the_prompt() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.input = "/mod".into();
+            app.slash_selected = 1;
+            let theme = theme::active(provider, app.theme_choice);
+            let (rows, buffer) = slash_screen(&mut app, 100, 20);
+            let top = app.prompt_top;
+            assert_eq!(app.overlay.get(), Rect::new(0, top - 2, 100, 2), "{provider:?}");
+            let row = |name: &str, text: &str| format!("{name:<40}{text}");
+            assert_eq!(
+                rows[top as usize - 2..top as usize],
+                [
+                    row("    /model [name]", "Choose a model for the current provider"),
+                    row("  ❯ /mode", "Change the provider agent mode"),
+                ]
+            );
+            for (y, color) in [(top - 2, theme.muted), (top - 1, theme.accent2)] {
+                for x in [4, 40] {
+                    assert_eq!((buffer[(x, y)].fg, buffer[(x, y)].bg), (color, theme.bg));
+                }
+            }
+            assert_eq!(buffer[(2, top - 1)].fg, theme.accent2);
+            if provider == ProviderId::Claude {
+                assert!(rows[top as usize].starts_with("───"), "{rows:#?}");
+                assert!(rows[top as usize + 1].starts_with("❯ /mod"), "{rows:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn slash_descriptions_wrap_to_two_rows_and_end_with_an_ellipsis() {
+        let theme = theme::claude_theme(1);
+        let item = |description, width| -> Vec<String> {
+            let command = SlashCommand { name: "/review", arg: Some("[pr]"), description };
+            slash_item(&command, false, width, theme).iter().map(Line::to_string).collect()
+        };
+        assert_eq!(item("Short", 50), [format!("{:<20}Short", "    /review [pr]")]);
+
+        let long = item("Review the current diff for bugs and then clean up whatever is left", 50);
+        assert_eq!(long.len(), 2);
+        assert!(long[1].starts_with(&" ".repeat(20)) && long[1].ends_with('…'), "{long:?}");
+        assert!(long.iter().all(|row| row.chars().count() < 50), "{long:?}");
+
+        // No room for the argument, then none for the description either.
+        assert_eq!(item("Short", 34), [format!("{:<15}Short", "    /review")]);
+        assert_eq!(item("Short", 20), ["    /review [pr]"]);
+    }
+
+    #[test]
+    fn slash_list_keeps_the_selected_command_whole_while_scrolling() {
+        for provider in ProviderId::ALL {
+            for (width, height) in [(100, 20), (40, 20), (40, 10), (20, 12), (8, 8)] {
+                let mut app = chat(provider, "hi");
+                app.input = "/".into();
+                let theme = theme::active(provider, app.theme_choice);
+                for command in &SLASH_COMMANDS {
+                    let (_, buffer) = slash_screen(&mut app, width, height);
+                    let area = app.overlay.get();
+                    assert_eq!(area.bottom(), app.prompt_top);
+                    assert!(area.height <= SLASH_ROWS);
+                    let lit: Vec<String> = (area.y..area.bottom())
+                        .filter(|&y| buffer[(4, y)].fg == theme.accent2)
+                        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+                        .collect();
+                    let item = slash_item(command, true, width as usize, theme);
+                    let name: String = command.name.chars().take(width as usize - 4).collect();
+                    assert!(lit[0].starts_with(&format!("  ❯ {name}")), "{lit:?}");
+                    assert_eq!(lit.len(), item.len().min(area.height as usize), "{lit:?}");
+                    app.handle_input(InputEvent::Key(crossterm::event::KeyCode::Down.into()));
+                }
+                assert_eq!(app.slash_selected, 0);
+            }
+        }
+    }
+
     #[test]
     fn newest_prompt_and_queue_are_visible_in_every_layout() {
         for provider in ProviderId::ALL {
@@ -2476,6 +2615,32 @@ mod layout_tests {
 
         let rows = screen(&mut app);
         assert!(rows.iter().any(|row| row.contains("tokens)")), "{rows:#?}");
+    }
+
+    #[test]
+    fn shell_commands_and_their_output_are_visible_in_every_layout() {
+        for provider in ProviderId::ALL {
+            let mut app = App::new();
+            app.screen = Screen::Chat;
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            app.messages.clear();
+            app.run_shell("true");
+            app.chat.stop();
+            let shows = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+
+            let rows = screen(&mut app);
+            assert!(shows(&rows, "! true") && shows(&rows, "running…"), "{rows:#?}");
+
+            app.messages[0].text = "exit 0\none\ntwo\nthree\nfour".into();
+            let rows = screen(&mut app);
+            assert!(shows(&rows, "⎿ one") && shows(&rows, "four"), "{rows:#?}");
+            assert!(!shows(&rows, "exit 0"), "{rows:#?}");
+
+            app.messages[0].text = "exit 2\nbad".into();
+            let rows = screen(&mut app);
+            assert!(shows(&rows, "⎿ exit 2") && shows(&rows, "bad"), "{rows:#?}");
+        }
     }
 
     #[test]

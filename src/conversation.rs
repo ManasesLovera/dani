@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use crate::agents::AgentRole;
 use crate::app::{ChatMessage, ClaudeSession, ParsedEntry, Role, timestamp};
-use crate::catalog::ProviderId;
+use crate::catalog::{ModelInfo, ProviderId};
 use crate::images::ImageAttachment;
 use crate::llm::{
     self, AgyResume, AgySession, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall,
@@ -22,7 +22,7 @@ use crate::question;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 14] = [
+const TOOL_DOCS: [(&str, &str); 16] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -32,11 +32,13 @@ const TOOL_DOCS: [(&str, &str); 14] = [
     ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
     ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
-    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; you get a notice when it ends"),
-    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
-    ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string} send a message about a task; one that has ended starts again with it"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; you get a notice when it ends"),
+    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
+    ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
+    ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
     ("list_tasks", "{} show every task and its status"),
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
+    ("delete_task", "{\"tasks\": [number]} delete tasks that have ended from the task list, all in one call; only when the user asks for tasks to be deleted; stop a queued or running task first; branches, commits and uncommitted changes are kept, clean worktrees are removed"),
 ];
 
 /// Default git workflow sent to every chat and agent. A project's `AGENTS.md`
@@ -81,6 +83,8 @@ pub struct Conversation {
     pub running_tool: Option<ToolCall>,
     pub tool_rx: Option<Receiver<String>>,
     tool_cancel: Option<Arc<AtomicBool>>,
+    /// The result and cancel flag of the user's running `!` command.
+    pub shell: Option<(Receiver<String>, Arc<AtomicBool>)>,
     pub context_used_pct: Option<f32>,
     pub context_tokens: Option<u64>,
     /// USD spent in this session, accumulated across turns.
@@ -97,6 +101,8 @@ pub struct Conversation {
     antigravity_inflight: bool,
     /// The error that ended the latest request, if one did.
     pub failure: Option<String>,
+    /// The parsed kind of `failure`, when the provider knew it.
+    pub failure_kind: Option<llm::ErrorKind>,
     pub backend: Backend,
     /// Parsed tool-call replies per message, so frames do not re-parse them.
     /// Kept per chat: entries of different chats can look the same.
@@ -111,6 +117,8 @@ pub struct Conversation {
     pub mode_override: Option<&'static str>,
     /// A call that waits for the task board.
     pub board_call: Option<ToolCall>,
+    /// The model to switch to once the call in progress finishes.
+    pending_model: Option<&'static ModelInfo>,
 }
 
 impl Conversation {
@@ -137,6 +145,7 @@ impl Conversation {
             running_tool: None,
             tool_rx: None,
             tool_cancel: None,
+            shell: None,
             context_used_pct: None,
             context_tokens: None,
             session_cost_usd: 0.0,
@@ -149,6 +158,7 @@ impl Conversation {
             claude_inflight: false,
             antigravity_inflight: false,
             failure: None,
+            failure_kind: None,
             backend: Arc::new(llm::run),
             parsed_cache: RefCell::new(Vec::new()),
             foreign_calls: 0,
@@ -156,12 +166,16 @@ impl Conversation {
             agent_catalog: String::new(),
             mode_override: None,
             board_call: None,
+            pending_model: None,
         }
     }
 
     /// Ends whatever is running, including its processes, and drops its result.
     pub fn stop(&mut self) {
         for cancel in [self.stream_cancel.take(), self.tool_cancel.take()].into_iter().flatten() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some((_, cancel)) = self.shell.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         self.stream_rx = None;
@@ -262,7 +276,9 @@ impl Conversation {
     }
 
     pub fn send_request(&mut self) {
+        self.apply_pending_model();
         self.failure = None;
+        self.failure_kind = None;
         let messages = self.chat_history();
         let system = self.system_prompt();
         let claude = if self.provider == ProviderId::Claude {
@@ -352,9 +368,72 @@ impl Conversation {
         thread::spawn(move || backend(request, tx, worker_cancel));
     }
 
-    /// True while a response is streaming or a tool is executing.
+    /// Switches the model mid-conversation, keeping the full history in a
+    /// form every provider can read. Provider session state is dropped so the
+    /// next provider starts from the complete turn list.
+    pub fn reset_model(&mut self, provider: ProviderId, model: &'static str) {
+        self.pending_model = None;
+        if self.provider == provider && self.model == model {
+            return;
+        }
+        self.provider = provider;
+        self.model = model;
+        self.claude_session = None;
+        self.claude_inflight = false;
+        self.opencode_session = new_opencode_session();
+        self.parsed_cache.borrow_mut().clear();
+    }
+
+    /// Drops the failed assistant reply so the same history can be retried or
+    /// sent to a fallback model without losing earlier turns or tool results.
+    pub fn discard_failed_reply(&mut self) {
+        self.failure = None;
+        self.failure_kind = None;
+        self.streaming = false;
+        self.stream_rx = None;
+        self.stream_cancel = None;
+        self.tool_rx = None;
+        self.running_tool = None;
+        self.pending_tool = None;
+        self.question = None;
+        self.board_call = None;
+        self.tool_queue.clear();
+        self.turn_started = None;
+        if self.messages.last().is_some_and(|message| message.role == Role::Assistant) {
+            self.messages.pop();
+        }
+        self.parsed_cache.borrow_mut().clear();
+        self.claude_session = None;
+        self.claude_inflight = false;
+    }
+
+    /// True while a response is streaming or a tool or `!` command is running.
     pub fn busy(&self) -> bool {
-        self.streaming || self.running_tool.is_some()
+        self.streaming || self.running_tool.is_some() || self.shell.is_some()
+    }
+
+    /// Switches the model now, or queues the switch until the call in progress
+    /// finishes. Returns false when it is queued.
+    pub fn switch_model(&mut self, model: &'static ModelInfo) -> bool {
+        if self.busy() {
+            self.pending_model = Some(model);
+            false
+        } else {
+            self.apply_model(model);
+            true
+        }
+    }
+
+    /// Applies a queued switch before the next request is built.
+    pub fn apply_pending_model(&mut self) {
+        if let Some(model) = self.pending_model.take() {
+            self.apply_model(model);
+        }
+    }
+
+    fn apply_model(&mut self, model: &'static ModelInfo) {
+        self.provider = model.provider;
+        self.model = model.id;
     }
 
     /// The current turn is still going, or waits for the user.
@@ -366,6 +445,12 @@ impl Conversation {
     }
 
     pub fn interrupt(&mut self) {
+        if let Some((_, cancel)) = &self.shell {
+            // `poll_shell` picks up what it printed so far.
+            cancel.store(true, Ordering::Relaxed);
+            return;
+        }
+
         if self.running_tool.take().is_some() {
             if let Some(cancel) = self.tool_cancel.take() {
                 cancel.store(true, Ordering::Relaxed);
@@ -404,9 +489,14 @@ impl Conversation {
     }
 
     pub fn run_tool(&mut self, call: ToolCall) {
-        let (tx, rx) = channel();
         let worker_call = call.clone();
         let cwd = self.cwd.clone();
+        self.run_job(call, move |cancel| tools::execute(&worker_call, &cwd, cancel));
+    }
+
+    /// Runs `job` on a thread; what it returns is the result of `call`.
+    pub fn run_job(&mut self, call: ToolCall, job: impl FnOnce(&AtomicBool) -> String + Send + 'static) {
+        let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.tool_cancel = Some(cancel.clone());
         self.running_tool = Some(call);
@@ -414,7 +504,8 @@ impl Conversation {
         self.scroll = 0;
 
         thread::spawn(move || {
-            let _ = tx.send(tools::execute(&worker_call, &cwd, &cancel));
+            let result = job(&cancel);
+            let _ = tx.send(result);
             llm::wake();
         });
     }
@@ -434,7 +525,60 @@ impl Conversation {
         self.tool_cancel = None;
         self.running_tool = None;
         self.push_tool_result(result);
+        self.apply_pending_model();
         self.advance_tools();
+    }
+
+    /// Runs a command the user typed. The model only sees it with the next turn.
+    pub fn run_shell(&mut self, command: &str) {
+        let args = serde_json::json!({ "command": command }).to_string();
+        self.messages.push(ChatMessage {
+            role: Role::Shell,
+            text: String::new(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: vec![tools::Block::native("bash", &args, false)],
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+        });
+        self.turn_started = Some(Instant::now());
+        self.turn_tokens = 0;
+        self.scroll = 0;
+
+        let (tx, rx) = channel();
+        let call = ToolCall::Bash { command: command.to_string() };
+        let cwd = self.cwd.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.shell = Some((rx, cancel.clone()));
+        thread::spawn(move || {
+            let _ = tx.send(tools::execute(&call, &cwd, &cancel));
+        });
+    }
+
+    pub fn poll_shell(&mut self) {
+        let Some((rx, cancel)) = &self.shell else {
+            return;
+        };
+        let mut result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => "Command stopped unexpectedly.".to_string(),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            result.truncate(result.trim_end().len());
+            result.push_str("\nInterrupted.");
+        }
+        self.shell = None;
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Shell)
+        {
+            message.text = result;
+        }
     }
 
     pub fn push_tool_result(&mut self, text: String) {
@@ -458,6 +602,12 @@ impl Conversation {
 
     pub fn finish_response(&mut self) {
         self.finish_assistant();
+
+        // A failed reply is discarded or retried by its task; never parse it
+        // for tool calls or continue the turn from its error text.
+        if self.failure.is_some() {
+            return;
+        }
 
         let Some(index) = self
             .messages
@@ -555,8 +705,15 @@ impl Conversation {
                 }
                 Ok(LlmEvent::Usage(usage)) => self.apply_usage_update(usage),
                 Ok(LlmEvent::Error(err)) => {
+                    let kind = llm::classify_error(&err);
                     self.set_assistant_error(&err);
                     self.failure = Some(err);
+                    self.failure_kind = Some(kind);
+                }
+                Ok(LlmEvent::Failure { kind, message }) => {
+                    self.set_assistant_error(&message);
+                    self.failure = Some(message);
+                    self.failure_kind = Some(kind);
                 }
                 Ok(LlmEvent::Done) => {
                     keep = false;
@@ -580,6 +737,7 @@ impl Conversation {
             self.finish_assistant();
             self.settle_claude_session();
             self.settle_antigravity();
+            self.apply_pending_model();
             self.finish_response();
         }
     }
@@ -689,6 +847,9 @@ impl Conversation {
         // Calls of the latest reply that have no result yet, with the model
         // that made each call.
         let mut open: VecDeque<(String, Option<String>)> = VecDeque::new();
+        // `!` commands join the user turn after them, so they never add a
+        // second user turn in a row, which some models reject.
+        let mut shell = String::new();
 
         for (index, message) in self.messages.iter().enumerate() {
             match message.role {
@@ -696,7 +857,7 @@ impl Conversation {
                     close_calls(&mut turns, &mut open);
                     turns.push(ChatTurn {
                         role: TurnRole::User,
-                        text: message.text.clone(),
+                        text: std::mem::take(&mut shell) + &message.text,
                         images: message.images.clone(),
                         reasoning: String::new(),
                         native: None,
@@ -749,7 +910,7 @@ impl Conversation {
                     close_calls(&mut turns, &mut open);
                     turns.push(ChatTurn {
                         role: TurnRole::User,
-                        text: format!(
+                        text: std::mem::take(&mut shell) + &format!(
                             "[dani notice · {} · not typed by the user]\n{}\n\nTell the user in a \
                              few words how it went. Do not redo or check the work unless asked.",
                             message.at.as_deref().unwrap_or_default(),
@@ -774,6 +935,11 @@ impl Conversation {
                         message.at.clone(),
                     ));
                 }
+                Role::Shell => shell.push_str(&format!(
+                    "[The user ran this shell command themselves]\n$ {}\n{}\n[End of output]\n\n",
+                    message.shell_command(),
+                    message.text.trim_end()
+                )),
                 _ => {}
             }
         }
@@ -815,7 +981,8 @@ impl Conversation {
         let agents = format!(
             "You can hand work to agents that run in the background while you talk to the \
              user: spawn_agent for one piece of work, create_tasks for several tasks or \
-             ones that pass from agent to agent. Use them when the user asks for agents or \
+             ones that pass from agent to agent, and set_task_model to switch an agent's \
+             model while it works. Use them when the user asks for agents or \
              parallel work. {}\n",
             self.agent_catalog
         );
@@ -1078,6 +1245,26 @@ mod tests {
         assert!(text.contains("Use conventional commits."), "{text}");
         assert!(text.contains("Project instructions"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_task_model_is_documented_for_all_providers_but_not_agents() {
+        let model = |provider| match provider {
+            ProviderId::OpencodeGo => "deepseek-v4.1-flash",
+            ProviderId::Claude => "claude-sonnet-5-6",
+            ProviderId::Antigravity => "gemini-helium",
+        };
+        for provider in ProviderId::ALL {
+            let main = Conversation::new(provider, model(provider), "high");
+            assert!(main.system_prompt().contains("set_task_model"), "{provider:?}");
+        }
+        let mut agent = Conversation::new(ProviderId::Claude, model(ProviderId::Claude), "high");
+        agent.agent = Some(crate::agents::AgentRole {
+            name: "coder".into(),
+            prompt: "Work.".into(),
+            tools: vec!["bash"],
+        });
+        assert!(!agent.system_prompt().contains("set_task_model"));
     }
 
     #[test]
