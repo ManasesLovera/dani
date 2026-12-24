@@ -606,6 +606,7 @@ impl Board {
             {
                 space.discard(&cwd);
             }
+            crate::llm::wake();
         });
         task.phase = Phase::Preparing(rx);
     }
@@ -653,6 +654,7 @@ impl Board {
                         let (space, id) = (space.clone(), task.id);
                         thread::spawn(move || {
                             let _ = tx.send(space.settle(id));
+                            crate::llm::wake();
                         });
                         task.phase = Phase::Settling(rx);
                     }

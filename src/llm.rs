@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, LazyLock};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
@@ -74,6 +74,264 @@ pub struct ChatRequest {
     pub session: String,
     /// Claude Code session to reuse so Anthropic's prompt cache keeps working.
     pub claude: Option<ClaudeResume>,
+    /// Persistent Antigravity CLI process for this chat.
+    pub antigravity: Option<AgyResume>,
+}
+
+/// A persistent `agy` process shared by the turns of one chat.
+#[derive(Clone)]
+pub struct AgyHandle {
+    process: Arc<Mutex<Option<Arc<AgyProcess>>>>,
+}
+
+impl std::fmt::Debug for AgyHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AgyHandle")
+    }
+}
+
+impl AgyHandle {
+    pub fn new() -> Self {
+        Self { process: Arc::new(Mutex::new(None)) }
+    }
+
+    /// Stops the process, if one is alive.
+    pub fn kill(&self) {
+        let process = self.process.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(process) = process {
+            process.kill();
+        }
+    }
+
+    fn current(&self) -> Option<Arc<AgyProcess>> {
+        self.process.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn replace(&self, process: Option<Arc<AgyProcess>>) {
+        if let Ok(mut slot) = self.process.lock() {
+            let old = std::mem::replace(&mut *slot, process);
+            drop(slot);
+            if let Some(old) = old {
+                old.kill();
+            }
+        }
+    }
+}
+
+/// How a request maps onto a persistent `agy` process.
+#[derive(Debug, Clone)]
+pub struct AgyResume {
+    pub handle: AgyHandle,
+    /// False for the first call (full prompt); true afterwards.
+    pub resume: bool,
+    /// Number of leading turns the process already holds.
+    pub skip: usize,
+}
+
+/// The Antigravity session backing a chat, kept until reset or a model switch.
+pub struct AgySession {
+    pub handle: AgyHandle,
+    pub model: String,
+    pub effort: String,
+    pub system: String,
+    pub started: bool,
+    pub synced: usize,
+}
+
+impl std::fmt::Debug for AgySession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgySession")
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("started", &self.started)
+            .field("synced", &self.synced)
+            .finish()
+    }
+}
+
+impl AgySession {
+    pub fn new(model: &str, effort: &str, system: String) -> Self {
+        Self {
+            handle: AgyHandle::new(),
+            model: model.to_string(),
+            effort: effort.to_string(),
+            system,
+            started: false,
+            synced: 0,
+        }
+    }
+}
+
+struct AgyProcess {
+    child: Mutex<Option<process::Group>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    stdout: Mutex<BufReader<ChildStdout>>,
+    stderr: Mutex<Option<thread::JoinHandle<String>>>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+impl AgyProcess {
+    fn spawn(
+        request: &ChatRequest,
+        extra_dirs: &BTreeSet<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::spawn_program("agy", request, extra_dirs)
+    }
+
+    fn spawn_program(
+        program: &str,
+        request: &ChatRequest,
+        extra_dirs: &BTreeSet<PathBuf>,
+    ) -> Result<Self, String> {
+        let mut command = Command::new(program);
+        command.current_dir(&request.cwd);
+        for dir in extra_dirs {
+            command.arg("--add-dir").arg(dir);
+        }
+        command
+            .arg("--input-format")
+            .arg("stream-json")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--model")
+            .arg(&request.model)
+            .arg("--disable-slash-commands");
+        if let Some(effort) =
+            catalog::supported_effort(request.provider, &request.model, &request.effort)
+        {
+            command.arg("--effort").arg(effort);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = process::spawn(&mut command)
+            .map_err(|err| format!("could not start {program}: {err}"))?;
+        let stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("could not read {program} stdout"))?;
+        let stderr = child.stderr.take().map(|stderr: ChildStderr| {
+            thread::spawn(move || {
+                let mut buffer = String::new();
+                let _ = BufReader::new(stderr).read_to_string(&mut buffer);
+                buffer
+            })
+        });
+
+        Ok(Self {
+            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(stdin),
+            stdout: Mutex::new(BufReader::new(stdout)),
+            stderr: Mutex::new(stderr),
+            dirs: extra_dirs.clone(),
+        })
+    }
+
+    fn alive(&self) -> bool {
+        let Ok(mut slot) = self.child.lock() else {
+            return false;
+        };
+        let alive = match slot.as_mut() {
+            Some(group) => matches!(group.try_wait(), Ok(None)),
+            None => false,
+        };
+        if !alive {
+            slot.take();
+        }
+        alive
+    }
+
+    fn kill(&self) {
+        let group = self.child.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(mut group) = group {
+            group.kill();
+            let _ = group.wait();
+        }
+        if let Ok(mut stdin) = self.stdin.lock() {
+            stdin.take();
+        }
+    }
+
+    fn send_turn(&self, content: &str) -> Result<(), String> {
+        let message = json!({
+            "event": "user",
+            "message": {"content": content},
+        });
+        let line = format!("{message}\n");
+        let mut slot = self.stdin.lock().map_err(|_| "Antigravity stdin is unavailable".to_string())?;
+        let stdin = slot.as_mut().ok_or_else(|| "Antigravity stdin is closed".to_string())?;
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.flush())
+            .map_err(|err| format!("could not write to agy: {err}"))
+    }
+
+    fn read_turn(
+        &self,
+        parser: &mut AgyParser,
+        tx: &Sender<LlmEvent>,
+        cancel: &AtomicBool,
+    ) -> Result<(), TurnError> {
+        let mut reader = self
+            .stdout
+            .lock()
+            .map_err(|_| TurnError::fatal("Antigravity stdout is unavailable"))?;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut line = String::new();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|err| TurnError::retry(format!("agy stream read failed: {err}")))?;
+            if read == 0 {
+                return Err(TurnError::retry("agy exited before finishing the turn"));
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(&line)
+                .map_err(|err| TurnError::fatal(format!("invalid agy event: {err}")))?;
+            if parser
+                .handle(&value, tx)
+                .map_err(TurnError::fatal)?
+                == AgyTurn::Finished
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    fn stderr_text(&self) -> String {
+        let handle = self.stderr.lock().ok().and_then(|mut slot| slot.take());
+        handle.and_then(|handle| handle.join().ok()).unwrap_or_default()
+    }
+}
+
+impl Drop for AgyProcess {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = self.stderr_text();
+    }
+}
+
+struct TurnError {
+    message: String,
+    retryable: bool,
+}
+
+impl TurnError {
+    fn retry(message: impl Into<String>) -> Self {
+        Self { message: message.into(), retryable: true }
+    }
+
+    fn fatal(message: impl Into<String>) -> Self {
+        Self { message: message.into(), retryable: false }
+    }
 }
 
 /// How a request maps onto a Claude Code session.
@@ -136,6 +394,38 @@ pub enum LlmEvent {
     ToolCall { name: String, arguments: String },
     Error(String),
     Done,
+}
+
+static WAKER: Mutex<Option<Sender<()>>> = Mutex::new(None);
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Installs the channel the event loop waits on so LLM and task activity can
+/// wake it immediately instead of waiting for its polling timeout.
+pub fn set_waker(tx: Sender<()>) {
+    if let Ok(mut waker) = WAKER.lock() {
+        *waker = Some(tx);
+    }
+}
+
+/// Wakes the event loop, if it installed a waker. Bursts of events coalesce
+/// into one pending wake, so streaming does not queue a frame per chunk.
+pub fn wake() {
+    if WAKE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let sent = WAKER
+        .lock()
+        .ok()
+        .and_then(|waker| waker.as_ref().map(|tx| tx.send(()).is_ok()))
+        .unwrap_or(false);
+    if !sent {
+        WAKE_PENDING.store(false, Ordering::Release);
+    }
+}
+
+/// Lets the next event wake the event loop again.
+pub fn clear_wake() {
+    WAKE_PENDING.store(false, Ordering::Release);
 }
 
 pub fn run(request: ChatRequest, tx: Sender<LlmEvent>, cancel: Arc<AtomicBool>) {
@@ -645,7 +935,7 @@ fn claude(
         stdin_payload.as_deref(),
         tx,
         cancel,
-        parse_claude_event,
+        &mut |value, tx, saw_text| parse_claude_event(value, tx, saw_text),
     )
 }
 
@@ -771,10 +1061,36 @@ fn antigravity(
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let prompt = build_prompt_with_history(request);
-    let mut command = Command::new("agy");
-    command.current_dir(&request.cwd);
+    antigravity_with(EnvAgy, request, tx, cancel)
+}
 
+/// The `agy` process launcher; tests swap it for a script.
+trait AgyLauncher {
+    fn spawn(
+        &self,
+        request: &ChatRequest,
+        extra_dirs: &BTreeSet<PathBuf>,
+    ) -> Result<AgyProcess, String>;
+}
+
+struct EnvAgy;
+
+impl AgyLauncher for EnvAgy {
+    fn spawn(
+        &self,
+        request: &ChatRequest,
+        extra_dirs: &BTreeSet<PathBuf>,
+    ) -> Result<AgyProcess, String> {
+        AgyProcess::spawn(request, extra_dirs)
+    }
+}
+
+fn antigravity_with(
+    launcher: impl AgyLauncher,
+    request: &ChatRequest,
+    tx: &Sender<LlmEvent>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
     // Grant workspace read access to parent directories of any attached images
     // (including temporary clipboard files) so `agy`'s multimodal `read_file`
     // tool can inspect them without permission prompts.
@@ -788,65 +1104,263 @@ fn antigravity(
             }
         }
     }
+
+    if let Some(resume) = &request.antigravity {
+        return antigravity_persistent(&launcher, request, resume, &extra_dirs, tx, cancel);
+    }
+
+    let prompt = build_prompt_with_history(request);
+    antigravity_oneshot(request, &extra_dirs, &prompt, tx, cancel)
+}
+
+fn antigravity_oneshot(
+    request: &ChatRequest,
+    extra_dirs: &BTreeSet<PathBuf>,
+    prompt: &str,
+    tx: &Sender<LlmEvent>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut command = Command::new("agy");
+    command.current_dir(&request.cwd);
     for dir in extra_dirs {
         command.arg("--add-dir").arg(dir);
     }
-
     command
         .arg("-p")
-        .arg(&prompt)
+        .arg(prompt)
         .arg("--model")
         .arg(&request.model)
         .arg("--output-format")
-        .arg("stream-json");
+        .arg("stream-json")
+        .arg("--disable-slash-commands");
     if let Some(effort) =
         catalog::supported_effort(request.provider, &request.model, &request.effort)
     {
         command.arg("--effort").arg(effort);
     }
 
-    run_json_stream(&mut command, None, tx, cancel, parse_agy_event)
+    let mut parser = AgyParser::default();
+    let mut finished = false;
+    let mut parse = |value: &Value, tx: &Sender<LlmEvent>, saw_text: &mut bool| {
+        if finished {
+            return Ok(());
+        }
+        let outcome = parser.handle(value, tx)?;
+        *saw_text = parser.saw_text();
+        if outcome == AgyTurn::Finished {
+            finished = true;
+        }
+        Ok(())
+    };
+    run_json_stream(&mut command, None, tx, cancel, &mut parse)
 }
 
-fn parse_agy_event(
-    value: &Value,
+fn antigravity_persistent(
+    launcher: &impl AgyLauncher,
+    request: &ChatRequest,
+    resume: &AgyResume,
+    extra_dirs: &BTreeSet<PathBuf>,
     tx: &Sender<LlmEvent>,
-    saw_text: &mut bool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    match value.get("event").and_then(Value::as_str) {
-        Some("step_update") => {
-            if let Some(text) = value
-                .pointer("/step_update/text_delta")
-                .and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                *saw_text = true;
-                let _ = tx.send(LlmEvent::Delta(text.to_string()));
-            }
-        }
-        Some("result") => {
-            let status = value.pointer("/result/status").and_then(Value::as_str);
-            if status != Some("SUCCESS") {
-                return Err(value
-                    .pointer("/result/response")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Antigravity returned an error")
-                    .to_string());
-            }
+    let mut fresh = !resume.resume;
+    if !resume.resume {
+        resume.handle.replace(None);
+    }
+    let mut parser = AgyParser::default();
+    let mut retried = false;
 
-            if !*saw_text
-                && let Some(text) = value.pointer("/result/response").and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                *saw_text = true;
-                let _ = tx.send(LlmEvent::Delta(text.to_string()));
+    loop {
+        let mut process = resume.handle.current();
+        if let Some(current) = &process {
+            let usable = current.alive() && &current.dirs == extra_dirs;
+            if !usable {
+                resume.handle.replace(None);
+                process = None;
             }
         }
-        Some("error") => return Err(error_message(value)),
-        _ => {}
+        let process = match process {
+            Some(process) => process,
+            None => {
+                fresh = true;
+                let spawned = launcher.spawn(request, extra_dirs)?;
+                let process = Arc::new(spawned);
+                resume.handle.replace(Some(process.clone()));
+                process
+            }
+        };
+        let content = if fresh {
+            build_prompt_with_history(request)
+        } else {
+            build_agy_continuation(request, resume.skip)
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = watch_cancel(&process, cancel, &stop);
+        let result = process
+            .send_turn(&content)
+            .map_err(TurnError::retry)
+            .and_then(|()| process.read_turn(&mut parser, tx, cancel));
+        stop.store(true, Ordering::Relaxed);
+        drop(watcher);
+
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if err.retryable && !parser.saw_text() && !retried {
+                    resume.handle.replace(None);
+                    process.kill();
+                    retried = true;
+                    fresh = true;
+                    parser = AgyParser::default();
+                    continue;
+                }
+                process.kill();
+                let stderr = process.stderr_text();
+                resume.handle.replace(None);
+                let detail = if stderr.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", snippet(&stderr))
+                };
+                return Err(format!("{}{detail}", err.message));
+            }
+        }
+    }
+}
+
+fn watch_cancel(
+    process: &Arc<AgyProcess>,
+    cancel: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    let process = process.clone();
+    let cancel = cancel.clone();
+    let stop = stop.clone();
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
+                process.kill();
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    })
+}
+
+#[derive(Default)]
+struct AgyParser {
+    /// Text streamed so far for each step, so a repeated `DONE` delta only
+    /// emits the part not seen yet.
+    steps: BTreeMap<u64, String>,
+    saw_text: bool,
+    reported_usage: bool,
+}
+
+impl AgyParser {
+    fn saw_text(&self) -> bool {
+        self.saw_text
     }
 
-    Ok(())
+    fn handle(&mut self, value: &Value, tx: &Sender<LlmEvent>) -> Result<AgyTurn, String> {
+        match value.get("event").and_then(Value::as_str) {
+            Some("step_update") => {
+                let step = value.get("step_update").unwrap_or(value);
+                let index = step.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+                let state = step.get("state").and_then(Value::as_str);
+                if let Some(text) = step.get("text_delta").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    let seen = self.steps.entry(index).or_default();
+                    let delta = if state == Some("DONE") && text.starts_with(seen.as_str()) {
+                        text[seen.len()..].to_string()
+                    } else {
+                        text.to_string()
+                    };
+                    if !delta.is_empty() {
+                        seen.push_str(&delta);
+                        self.saw_text = true;
+                        let _ = tx.send(LlmEvent::Delta(delta));
+                    }
+                }
+                if state == Some("DONE")
+                    && let Some(usage) = step.get("usage")
+                    && let Some(update) = agy_usage(usage)
+                {
+                    self.reported_usage = true;
+                    let _ = tx.send(LlmEvent::Usage(update));
+                }
+            }
+            Some("result") => {
+                let result = value.get("result").unwrap_or(value);
+                if result.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+                    let detail = result
+                        .get("response")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                        .or_else(|| result.get("error").and_then(Value::as_str))
+                        .unwrap_or("Antigravity returned an error");
+                    return Err(detail.to_string());
+                }
+                if !self.reported_usage
+                    && let Some(usage) = result.get("usage")
+                    && let Some(update) = agy_usage(usage)
+                {
+                    self.reported_usage = true;
+                    let _ = tx.send(LlmEvent::Usage(update));
+                }
+                if !self.saw_text
+                    && let Some(text) = result.get("response").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.saw_text = true;
+                    let _ = tx.send(LlmEvent::Delta(text.to_string()));
+                }
+                return Ok(AgyTurn::Finished);
+            }
+            Some("error") => return Err(error_message(value)),
+            _ => {}
+        }
+        Ok(AgyTurn::Continue)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgyTurn {
+    Continue,
+    Finished,
+}
+
+fn agy_usage(usage: &Value) -> Option<UsageUpdate> {
+    let field = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let output = field("output_tokens")?;
+    let input = field("input_tokens").unwrap_or(0);
+    let cache = field("cache_read_tokens").unwrap_or(0);
+    let total = input + cache + output;
+    Some(UsageUpdate {
+        context_tokens: (total > 0).then_some(total),
+        output_tokens: Some(output),
+        ..Default::default()
+    })
+}
+
+/// The new turns a persistent `agy` process has not seen yet.
+fn build_agy_continuation(request: &ChatRequest, skip: usize) -> String {
+    let skip = skip.min(request.messages.len());
+    let new = &request.messages[skip..];
+    if new.is_empty() {
+        return "Respond as the assistant:".to_string();
+    }
+    let mut prompt = String::from("New messages since your last reply:\n");
+    for turn in new {
+        push_turn(&mut prompt, turn, true);
+    }
+    prompt.push_str("Respond as the assistant:");
+    prompt
 }
 
 fn run_json_stream(
@@ -854,7 +1368,7 @@ fn run_json_stream(
     stdin_payload: Option<&str>,
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
-    parser: fn(&Value, &Sender<LlmEvent>, &mut bool) -> Result<(), String>,
+    parser: &mut dyn FnMut(&Value, &Sender<LlmEvent>, &mut bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let program = command.get_program().to_string_lossy().to_string();
     command
@@ -937,6 +1451,7 @@ fn run_json_stream(
 
     Ok(())
 }
+
 
 /// Appends one turn to a plain-text prompt, tagging it with its internal
 /// provenance/time metadata when present.
@@ -1293,5 +1808,339 @@ mod tests {
         assert_eq!(value["role"], "tool");
         assert_eq!(value["tool_call_id"], "call_3");
         assert_eq!(value["content"], "exit 0");
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn user_turn(text: &str) -> ChatTurn {
+        ChatTurn {
+            role: TurnRole::User,
+            text: text.to_string(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            native: None,
+            tool_call_id: None,
+            at: None,
+            by: None,
+        }
+    }
+
+    fn agy_request(
+        cwd: PathBuf,
+        messages: Vec<ChatTurn>,
+        antigravity: Option<AgyResume>,
+    ) -> ChatRequest {
+        ChatRequest {
+            provider: ProviderId::Antigravity,
+            model: "test-model".to_string(),
+            effort: "medium".to_string(),
+            system: "SYSTEM-MARK".to_string(),
+            messages,
+            tools: None,
+            cwd,
+            session: String::new(),
+            claude: None,
+            antigravity,
+        }
+    }
+
+    fn agy_events(events: &[LlmEvent]) -> (String, Vec<UsageUpdate>) {
+        let mut text = String::new();
+        let mut usage = Vec::new();
+        for event in events {
+            match event {
+                LlmEvent::Delta(delta) => text.push_str(delta),
+                LlmEvent::Usage(update) => usage.push(update.clone()),
+                _ => {}
+            }
+        }
+        (text, usage)
+    }
+
+    fn parser_events(
+        parser: &mut AgyParser,
+        events: &[Value],
+    ) -> Result<Vec<LlmEvent>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for event in events {
+            parser.handle(event, &tx)?;
+        }
+        drop(tx);
+        Ok(rx.try_iter().collect())
+    }
+
+    fn step(index: u64, state: &str, text: &str) -> Value {
+        json!({
+            "event": "step_update",
+            "step_update": {
+                "step_index": index,
+                "state": state,
+                "step_type": "agent_response",
+                "text_delta": text,
+            },
+        })
+    }
+
+    fn result(response: &str) -> Value {
+        json!({
+            "event": "result",
+            "result": {"status": "SUCCESS", "response": response},
+        })
+    }
+
+    #[test]
+    fn agy_parser_handles_deltas_cumulative_done_and_multiple_steps() {
+        let mut parser = AgyParser::default();
+        let events = parser_events(
+            &mut parser,
+            &[
+                step(1, "ACTIVE", "Hel"),
+                step(1, "ACTIVE", "lo"),
+                step(1, "DONE", "Hello"),
+                result("Hello"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(agy_events(&events).0, "Hello");
+
+        let mut parser = AgyParser::default();
+        let events = parser_events(
+            &mut parser,
+            &[
+                step(1, "ACTIVE", "hi"),
+                step(1, "DONE", "hi\n"),
+                result("hi\n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(agy_events(&events).0, "hi\n");
+
+        let mut parser = AgyParser::default();
+        let events = parser_events(
+            &mut parser,
+            &[
+                step(1, "ACTIVE", "one"),
+                step(2, "ACTIVE", "two"),
+                step(1, "DONE", "one"),
+                step(2, "DONE", "two"),
+                result("onetwo"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(agy_events(&events).0, "onetwo");
+    }
+
+    #[test]
+    fn agy_parser_falls_back_to_result_and_reports_empty_replies() {
+        let mut parser = AgyParser::default();
+        let events = parser_events(&mut parser, &[result("fallback")]).unwrap();
+        assert_eq!(agy_events(&events).0, "fallback");
+
+        let mut parser = AgyParser::default();
+        let events = parser_events(
+            &mut parser,
+            &[step(1, "DONE", ""), result("")],
+        )
+        .unwrap();
+        assert_eq!(agy_events(&events).0, "");
+        assert!(!parser.saw_text());
+    }
+
+    #[test]
+    fn agy_parser_reports_usage_once_per_turn() {
+        let mut parser = AgyParser::default();
+        let events = parser_events(
+            &mut parser,
+            &[
+                json!({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 1,
+                        "state": "DONE",
+                        "text_delta": "ok",
+                        "usage": {
+                            "input_tokens": 10, "output_tokens": 2,
+                            "thinking_tokens": 1, "cache_read_tokens": 5, "total_tokens": 12,
+                        },
+                    },
+                }),
+                json!({
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS", "response": "ok",
+                        "usage": {
+                            "input_tokens": 100, "output_tokens": 20,
+                            "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 120,
+                        },
+                    },
+                }),
+            ],
+        )
+        .unwrap();
+        let usage = agy_events(&events).1;
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].output_tokens, Some(2));
+        assert_eq!(usage[0].context_tokens, Some(17));
+
+        let mut parser = AgyParser::default();
+        let events = parser_events(
+            &mut parser,
+            &[json!({
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS", "response": "ok",
+                    "usage": {
+                        "input_tokens": 100, "output_tokens": 20,
+                        "thinking_tokens": 0, "cache_read_tokens": 5, "total_tokens": 120,
+                    },
+                },
+            })],
+        )
+        .unwrap();
+        let usage = agy_events(&events).1;
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].output_tokens, Some(20));
+        assert_eq!(usage[0].context_tokens, Some(125));
+    }
+
+    #[test]
+    fn agy_parser_reports_errors() {
+        let mut parser = AgyParser::default();
+        let err = parser_events(
+            &mut parser,
+            &[json!({"event": "result", "result": {
+                "status": "ERROR", "response": "model unavailable",
+            }})],
+        )
+        .unwrap_err();
+        assert_eq!(err, "model unavailable");
+    }
+
+    struct ScriptAgy(PathBuf);
+
+    impl AgyLauncher for ScriptAgy {
+        fn spawn(
+            &self,
+            request: &ChatRequest,
+            extra_dirs: &BTreeSet<PathBuf>,
+        ) -> Result<AgyProcess, String> {
+            AgyProcess::spawn_program(self.0.to_str().unwrap(), request, extra_dirs)
+        }
+    }
+
+    fn script_file(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        let mut mode = std::fs::metadata(&path).unwrap().permissions();
+        mode.set_mode(0o755);
+        std::fs::set_permissions(&path, mode).unwrap();
+        path
+    }
+
+    fn fake_agy(dir: &Path, label: &str, exit_after_turn: bool) -> (PathBuf, PathBuf, PathBuf) {
+        let spawns = dir.join(format!("{label}-spawns"));
+        let log = dir.join(format!("{label}-log"));
+        let exit = if exit_after_turn { "  exit 0\n" } else { "" };
+        let body = format!(
+            "#!/bin/sh\n\
+             printf 'x\\n' >> '{spawns}'\n\
+             while IFS= read -r line; do\n\
+               printf '%s\\n' \"$line\" >> '{log}'\n\
+               case \"$line\" in\n\
+                 *SYSTEM-MARK*) body=full;;\n\
+                 *) body=new;;\n\
+               esac\n\
+               printf '{{\"event\":\"step_update\",\"step_update\":{{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"%s\"}}}}\\n' \"$body\"\n\
+               printf '{{\"event\":\"step_update\",\"step_update\":{{\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"%s\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":2,\"cache_read_tokens\":5,\"total_tokens\":12}}}}}}\\n' \"$body\"\n\
+               printf '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"%s\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":2,\"cache_read_tokens\":5,\"total_tokens\":12}}}}}}\\n' \"$body\"\n\
+             {exit}\
+             done\n",
+            spawns = spawns.display(),
+            log = log.display(),
+        );
+        let script = script_file(dir, &format!("{label}.sh"), &body);
+        (script, spawns, log)
+    }
+
+    fn run_agy_turn(
+        script: &Path,
+        request: &ChatRequest,
+    ) -> Result<(String, Vec<UsageUpdate>), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        antigravity_with(ScriptAgy(script.to_path_buf()), request, &tx, &cancel)?;
+        drop(tx);
+        let events: Vec<LlmEvent> = rx.try_iter().collect();
+        Ok(agy_events(&events))
+    }
+
+    #[test]
+    fn persistent_agy_reuses_one_process_and_sends_only_new_turns() {
+        let dir = std::env::temp_dir().join(format!("dani-agy-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, spawns, log) = fake_agy(&dir, "reuse", false);
+        let handle = AgyHandle::new();
+
+        let first = agy_request(
+            dir.clone(),
+            vec![user_turn("first question")],
+            Some(AgyResume { handle: handle.clone(), resume: false, skip: 0 }),
+        );
+        let (text, usage) = run_agy_turn(&script, &first).unwrap();
+        assert_eq!(text, "full");
+        assert_eq!(usage[0].output_tokens, Some(2));
+
+        let second = agy_request(
+            dir.clone(),
+            vec![user_turn("first question"), user_turn("second question")],
+            Some(AgyResume { handle: handle.clone(), resume: true, skip: 1 }),
+        );
+        let (text, _) = run_agy_turn(&script, &second).unwrap();
+        assert_eq!(text, "new");
+
+        assert_eq!(std::fs::read_to_string(&spawns).unwrap().lines().count(), 1);
+        let log = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("SYSTEM-MARK"), "{}", lines[0]);
+        assert!(!lines[1].contains("SYSTEM-MARK"), "{}", lines[1]);
+        assert!(lines[1].contains("second question"), "{}", lines[1]);
+
+        handle.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_agy_restarts_and_replays_full_history_after_a_crash() {
+        let dir = std::env::temp_dir().join(format!("dani-agy-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, spawns, log) = fake_agy(&dir, "restart", true);
+        let handle = AgyHandle::new();
+
+        let first = agy_request(
+            dir.clone(),
+            vec![user_turn("first question")],
+            Some(AgyResume { handle: handle.clone(), resume: false, skip: 0 }),
+        );
+        assert_eq!(run_agy_turn(&script, &first).unwrap().0, "full");
+
+        let second = agy_request(
+            dir.clone(),
+            vec![user_turn("first question"), user_turn("second question")],
+            Some(AgyResume { handle: handle.clone(), resume: true, skip: 1 }),
+        );
+        assert_eq!(run_agy_turn(&script, &second).unwrap().0, "full");
+
+        assert_eq!(std::fs::read_to_string(&spawns).unwrap().lines().count(), 2);
+        let log = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("SYSTEM-MARK"), "{}", lines[1]);
+
+        handle.kill();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

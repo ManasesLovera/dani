@@ -18,6 +18,10 @@ use crate::theme::{self, Theme};
 use crate::tools::ToolCall;
 
 const LOGO_BG: Color = Color::Rgb(7, 4, 14);
+/// Placeholders for glyphs that change with the spinner tick. They share the
+/// display width of the real glyph so cached line wrapping stays valid.
+pub(crate) const SPINNER_MARKER: &str = "\u{e0b0}";
+pub(crate) const BLINK_MARKER: &str = "\u{e0b1}";
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -427,7 +431,47 @@ pub fn provider_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>
     if app.provider == ProviderId::Claude {
         claude_view::transcript_lines(app, theme, width)
     } else {
+        let (mut lines, links) = transcript_lines(app, theme, width);
+        patch_dynamic_lines(&mut lines, app.spinner(), blink_glyph(app.tick));
+        (lines, links)
+    }
+}
+
+fn provider_lines_marked(
+    app: &App,
+    theme: Theme,
+    width: u16,
+) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
+    if app.provider == ProviderId::Claude {
+        claude_view::transcript_lines_marked(app, theme, width)
+    } else {
         transcript_lines(app, theme, width)
+    }
+}
+
+pub(crate) fn blink_glyph(tick: u64) -> &'static str {
+    if tick / 12 % 2 == 0 { "●" } else { " " }
+}
+
+pub(crate) fn patch_dynamic_lines(lines: &mut [Line<'static>], spinner: &str, blink: &str) {
+    for line in lines {
+        for span in &mut line.spans {
+            let content = span.content.as_ref();
+            if !content.contains(SPINNER_MARKER) && !content.contains(BLINK_MARKER) {
+                continue;
+            }
+            let patched = if content.contains(SPINNER_MARKER) {
+                content.replace(SPINNER_MARKER, spinner)
+            } else {
+                content.to_string()
+            };
+            let patched = if patched.contains(BLINK_MARKER) {
+                patched.replace(BLINK_MARKER, blink)
+            } else {
+                patched
+            };
+            span.content = patched.into();
+        }
     }
 }
 
@@ -478,15 +522,15 @@ fn draw_transcript_selection(
     app.selection = Some(held);
 }
 
-/// Identity of the inputs the transcript drawing depends on. `phase` stands in
-/// for the animation tick, so blinking spinners only invalidate when they change.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Identity of the inputs the transcript drawing depends on. Spinner and
+/// blink glyphs are placeholders patched in place each frame, so ticking alone
+/// never invalidates the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptKey {
     provider: ProviderId,
     theme: Theme,
     width: u16,
     fingerprint: u64,
-    phase: u64,
 }
 
 #[derive(Clone)]
@@ -557,19 +601,11 @@ fn messages_fingerprint(app: &App) -> u64 {
 }
 
 fn transcript_key(app: &App, theme: Theme, width: u16) -> TranscriptKey {
-    let blink = if app.provider == ProviderId::Claude {
-        if app.awaiting() { app.tick / 12 } else { 0 }
-    } else if app.streaming || app.running_tool.is_some() {
-        app.tick
-    } else {
-        0
-    };
     TranscriptKey {
         provider: app.provider,
         theme,
         width,
         fingerprint: messages_fingerprint(app),
-        phase: blink,
     }
 }
 
@@ -613,7 +649,7 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
         .as_ref()
         .is_some_and(|cache| cache.key == key);
     if !cached {
-        let (lines, links) = provider_lines(app, theme, area.width);
+        let (lines, links) = provider_lines_marked(app, theme, area.width);
         // Scrolling counts screen rows, and a long line wraps into several.
         // Count them the way the paragraph wraps, or the newest lines end up
         // off screen.
@@ -660,7 +696,7 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
         .is_some_and(|held| held.copy && held.region == Region::Transcript);
 
     // Only the lines that can land on screen are copied into the widget.
-    let (visible_lines, local_scroll, links, kept) = {
+    let (mut visible_lines, local_scroll, links, mut kept) = {
         let cache = app.transcript_cache.borrow();
         let cache = cache.as_ref().expect("cache filled above");
         // An empty transcript (after /clear) has no first line.
@@ -681,6 +717,12 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
             kept,
         )
     };
+    let spinner = app.spinner();
+    let blink = blink_glyph(app.tick);
+    patch_dynamic_lines(&mut visible_lines, spinner, blink);
+    if let Some(lines) = kept.as_mut() {
+        patch_dynamic_lines(lines, spinner, blink);
+    }
 
     let transcript = Paragraph::new(visible_lines)
         .wrap(Wrap { trim: false })
@@ -850,7 +892,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                         let mut first = true;
                         for text_line in reasoning.lines() {
                             let prefix = if first {
-                                format!("{} ", app.spinner())
+                                format!("{} ", SPINNER_MARKER)
                             } else {
                                 "  ".to_string()
                             };
@@ -903,7 +945,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
 
                 let columns = width.saturating_sub(2) as usize;
                 let rendered = if is_last && app.streaming {
-                    markdown::render_uncached(body, theme, columns)
+                    markdown::render_streaming(body, theme, columns)
                 } else {
                     markdown::render(body, theme, columns)
                 };
@@ -958,7 +1000,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
                             let running =
                                 is_last && app.running_tool.is_some() && nth == results.len();
                             let (marker, marker_color) = if running {
-                                (app.spinner(), theme.quota)
+                                (SPINNER_MARKER, theme.quota)
                             } else {
                                 ("⏺", theme.accent)
                             };
@@ -1010,7 +1052,7 @@ fn transcript_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>,
         lines.push(Line::from(vec![
             Span::styled("● ", Style::default().fg(theme.muted)),
             Span::styled(
-                app.spinner(),
+                SPINNER_MARKER,
                 Style::default()
                     .fg(theme.quota)
                     .add_modifier(Modifier::BOLD),
@@ -1036,7 +1078,7 @@ pub fn notice_line(text: &str, theme: Theme) -> Line<'static> {
 /// markup, only that something is happening.
 fn unreadable_call_line(app: &App, is_last: bool, theme: Theme) -> Line<'static> {
     let (marker, label) = if is_last && app.streaming {
-        (app.spinner(), "preparing tool call…")
+        (SPINNER_MARKER, "preparing tool call…")
     } else {
         ("⚠", "unreadable tool call")
     };
@@ -2470,5 +2512,63 @@ mod layout_tests {
                 "staged image badge missing for {provider:?}: {rows:#?}"
             );
         }
+    }
+
+    #[test]
+    fn spinner_ticks_reuse_the_transcript_cache_and_animate_in_place() {
+        for provider in ProviderId::ALL {
+            let mut app = App::new();
+            app.screen = Screen::Chat;
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            app.messages = vec![ChatMessage {
+                role: Role::Assistant,
+                text: String::new(),
+                images: Vec::new(),
+                reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
+                finish_reason: None,
+                at: None,
+                by: None,
+            }];
+            app.streaming = true;
+            app.tick = 0;
+            let _ = screen(&mut app);
+            let key_before = app.transcript_cache.borrow().as_ref().unwrap().key;
+            app.tick = 2;
+            let _ = screen(&mut app);
+            let key_after = app.transcript_cache.borrow().as_ref().unwrap().key;
+            assert_eq!(key_before, key_after, "{provider:?} cache invalidated on a tick");
+        }
+
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.provider = ProviderId::OpencodeGo;
+        app.model = catalog::default_model(ProviderId::OpencodeGo).id;
+        app.messages = vec![ChatMessage {
+            role: Role::Assistant,
+            text: String::new(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+        }];
+        app.streaming = true;
+        app.tick = 0;
+        let first = screen(&mut app);
+        app.tick = 2;
+        let second = screen(&mut app);
+        assert!(first.iter().any(|row| row.contains("⠋")), "{first:#?}");
+        assert!(second.iter().any(|row| row.contains("⠙")), "{second:#?}");
+
+        let before_text = app.transcript_cache.borrow().as_ref().unwrap().key;
+        app.messages[0].text = "new text".to_string();
+        let _ = screen(&mut app);
+        let after_text = app.transcript_cache.borrow().as_ref().unwrap().key;
+        assert_ne!(before_text, after_text);
     }
 }

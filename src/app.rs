@@ -1249,9 +1249,13 @@ impl App {
     }
 
     fn select_model(&mut self, model: &'static ModelInfo, persist: bool) {
+        let changed = self.provider != model.provider || self.model != model.id;
         self.provider = model.provider;
         self.model = model.id;
         self.last_models[model.provider.index()] = model.id;
+        if changed {
+            self.chat.forget_antigravity();
+        }
         if model.provider == ProviderId::Claude {
             self.next_usage_refresh = None;
         }
@@ -1291,7 +1295,11 @@ impl App {
             .iter()
             .position(|effort| *effort == self.effort)
             .unwrap_or(1) as isize;
-        self.effort = EFFORTS[(index + delta).rem_euclid(EFFORTS.len() as isize) as usize];
+        let next = EFFORTS[(index + delta).rem_euclid(EFFORTS.len() as isize) as usize];
+        if next != self.effort {
+            self.effort = next;
+            self.chat.forget_antigravity();
+        }
     }
 
     fn scroll_up(&mut self, lines: u16) {
@@ -1546,7 +1554,10 @@ impl App {
         };
 
         if let Some(effort) = EFFORTS.iter().find(|effort| **effort == value) {
-            self.effort = *effort;
+            if self.effort != *effort {
+                self.effort = *effort;
+                self.chat.forget_antigravity();
+            }
             self.chat.system(format!("Effort set to {}.", self.chat.effort));
         } else {
             self.system(format!(

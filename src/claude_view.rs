@@ -128,6 +128,16 @@ pub fn transcript_lines(
     theme: Theme,
     width: u16,
 ) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
+    let (mut lines, links) = transcript_lines_marked(app, theme, width);
+    ui::patch_dynamic_lines(&mut lines, app.spinner(), ui::blink_glyph(app.tick));
+    (lines, links)
+}
+
+pub(crate) fn transcript_lines_marked(
+    app: &App,
+    theme: Theme,
+    width: u16,
+) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
     let mut lines = if app.agent.is_some() { Vec::new() } else { header(app, theme) };
     let mut links = Vec::new();
     let mut group = Group::default();
@@ -214,7 +224,7 @@ fn reply<'a>(
         view.group.flush(view.lines, app.tick, theme, width);
         let columns = width.saturating_sub(2) as usize;
         let rendered = if streaming {
-            markdown::render_uncached(body, theme, columns)
+            markdown::render_streaming(body, theme, columns)
         } else {
             markdown::render(body, theme, columns)
         };
@@ -339,7 +349,7 @@ impl<'a> Group<'a> {
         self.calls.push((call, state));
     }
 
-    fn flush(&mut self, lines: &mut Vec<Line<'static>>, tick: u64, theme: Theme, width: u16) {
+    fn flush(&mut self, lines: &mut Vec<Line<'static>>, _tick: u64, theme: Theme, width: u16) {
         let calls = std::mem::take(&mut self.calls);
         if calls.is_empty() {
             return;
@@ -388,7 +398,11 @@ impl<'a> Group<'a> {
 
         let color = if current.is_some() { theme.fg } else { theme.muted };
         let style = Style::default().fg(color);
-        let dot = if current.is_some() && tick / 12 % 2 == 0 { "● " } else { "  " };
+        let dot = if current.is_some() {
+            format!("{} ", ui::BLINK_MARKER)
+        } else {
+            "  ".to_string()
+        };
         let mut spans = vec![Span::styled(dot, Style::default().fg(theme.muted))];
         for (verbs, total, noun) in parts.into_iter().filter(|(_, total, _)| *total > 0) {
             let verb = verbs[usize::from(current.is_some())];
@@ -440,7 +454,7 @@ fn tool_call(
     lines: &mut Vec<Line<'static>>,
     block: &Block,
     state: CallState,
-    tick: u64,
+    _tick: u64,
     theme: Theme,
     width: u16,
 ) {
@@ -460,10 +474,10 @@ fn tool_call(
         _ => false,
     };
     let (dot, color) = match state {
-        CallState::Running if tick / 12 % 2 == 1 => ("  ", theme.muted),
-        CallState::Waiting | CallState::Running => ("● ", theme.muted),
-        CallState::Done(_) if error => ("● ", theme.warn),
-        CallState::Done(_) => ("● ", theme.ok),
+        CallState::Running => (format!("{} ", ui::BLINK_MARKER), theme.muted),
+        CallState::Waiting => ("● ".to_string(), theme.muted),
+        CallState::Done(_) if error => ("● ".to_string(), theme.warn),
+        CallState::Done(_) => ("● ".to_string(), theme.ok),
     };
     let path = if path.is_empty() { path } else { format!("({path})") };
     lines.push(Line::from(vec![

@@ -15,7 +15,8 @@ use crate::app::{ChatMessage, ClaudeSession, ParsedEntry, Role, timestamp};
 use crate::catalog::ProviderId;
 use crate::images::ImageAttachment;
 use crate::llm::{
-    self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, NativeReply, TurnRole,
+    self, AgyResume, AgySession, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall,
+    NativeReply, TurnRole,
 };
 use crate::question;
 use crate::tools::{self, ToolCall};
@@ -88,9 +89,12 @@ pub struct Conversation {
     pub five_hour_resets_at: Option<u64>,
     pub seven_day_used_pct: Option<f32>,
     pub claude_session: Option<ClaudeSession>,
+    /// The persistent Antigravity process backing this chat.
+    pub agy_session: Option<AgySession>,
     /// Sent to OpenCode Go with every request of this chat.
     opencode_session: String,
     claude_inflight: bool,
+    antigravity_inflight: bool,
     /// The error that ended the latest request, if one did.
     pub failure: Option<String>,
     pub backend: Backend,
@@ -140,8 +144,10 @@ impl Conversation {
             five_hour_resets_at: None,
             seven_day_used_pct: None,
             claude_session: None,
+            agy_session: None,
             opencode_session: new_opencode_session(),
             claude_inflight: false,
+            antigravity_inflight: false,
             failure: None,
             backend: Arc::new(llm::run),
             parsed_cache: RefCell::new(Vec::new()),
@@ -168,6 +174,15 @@ impl Conversation {
         self.tool_queue.clear();
         if std::mem::take(&mut self.claude_inflight) {
             self.claude_session = None;
+        }
+        self.forget_antigravity();
+    }
+
+    /// Stops and drops the Antigravity process, so the next turn starts fresh.
+    pub fn forget_antigravity(&mut self) {
+        self.antigravity_inflight = false;
+        if let Some(session) = self.agy_session.take() {
+            session.handle.kill();
         }
     }
 
@@ -249,6 +264,7 @@ impl Conversation {
     pub fn send_request(&mut self) {
         self.failure = None;
         let messages = self.chat_history();
+        let system = self.system_prompt();
         let claude = if self.provider == ProviderId::Claude {
             let session = self.claude_session.get_or_insert_with(|| ClaudeSession {
                 id: llm::new_session_id(),
@@ -265,22 +281,45 @@ impl Conversation {
         } else {
             None
         };
+        let antigravity = if self.provider == ProviderId::Antigravity {
+            let stale = self.agy_session.as_ref().is_none_or(|session| {
+                session.model != self.model
+                    || session.effort != self.effort
+                    || session.system != system
+            });
+            if stale {
+                self.forget_antigravity();
+                self.agy_session = Some(AgySession::new(self.model, self.effort, system.clone()));
+            }
+            let session = self.agy_session.as_mut().expect("session created above");
+            self.antigravity_inflight = true;
+            Some(AgyResume {
+                handle: session.handle.clone(),
+                resume: session.started,
+                skip: session.synced.min(messages.len()),
+            })
+        } else {
+            self.forget_antigravity();
+            None
+        };
         let request = ChatRequest {
             provider: self.provider,
             model: self.model.to_string(),
             effort: self.effort.to_string(),
-            system: self.system_prompt(),
+            system,
             messages,
             session: self.opencode_session.clone(),
             tools: self.agent.as_ref().map(|agent| agent.tools.clone()),
             cwd: self.cwd.clone(),
             claude,
+            antigravity,
         };
 
         let (tx, rx) = channel();
+        let (forward_tx, stream_rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
-        self.stream_rx = Some(rx);
+        self.stream_rx = Some(stream_rx);
         self.stream_cancel = Some(cancel);
         self.streaming = true;
         self.reply_counted = false;
@@ -296,6 +335,19 @@ impl Conversation {
             by: Some(self.model_tag()),
         });
 
+        // Forward events so the event loop wakes as soon as a chunk arrives.
+        // Queue the event before waking, so the loop cannot see an empty
+        // channel and go back to sleep.
+        thread::spawn(move || {
+            for event in rx {
+                let done = matches!(event, LlmEvent::Done);
+                if forward_tx.send(event).is_err() || done {
+                    llm::wake();
+                    break;
+                }
+                llm::wake();
+            }
+        });
         let backend = self.backend.clone();
         thread::spawn(move || backend(request, tx, worker_cancel));
     }
@@ -332,6 +384,9 @@ impl Conversation {
         if std::mem::take(&mut self.claude_inflight) {
             self.claude_session = None;
         }
+        if std::mem::take(&mut self.antigravity_inflight) {
+            self.forget_antigravity();
+        }
 
         if let Some(message) = self
             .messages
@@ -360,6 +415,7 @@ impl Conversation {
 
         thread::spawn(move || {
             let _ = tx.send(tools::execute(&worker_call, &cwd, &cancel));
+            llm::wake();
         });
     }
 
@@ -520,6 +576,7 @@ impl Conversation {
             self.streaming = false;
             self.stream_cancel = None;
             self.settle_claude_session();
+            self.settle_antigravity();
             self.finish_response();
         }
     }
@@ -569,6 +626,24 @@ impl Conversation {
         }
         let synced = self.chat_turn_count();
         if let Some(session) = &mut self.claude_session {
+            session.started = true;
+            session.synced = synced;
+        }
+    }
+
+    /// Records what the persistent Antigravity process now holds after a
+    /// request ends. A failed or interrupted request drops the process so the
+    /// next call starts again from the full history.
+    pub fn settle_antigravity(&mut self) {
+        if !std::mem::take(&mut self.antigravity_inflight) {
+            return;
+        }
+        if self.failure.is_some() || self.provider != ProviderId::Antigravity {
+            self.forget_antigravity();
+            return;
+        }
+        let synced = self.chat_turn_count();
+        if let Some(session) = &mut self.agy_session {
             session.started = true;
             session.synced = synced;
         }
@@ -1041,6 +1116,79 @@ mod tests {
         }
         assert!(agent_prompt.contains("Make the change and report."), "{agent_prompt}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn settle_chat(chat: &mut Conversation) {
+        for _ in 0..2000 {
+            chat.poll_llm();
+            if !chat.streaming {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("chat never settled");
+    }
+
+    #[test]
+    fn antigravity_session_reuses_the_process_and_resets_when_cleared_or_switched() {
+        let dir = std::env::temp_dir().join(format!("dani-agy-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let seen: Arc<std::sync::Mutex<Vec<ChatRequest>>> = Default::default();
+        let log = seen.clone();
+        let mut chat = Conversation::new(ProviderId::Antigravity, "gemini-4-neon", "medium");
+        chat.cwd = dir.clone();
+        chat.backend = Arc::new(move |request, tx, _| {
+            log.lock().unwrap().push(request);
+            let _ = tx.send(LlmEvent::Delta("ok".to_string()));
+            let _ = tx.send(LlmEvent::Done);
+        });
+
+        chat.send_prompt("first".to_string(), Vec::new(), "t1".to_string());
+        settle_chat(&mut chat);
+        {
+            let seen = seen.lock().unwrap();
+            let first = seen.last().unwrap().antigravity.as_ref().unwrap();
+            assert!(!first.resume);
+            assert_eq!(first.skip, 0);
+        }
+
+        chat.send_prompt("second".to_string(), Vec::new(), "t2".to_string());
+        settle_chat(&mut chat);
+        {
+            let seen = seen.lock().unwrap();
+            let second = seen.last().unwrap().antigravity.as_ref().unwrap();
+            assert!(second.resume);
+            assert_eq!(second.skip, 2);
+        }
+
+        chat.model = "gemini-4-carbon";
+        chat.send_prompt("after model switch".to_string(), Vec::new(), "t3".to_string());
+        settle_chat(&mut chat);
+        {
+            let seen = seen.lock().unwrap();
+            let switched = seen.last().unwrap().antigravity.as_ref().unwrap();
+            assert!(!switched.resume);
+            assert_eq!(switched.skip, 0);
+        }
+
+        chat.reset();
+        assert!(chat.agy_session.is_none());
+        chat.send_prompt("fresh".to_string(), Vec::new(), "t4".to_string());
+        settle_chat(&mut chat);
+        {
+            let seen = seen.lock().unwrap();
+            let fresh = seen.last().unwrap().antigravity.as_ref().unwrap();
+            assert!(!fresh.resume);
+        }
+
+        chat.provider = ProviderId::OpencodeGo;
+        chat.send_prompt("switch provider".to_string(), Vec::new(), "t5".to_string());
+        settle_chat(&mut chat);
+        assert!(chat.agy_session.is_none());
+        assert!(seen.lock().unwrap().last().unwrap().antigravity.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
