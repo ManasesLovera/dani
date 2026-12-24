@@ -218,6 +218,8 @@ pub struct App {
     /// Prompts waiting for the current turn to finish, oldest first.
     pub queue: VecDeque<QueuedPrompt>,
     pub input_area: Rect,
+    /// First row of the prompt with its rule or panel; the slash list ends above it.
+    pub prompt_top: u16,
     pub slash_selected: usize,
     pub last_models: [&'static str; 3],
     /// Agents and what they work on.
@@ -365,6 +367,7 @@ impl App {
             overlay: Cell::default(),
             queue: VecDeque::new(),
             input_area: Rect::default(),
+            prompt_top: 0,
             slash_selected: 0,
             last_models,
             board: Board::new(Vec::new(), saved.max_agents.unwrap_or(4), saved.worktree_home()),
@@ -626,7 +629,7 @@ impl App {
         let at = (mouse.x, mouse.y);
         match mouse.kind {
             MouseKind::Down => {
-                if self.click_sidebar(at) {
+                if !self.overlay.get().contains(at.into()) && self.click_sidebar(at) {
                     return;
                 }
                 let now = Instant::now();
