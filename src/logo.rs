@@ -1,7 +1,8 @@
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::Color;
-use ratatui::widgets::Widget;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Widget};
 
 const W: usize = 64;
 const H: usize = 64;
@@ -149,6 +150,25 @@ fn wordmark_pixel(x: usize, y: usize) -> Option<Color> {
 
 impl Widget for OpencodeWordmark {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        // Below the native grid size the pixel letters would lose columns or
+        // rows, so use a plain wordmark instead.
+        if area.width < WORDMARK_W as u16 || area.height < (WORDMARK_H / 2) as u16 {
+            let y = area.y + area.height.saturating_sub(1) / 2;
+            let row = Rect::new(area.x, y, area.width, 1);
+            let text = Line::from(Span::styled(
+                WORDMARK_WORD,
+                Style::default()
+                    .fg(Color::Rgb(235, 239, 244))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            Paragraph::new(text)
+                .alignment(Alignment::Center)
+                .render(row, buf);
+            return;
+        }
         paint_grid(buf, area, WORDMARK_W, WORDMARK_H, 2.0, wordmark_pixel);
     }
 }
@@ -309,6 +329,19 @@ mod tests {
             assert!((0..WORDMARK_H).all(|y| wordmark_pixel(gap_x, y).is_none()));
         }
         assert_eq!(WORDMARK_W, count * WORDMARK_GLYPH_W + (count - 1) * WORDMARK_GAP);
+    }
+
+    #[test]
+    fn wordmark_falls_back_to_text_when_too_small() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 4));
+        OpencodeWordmark.render(Rect::new(0, 0, 40, 4), &mut buffer);
+        let shown: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(shown.contains("opencode"), "{shown}");
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 3));
+        OpencodeWordmark.render(Rect::new(0, 0, 60, 3), &mut buffer);
+        let shown: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(shown.contains("opencode"), "{shown}");
     }
 
     #[test]

@@ -201,6 +201,7 @@ fn draw_antigravity_splash(frame: &mut Frame, app: &App) {
     const CYAN: Color = Color::Rgb(110, 200, 255);
     const MUTED: Color = Color::Rgb(135, 160, 168);
     const MAX_LOGO_H: u16 = 16;
+    const PATH_BUDGET: usize = 40;
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
@@ -228,7 +229,8 @@ fn draw_antigravity_splash(frame: &mut Frame, app: &App) {
         return;
     }
 
-    let effort = title_case(app.effort);
+    let effort = capitalize(app.effort);
+    let path = shorten_path(&app.path, PATH_BUDGET);
     let lines = vec![
         Line::from(vec![
             Span::styled(
@@ -248,7 +250,7 @@ fn draw_antigravity_splash(frame: &mut Frame, app: &App) {
             format!("{} ({effort})", model_short(app)),
             Style::default().fg(CYAN),
         )),
-        Line::from(Span::styled(app.path.clone(), Style::default().fg(MUTED))),
+        Line::from(Span::styled(path, Style::default().fg(MUTED))),
     ];
     let text_h = lines.len() as u16;
     let text_w = lines
@@ -299,31 +301,34 @@ fn draw_antigravity_splash(frame: &mut Frame, app: &App) {
             logo::AntigravityLogo,
             Rect::new(x, y, logo_w, stacked_h),
         );
-        let text_area = Rect::new(
-            body.x + body.width.saturating_sub(text_w) / 2,
-            y + stacked_h + 1,
-            text_w.min(body.width),
-            text_h,
+        let text_area = Rect::new(body.x, y + stacked_h + 1, body.width, text_h);
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
+            text_area,
         );
-        frame.render_widget(Paragraph::new(Text::from(lines)), text_area);
         return;
     }
 
     let text_area = Rect::new(
-        body.x + body.width.saturating_sub(text_w) / 2,
+        body.x,
         body.y + body.height.saturating_sub(text_h) / 2,
-        text_w.min(body.width),
+        body.width,
         text_h.min(body.height),
     );
-    frame.render_widget(Paragraph::new(Text::from(lines)), text_area);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
+        text_area,
+    );
 }
 
-fn title_case(word: &str) -> String {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
+/// Shortens a long path from the left, keeping its final directory names.
+fn shorten_path(path: &str, max: usize) -> String {
+    let chars = path.chars().count();
+    if chars <= max || max < 2 {
+        return path.to_string();
     }
+    let tail: String = path.chars().skip(chars - (max - 2)).collect();
+    format!("…/{tail}")
 }
 
 fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
@@ -3063,11 +3068,15 @@ mod splash_tests {
     use ratatui::buffer::Buffer;
 
     fn splash(provider: ProviderId, width: u16, height: u16) -> Buffer {
+        splash_path(provider, width, height, "~/dev/dani")
+    }
+
+    fn splash_path(provider: ProviderId, width: u16, height: u16, path: &str) -> Buffer {
         let mut app = App::new();
         app.screen = Screen::Splash;
         app.provider = provider;
         app.model = catalog::default_model(provider).id;
-        app.path = "~/dev/dani".into();
+        app.path = path.into();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         terminal.backend().buffer().clone()
@@ -3175,4 +3184,51 @@ mod splash_tests {
             "antigravity should not show the wordmark"
         );
     }
+    #[test]
+    fn opencode_splash_falls_back_to_a_text_wordmark_when_small() {
+        for (width, height) in [(40, 20), (60, 9)] {
+            let buffer = splash(ProviderId::OpencodeGo, width, height);
+            let text = shown(&buffer);
+            assert!(text.contains("opencode"), "{width}x{height}: {text}");
+            assert_eq!(
+                marks(&buffer, light_gray),
+                0,
+                "{width}x{height}: pixel wordmark should not be drawn"
+            );
+        }
+        let wide = splash(ProviderId::OpencodeGo, 80, 24);
+        assert!(!shown(&wide).contains("opencode"), "wordmark should be pixels when it fits");
+    }
+
+    #[test]
+    fn antigravity_long_path_is_shortened_and_centred() {
+        let path = "/home/mlovera/dev/worktrees/dani/feat/opencode-and-antigravity-startup-logos";
+        let expected = "…/opencode-and-antigravity-startup-logos";
+        assert_eq!(expected.chars().count(), 40);
+        for (width, height) in [(80, 24), (60, 20), (46, 24)] {
+            let buffer = splash_path(ProviderId::Antigravity, width, height, path);
+            let text = shown(&buffer);
+            assert!(text.contains(expected), "{width}x{height}: {text}");
+            assert!(!text.contains("/home/mlovera"), "{width}x{height}: {text}");
+        }
+
+        let wide = splash_path(ProviderId::Antigravity, 80, 24, path);
+        assert!(marks(&wide, green) > 0, "peak missing at 80x24");
+
+        let stacked = splash_path(ProviderId::Antigravity, 46, 24, path);
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..46).map(|x| stacked[(x, y)].symbol()).collect())
+            .collect();
+        let row = rows
+            .iter()
+            .find(|row| row.contains("Antigravity ·"))
+            .expect("provider line");
+        // ratatui centres at half-width minus half the line width (ceil).
+        assert_eq!(
+            row.chars().take_while(|ch| *ch == ' ').count(),
+            (46 / 2 - 39 / 2) as usize,
+            "{rows:#?}"
+        );
+    }
+
 }
