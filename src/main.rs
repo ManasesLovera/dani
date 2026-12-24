@@ -120,6 +120,8 @@ fn main() -> io::Result<()> {
         std::process::exit(2);
     }
 
+    // Here rather than in `App::new`, which tests also run.
+    config::ensure_credentials_file();
     app.load_agents();
     app.attach_runner();
 
@@ -280,6 +282,7 @@ fn run<B: Backend>(
         app.drag_scroll();
         app.poll_llm();
         app.poll_usage();
+        app.poll_settings();
         app.poll_tool();
         app.poll_shell();
         app.poll_queue();

@@ -1281,6 +1281,40 @@ pub fn fetch_claude_usage() -> Result<UsageUpdate, String> {
     Ok(parse_claude_usage(&value))
 }
 
+/// Checks an OpenRouter key and its Realtime alpha access. Blocks, and returns
+/// a line to show that never quotes the key.
+pub fn test_openrouter_key(key: &str) -> String {
+    let get = |url: &str| {
+        let response = CLIENT
+            .as_ref()
+            .map_err(Clone::clone)?
+            .get(url)
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .map_err(|err| if err.is_timeout() { "timed out" } else { "request failed" })?;
+        Ok::<u16, String>(response.status().as_u16())
+    };
+    match get("https://openrouter.ai/api/v1/key") {
+        Ok(200) => {
+            let realtime = get("https://openrouter.ai/api/alpha/realtime/models");
+            format!("Key valid · {}", describe_realtime(realtime))
+        }
+        Ok(401) => "Key rejected (HTTP 401)".to_string(),
+        Ok(status) => format!("Could not check the key (HTTP {status})"),
+        Err(err) => format!("Could not check the key: {err}"),
+    }
+}
+
+fn describe_realtime(status: Result<u16, String>) -> String {
+    match status {
+        Ok(200) => "Realtime alpha: available".to_string(),
+        Ok(403) => "Realtime alpha: no access (HTTP 403)".to_string(),
+        Ok(status) => format!("Realtime alpha: unknown (HTTP {status})"),
+        Err(err) => format!("Realtime alpha: unknown ({err})"),
+    }
+}
+
 fn parse_claude_usage(value: &Value) -> UsageUpdate {
     let utilization = |key: &str| {
         value
@@ -2059,6 +2093,13 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn realtime_access_is_described_by_status() {
+        assert!(super::describe_realtime(Ok(200)).ends_with("available"));
+        assert!(super::describe_realtime(Ok(403)).contains("no access"));
+        assert!(super::describe_realtime(Ok(500)).contains("unknown"));
+    }
+
     use super::*;
 
     #[test]

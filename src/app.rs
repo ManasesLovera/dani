@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
@@ -10,7 +11,7 @@ use jiff::ZonedDateTime;
 use ratatui::layout::Rect;
 
 use crate::agents;
-use crate::auth::{self, AuthStatus};
+use crate::auth::{self, AuthStatus, KeySource};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
 use crate::conversation::Conversation;
@@ -131,6 +132,61 @@ pub struct ThemePicker {
     pub selected: usize,
 }
 
+/// The `/settings` popup. No `Debug`: it holds raw keys.
+pub struct Settings {
+    /// The draft of the key saved in the credentials file.
+    pub input: Input,
+    /// True until the draft is edited; a paste then replaces the saved key.
+    untouched: bool,
+    pub path: Option<PathBuf>,
+    env_key: Option<String>,
+    /// Which key is in use, masked.
+    pub source: String,
+    /// Outcome of the last test or failed save.
+    pub result: Option<String>,
+    test: Option<Receiver<String>>,
+}
+
+impl Settings {
+    pub fn new(path: Option<PathBuf>, env_key: Option<String>) -> Self {
+        let saved = path.as_deref().and_then(config::load_openrouter_key);
+        let source = match auth::resolve_openrouter_key(env_key.clone(), path.as_deref()) {
+            Some((key, KeySource::Env)) => format!("env ({})", auth::mask_key(&key)),
+            Some((key, KeySource::File)) => format!("file ({})", auth::mask_key(&key)),
+            None => "not set".to_string(),
+        };
+        Self {
+            input: saved.unwrap_or_default().into(),
+            untouched: true,
+            path,
+            env_key,
+            source,
+            result: None,
+            test: None,
+        }
+    }
+
+    /// Forgets what was said about the previous draft.
+    fn edited(&mut self) {
+        self.untouched = false;
+        self.result = None;
+        self.test = None;
+    }
+
+    /// Inserts a key, leaving out the whitespace that copying may add.
+    fn paste(&mut self, raw: &str) {
+        let key: String = raw.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
+        if key.is_empty() {
+            return;
+        }
+        if self.untouched {
+            self.input.clear();
+        }
+        self.input.insert_str(&key);
+        self.edited();
+    }
+}
+
 pub const COMMANDS: [(&str, &str); 8] = [
     ("Model picker", "Choose a model for the current provider"),
     (
@@ -151,13 +207,14 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 11] = [
+pub const SLASH_COMMANDS: [SlashCommand; 12] = [
     SlashCommand { name: "/attach", arg: Some("<path>"), description: "Attach an image file to the next message" },
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
     SlashCommand { name: "/agents", arg: None, description: "Show agents and their tasks" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
+    SlashCommand { name: "/settings", arg: None, description: "Set the OpenRouter API key" },
     SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
     SlashCommand { name: "/help", arg: None, description: "Show commands and shortcuts" },
@@ -251,6 +308,7 @@ pub struct App {
     pub picker: Option<Picker>,
     pub commands: Option<CommandPalette>,
     pub theme_picker: Option<ThemePicker>,
+    pub settings: Option<Settings>,
     pub theme_choice: usize,
     pub auth_status: [AuthStatus; 3],
     pub tick: u64,
@@ -400,6 +458,7 @@ impl App {
             picker: None,
             commands: None,
             theme_picker: None,
+            settings: None,
             theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
             tick: 0,
@@ -603,7 +662,8 @@ impl App {
             && self.question.is_none()
             && self.picker.is_none()
             && self.commands.is_none()
-            && self.theme_picker.is_none();
+            && self.theme_picker.is_none()
+            && self.settings.is_none();
         if self.agent_prompt.is_none() && quiet {
             self.agent_prompt = self.board.needs_user();
         }
@@ -998,8 +1058,16 @@ impl App {
             return;
         }
 
-        if self.pending_tool.is_some()
-            || self.theme_picker.is_some()
+        if self.pending_tool.is_some() {
+            return;
+        }
+
+        if let Some(settings) = &mut self.settings {
+            settings.paste(&raw);
+            return;
+        }
+
+        if self.theme_picker.is_some()
             || self.commands.is_some()
         {
             return;
@@ -1102,6 +1170,11 @@ impl App {
 
         if self.approval().is_some() {
             self.handle_tool_confirm_key(key);
+            return;
+        }
+
+        if self.settings.is_some() {
+            self.handle_settings_key(key);
             return;
         }
 
@@ -1461,6 +1534,123 @@ impl App {
         }
     }
 
+    fn open_settings(&mut self) {
+        self.picker = None;
+        self.commands = None;
+        self.settings = Some(Settings::new(config::credentials_path(), auth::openrouter_env_key()));
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        match key.code {
+            KeyCode::Esc => self.settings = None,
+            KeyCode::Enter => self.save_settings(),
+            KeyCode::Char('t') if control => self.test_settings_key(),
+            KeyCode::Char('u') if control => {
+                settings.input.clear();
+                settings.edited();
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_whitespace() =>
+            {
+                settings.input.insert_char(c);
+                settings.edited();
+            }
+            KeyCode::Backspace => {
+                settings.input.backspace();
+                settings.edited();
+            }
+            KeyCode::Delete => {
+                settings.input.delete();
+                settings.edited();
+            }
+            KeyCode::Left => {
+                settings.input.left();
+                settings.untouched = false;
+            }
+            KeyCode::Right => {
+                settings.input.right();
+                settings.untouched = false;
+            }
+            KeyCode::Home => {
+                settings.input.home();
+                settings.untouched = false;
+            }
+            KeyCode::End => {
+                settings.input.end();
+                settings.untouched = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Writes the draft and closes the popup; a failure keeps it open.
+    fn save_settings(&mut self) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let saved = match &settings.path {
+            Some(path) => config::save_openrouter_key(path, &settings.input)
+                .map_err(|err| err.to_string()),
+            None => Err("no config directory".to_string()),
+        };
+        if let Err(err) = saved {
+            let message = format!("Could not save the OpenRouter key: {err}");
+            settings.result = Some(message.clone());
+            self.set_notice(message);
+            return;
+        }
+
+        let mut notice = if settings.input.is_empty() {
+            "OpenRouter key cleared from credentials.toml".to_string()
+        } else {
+            format!("OpenRouter key saved: {}", auth::mask_key(&settings.input))
+        };
+        if settings.source.starts_with("env") {
+            notice.push_str(" (env still overrides)");
+        }
+        self.settings = None;
+        self.set_notice(notice);
+    }
+
+    /// Tests the draft, or the environment key without one, off the UI thread.
+    fn test_settings_key(&mut self) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let draft = Some(settings.input.to_string()).filter(|key| !key.is_empty());
+        let env = settings.env_key.as_deref().map(str::trim).filter(|key| !key.is_empty());
+        let Some(key) = draft.or_else(|| env.map(str::to_string)) else {
+            settings.result = Some("No key to test.".to_string());
+            return;
+        };
+        let (tx, rx) = channel();
+        settings.test = Some(rx);
+        settings.result = Some("Testing…".to_string());
+        thread::spawn(move || {
+            let _ = tx.send(llm::test_openrouter_key(&key));
+            llm::wake();
+        });
+    }
+
+    pub fn poll_settings(&mut self) {
+        if let Some(settings) = &mut self.settings
+            && let Some(rx) = &settings.test
+        {
+            match rx.try_recv() {
+                Ok(result) => settings.result = Some(result),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => settings.result = None,
+            }
+            settings.test = None;
+        }
+    }
+
     pub fn theme_slug(&self) -> &'static str {
         theme::THEMES[self.theme_choice.min(theme::THEMES.len() - 1)].0
     }
@@ -1794,6 +1984,7 @@ impl App {
             "/effort" => self.command_effort(argument),
             "/agents" | "/tasks" => self.show_tasks(),
             "/theme" | "/themes" => self.open_theme_picker(),
+            "/settings" => self.open_settings(),
             "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
@@ -1900,7 +2091,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.system(
-            "Commands: /attach <path>, /model, /mode, /effort, /agents, /theme, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /attach <path>, /model, /mode, /effort, /agents, /theme, /settings, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -1949,7 +2140,8 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 11);
+        assert_eq!(names("/").len(), 12);
+        assert_eq!(names("/set"), vec!["/settings"]);
     }
 
     #[test]
@@ -2891,5 +3083,72 @@ mod jump_to_bottom_tests {
         assert_eq!(app.scroll, 0);
         assert_eq!(app.input, "/mod");
         assert!(app.picker.is_none());
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    /// An app with the popup over a temporary credentials file.
+    fn app(name: &str, saved: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dani-settings-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("credentials.toml");
+        config::save_openrouter_key(&path, saved).unwrap();
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.settings = Some(Settings::new(Some(path.clone()), None));
+        (app, path)
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_input(InputEvent::Key(KeyEvent::new(code, modifiers)));
+    }
+
+    fn draft(app: &App) -> &str {
+        app.settings.as_ref().unwrap().input.as_str()
+    }
+
+    #[test]
+    fn a_paste_replaces_the_saved_key_and_enter_saves_it() {
+        let (mut app, path) = app("paste", "sk-or-v1-testold");
+        app.handle_input(InputEvent::Paste(" sk-or-v1-testnew000000wxyz\n".into()));
+        assert_eq!(draft(&app), "sk-or-v1-testnew000000wxyz");
+        assert!(app.input.is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.is_none());
+        assert_eq!(app.active_notice(), Some("OpenRouter key saved: sk-or-v1-…wxyz"));
+        assert_eq!(
+            config::load_openrouter_key(&path).as_deref(),
+            Some("sk-or-v1-testnew000000wxyz")
+        );
+    }
+
+    #[test]
+    fn editing_clearing_and_escape_leave_the_file_alone() {
+        let (mut app, path) = app("esc", "sk-or-v1-test");
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        app.handle_input(InputEvent::Paste("-".into()));
+        assert_eq!(draft(&app), "sk-or-v1-tes-t");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(draft(&app), "");
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(app.settings.as_ref().unwrap().result.as_deref(), Some("No key to test."));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.settings.is_none() && app.input.is_empty());
+        assert_eq!(config::load_openrouter_key(&path).as_deref(), Some("sk-or-v1-test"));
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_popup_and_hides_the_key() {
+        let (mut app, path) = app("fail", "sk-or-v1-test");
+        std::fs::write(&path, "[broken").unwrap();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let notice = app.active_notice().unwrap();
+        assert!(notice.starts_with("Could not save") && !notice.contains("sk-or"));
+        assert_eq!(draft(&app), "sk-or-v1-test");
     }
 }
