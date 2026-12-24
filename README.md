@@ -80,6 +80,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `/mode` | Cycle the provider agent mode |
 | `/effort` | Cycle effort through low, medium, high and xhigh |
 | `/theme` | Open the Claude theme picker |
+| `/sessions` | Switch to another session or a new one; `Ctrl+D` twice deletes one |
 | `/settings` | Set and test the OpenRouter API key, saved in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
 | `/commands` | Open the command palette |
 | `/help` | Show commands |
@@ -227,8 +228,24 @@ own start on the one the main chat uses.
   removed. A task that another has yet to build on is kept.
 - Up to 18 agents work at once: five code and five review agents on OpenCode Go,
   three and three on Antigravity, and one and one on Claude. Other agents work on
-  one task at a time. Tasks are not kept after quitting, so `/quit` asks a second
-  time while some are unfinished.
+  one task at a time. Unfinished tasks keep running after you quit.
+
+### Sessions
+
+Every run of `dani` is a new session with its own chat and task list. Sessions
+that had a prompt, command or task are saved in
+`~/.config/dani/sessions/<folder>/<title>-<id>.json` (`XDG_CONFIG_HOME` is
+respected). Images are not saved.
+
+`/sessions` lists those of every project. Opening one restores its chat, tasks
+and model, and moves dani to its folder. A session can be open in only one dani
+at a time.
+
+`dani sessions`, or `dani agents`, watches all of them full screen: `Up` / `Down`
+or `k` / `j` select, `Enter` opens, `Left` toggles a sidebar, `Ctrl+D` twice
+deletes and `q` quits. To work in a folder of either name, pass `./sessions`.
+Open, current and busy sessions cannot be deleted; git branches and worktrees
+are kept.
 
 ### Task panel
 
@@ -334,6 +351,9 @@ back to the config.
 | `src/tasks.rs` | Task board: steps, scheduling, reviews and notices |
 | `src/workspace.rs` | Git branch and worktree of each coding task |
 | `src/sidebar.rs` | Task panel: list and detail views |
+| `src/sessions.rs` | Session files: saving, listing, deleting |
+| `src/session_picker.rs` | The current session and the `/sessions` popup |
+| `src/viewer.rs` | The `dani sessions` screen |
 | `src/process.rs` | Child processes that stop with everything they started |
 | `src/ui.rs` | Provider-specific chat views, pickers and command palette |
 | `src/llm.rs` | Streaming clients for OpenCode Go, Claude and Antigravity |

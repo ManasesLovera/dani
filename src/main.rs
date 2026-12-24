@@ -17,11 +17,14 @@ mod question;
 mod question_view;
 mod runner;
 mod selection;
+mod session_picker;
+mod sessions;
 mod sidebar;
 mod tasks;
 mod theme;
 mod tools;
 mod ui;
+mod viewer;
 mod workspace;
 
 use std::io::{self, Write, stdout};
@@ -30,7 +33,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use crossterm::cursor::{Hide, Show};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -60,9 +63,19 @@ struct Cli {
     #[arg(long)]
     list_models: bool,
 
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Internal: run the detached task supervisor for this state folder.
     #[arg(long, hide = true)]
     task_runner: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Watch the sessions and tasks of every project.
+    #[command(visible_alias = "agents")]
+    Sessions,
 }
 
 /// Set by SIGTERM, SIGINT or SIGHUP so the TUI restores the terminal before
@@ -96,6 +109,12 @@ fn main() -> io::Result<()> {
         });
     }
 
+    if let Some(Command::Sessions) = cli.command {
+        install_panic_hook();
+        install_signal_handlers();
+        return viewer::run(&TERMINATE);
+    }
+
     let mut app = App::new();
     {
         // No path given: use the current folder, same as passing `.`.
@@ -123,7 +142,7 @@ fn main() -> io::Result<()> {
     // Here rather than in `App::new`, which tests also run.
     config::ensure_credentials_file();
     app.load_agents();
-    app.attach_runner();
+    app.attach_sessions();
 
     install_panic_hook();
     install_signal_handlers();
@@ -160,6 +179,7 @@ fn main() -> io::Result<()> {
     });
     let result = run(&mut terminal, &mut app, &events_rx);
     process::kill_all();
+    app.save_session();
 
     let _ = terminal
         .backend_mut()
@@ -287,6 +307,7 @@ fn run<B: Backend>(
         app.poll_shell();
         app.poll_queue();
         app.poll_tasks();
+        app.autosave();
         app.tick = app.tick.wrapping_add(1);
 
         if app.should_quit {
@@ -302,6 +323,18 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use std::time::Instant;
+
+    #[test]
+    fn sessions_and_agents_open_the_viewer_and_paths_still_work() {
+        for name in ["sessions", "agents"] {
+            let cli = Cli::try_parse_from(["dani", name]).unwrap();
+            assert!(matches!(cli.command, Some(Command::Sessions)), "{name}");
+            assert!(cli.path.is_none());
+        }
+        let cli = Cli::try_parse_from(["dani", "./sessions"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.path.as_deref(), Some(std::path::Path::new("./sessions")));
+    }
 
     #[test]
     fn busy_and_idle_poll_timeouts_are_kept() {

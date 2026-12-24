@@ -1525,22 +1525,8 @@ impl ChatState {
         }
     }
 
-    pub fn into_conversation(&self, worker: &str, def: &AgentDef) -> Conversation {
-        let provider = ProviderId::from_slug(&self.provider).unwrap_or(ProviderId::OpencodeGo);
-        let model = catalog::find_model(provider, &self.model)
-            .unwrap_or_else(|| catalog::default_model(provider))
-            .id;
-        let mut chat = Conversation::new(provider, model, static_effort(&self.effort));
-        chat.mode_index = self.mode_index;
-        chat.mode_override = self.mode_override.as_deref().and_then(|mode| static_mode(provider, mode));
-        chat.cwd = self.cwd.clone();
-        chat.path = self.path.clone();
-        chat.scroll = self.scroll;
-        chat.streaming = self.streaming;
-        chat.pending_tool = self.pending_tool.clone();
-        chat.deny_selected = self.deny_selected;
-        chat.question = self.question.clone();
-        chat.messages = self
+    pub fn chat_messages(&self) -> Vec<ChatMessage> {
+        self
             .messages
             .iter()
             .map(|message| ChatMessage {
@@ -1558,7 +1544,25 @@ impl ChatState {
                 at: message.at.clone(),
                 by: message.by.clone(),
             })
-            .collect();
+            .collect()
+    }
+
+    pub fn into_conversation(&self, worker: &str, def: &AgentDef) -> Conversation {
+        let provider = ProviderId::from_slug(&self.provider).unwrap_or(ProviderId::OpencodeGo);
+        let model = catalog::find_model(provider, &self.model)
+            .unwrap_or_else(|| catalog::default_model(provider))
+            .id;
+        let mut chat = Conversation::new(provider, model, static_effort(&self.effort));
+        chat.mode_index = self.mode_index;
+        chat.mode_override = self.mode_override.as_deref().and_then(|mode| static_mode(provider, mode));
+        chat.cwd = self.cwd.clone();
+        chat.path = self.path.clone();
+        chat.scroll = self.scroll;
+        chat.streaming = self.streaming;
+        chat.pending_tool = self.pending_tool.clone();
+        chat.deny_selected = self.deny_selected;
+        chat.question = self.question.clone();
+        chat.messages = self.chat_messages();
         chat.context_used_pct = self.context_used_pct;
         chat.context_tokens = self.context_tokens;
         chat.session_cost_usd = self.session_cost_usd;

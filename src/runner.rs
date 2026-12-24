@@ -1,6 +1,6 @@
 //! The detached task runner: it owns background tasks so they keep working
-//! after the TUI exits. The TUI talks to it over a Unix socket in a per-project
-//! state directory, and either side can outlive the other.
+//! after the TUI exits. Each session has its own: the TUI talks to it over a
+//! Unix socket in a per-session folder, and either side can outlive the other.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -22,29 +22,28 @@ use crate::catalog::{self, ProviderId};
 use crate::config;
 use crate::conversation::Conversation;
 use crate::question;
+use crate::sessions;
 use crate::tasks::{Board, BoardState};
 use crate::tools::{TaskSpec, ToolCall};
 
-pub const STATE_FILE: &str = "state.json";
 pub const SOCKET_FILE: &str = "runner.sock";
 pub const LOCK_FILE: &str = "runner.lock";
 pub const PID_FILE: &str = "runner.pid";
 const DEFAULT_IDLE_SECS: u64 = 30;
 
-/// Where tasks of a project are remembered: `$XDG_STATE_HOME/dani/<slug>`, or
-/// `~/.local/state/dani/<slug>`.
-pub fn state_dir(cwd: &Path) -> PathBuf {
+/// Where the runner of a session keeps its socket, lock and log:
+/// `$XDG_STATE_HOME/dani/sessions/<id>`, or under `~/.local/state`.
+pub fn state_root() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
         })
         .unwrap_or_else(|| std::env::temp_dir().join("dani-state"));
-    let absolute = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    base.join("dani").join(project_slug(&absolute))
+    base.join("dani").join("sessions")
 }
 
-fn path_hash(text: &str) -> u64 {
+pub fn path_hash(text: &str) -> u64 {
     // FNV-1a keeps two projects or state folders with similar names apart.
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in text.bytes() {
@@ -52,20 +51,6 @@ fn path_hash(text: &str) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
-}
-
-fn project_slug(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("project")
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '-' })
-        .collect::<String>();
-    let name: String = name.trim_matches('-').chars().take(32).collect();
-    let name = name.trim_end_matches('-');
-    let name = if name.is_empty() { "project" } else { name };
-    format!("{name}-{:08x}", path_hash(&path.to_string_lossy()) as u32)
 }
 
 /// The Unix socket path. A state directory can be long enough that placing
@@ -96,18 +81,12 @@ pub fn clean_stale_socket(state_dir: &Path) -> bool {
     fs::remove_file(&path).is_ok()
 }
 
-pub fn load_state(state_dir: &Path) -> Option<BoardState> {
-    let text = fs::read_to_string(state_dir.join(STATE_FILE)).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-pub fn save_state(state_dir: &Path, state: &BoardState) -> io::Result<()> {
-    fs::create_dir_all(state_dir)?;
-    let text = serde_json::to_string(state)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let temporary = state_dir.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
-    fs::write(&temporary, text)?;
-    fs::rename(&temporary, state_dir.join(STATE_FILE))
+/// Writes the board into its session. A session that was deleted stays so.
+fn save_board(base: &Path, id: &str, board: &Board) {
+    let state = board.to_state();
+    if let Err(err) = sessions::update(base, id, None, |session| session.board = state) {
+        eprintln!("dani task runner: could not save the session: {err}");
+    }
 }
 
 /// A call the main chat makes about the task board, in serializable form.
@@ -290,13 +269,12 @@ impl RunnerClient {
     }
 }
 
-/// Makes sure a runner is listening for `cwd`, starting a detached one when
-/// needed. Returns the state directory.
-pub fn ensure_supervisor(cwd: &Path) -> io::Result<PathBuf> {
-    let dir = state_dir(cwd);
-    fs::create_dir_all(&dir)?;
-    if UnixStream::connect(socket_path(&dir)).is_ok() {
-        return Ok(dir);
+/// Makes sure a runner for the session folder `dir` is listening, starting a
+/// detached one that works in `cwd` when needed.
+pub fn ensure_supervisor(cwd: &Path, dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    if UnixStream::connect(socket_path(dir)).is_ok() {
+        return Ok(());
     }
     let exe = std::env::current_exe()?;
     let log = OpenOptions::new()
@@ -307,7 +285,7 @@ pub fn ensure_supervisor(cwd: &Path) -> io::Result<PathBuf> {
     let mut command = Command::new(exe);
     command
         .arg("--task-runner")
-        .arg(&dir)
+        .arg(dir)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
@@ -329,8 +307,8 @@ pub fn ensure_supervisor(cwd: &Path) -> io::Result<PathBuf> {
     });
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(5) {
-        if UnixStream::connect(socket_path(&dir)).is_ok() {
-            return Ok(dir);
+        if UnixStream::connect(socket_path(dir)).is_ok() {
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -340,7 +318,7 @@ pub fn ensure_supervisor(cwd: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-/// Runs the detached runner for a state directory. The current directory is
+/// Runs the detached runner for a state directory, named after its session. The current directory is
 /// the project folder.
 pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     fs::create_dir_all(state_dir)?;
@@ -351,7 +329,7 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
         .open(state_dir.join(LOCK_FILE))?;
     let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if locked != 0 {
-        // Another runner already owns this project.
+        // Another runner already owns this session.
         return Ok(());
     }
 
@@ -374,8 +352,10 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
 
     let (defs, _problems) = agents::load(&cwd, provider);
     let mut board = Board::new(defs, saved_config.worktree_home());
-    if let Some(state) = load_state(state_dir) {
-        board.apply_state(state);
+    let sessions_dir = sessions::base_dir();
+    let id = state_dir.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    if let Some(session) = sessions::load(&sessions_dir, id) {
+        board.apply_state(session.board);
     }
     board.mark_interrupted();
 
@@ -449,8 +429,7 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
         }
         was_active = active > 0;
         if dirty || (active > 0 && last_persist.elapsed() >= Duration::from_millis(500)) {
-            let state = inner.board.to_state();
-            let _ = save_state(state_dir, &state);
+            save_board(&sessions_dir, id, &inner.board);
             dirty = false;
             last_persist = Instant::now();
         }
@@ -458,10 +437,7 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     }
 
     // Save one last time and clean up the socket and pid file.
-    {
-        let state = inner.board.to_state();
-        let _ = save_state(state_dir, &state);
-    }
+    save_board(&sessions_dir, id, &inner.board);
     let _ = fs::remove_file(&sock);
     if fs::read_to_string(state_dir.join(PID_FILE))
         .ok()
@@ -717,9 +693,9 @@ mod tests {
     }
 
     #[test]
-    fn state_survives_a_restart_and_numbers_keep_rising() {
+    fn the_board_survives_a_restart_in_its_session_and_numbers_keep_rising() {
         let dir = temp_dir("state");
-        let state_dir = dir.join("state");
+        let base = dir.join("sessions");
         let project = dir.join("project");
         fs::create_dir_all(&project).unwrap();
         let main = main_chat(&project);
@@ -730,9 +706,13 @@ mod tests {
         );
         assert!(result.starts_with("Started"), "{result}");
         assert_eq!(board.to_state().next_id, 3);
-        save_state(&state_dir, &board.to_state()).unwrap();
+        // The runner never makes a session, so a deleted one stays deleted.
+        save_board(&base, "0a", &board);
+        assert!(sessions::load(&base, "0a").is_none());
+        sessions::update(&base, "0a", Some(&project), |_| {}).unwrap();
+        save_board(&base, "0a", &board);
 
-        let loaded = load_state(&state_dir).expect("state reloads");
+        let loaded = sessions::load(&base, "0a").expect("session reloads").board;
         let mut restored = board_for(&project);
         restored.apply_state(loaded);
         assert_eq!(restored.tasks.len(), 2);
@@ -802,30 +782,6 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
-
-    #[test]
-    fn corrupt_or_missing_state_loads_gracefully() {
-        let dir = temp_dir("corrupt");
-        let state = dir.join("state");
-        assert!(load_state(&state).is_none());
-        fs::create_dir_all(&state).unwrap();
-        fs::write(state.join(STATE_FILE), "{not json").unwrap();
-        assert!(load_state(&state).is_none());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_state_dir_is_stable_and_per_project() {
-        let dir = temp_dir("slug");
-        let a = dir.join("one");
-        let b = dir.join("two");
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
-        assert_eq!(state_dir(&a), state_dir(&a));
-        assert_ne!(state_dir(&a), state_dir(&b));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
 
     #[test]
     fn long_state_paths_still_fit_a_unix_socket() {

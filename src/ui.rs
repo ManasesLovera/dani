@@ -72,6 +72,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         && app.open_question().is_none()
     {
         draw_settings(frame, app, settings, theme);
+    } else if let Some(sessions) = &app.sessions {
+        crate::session_picker::draw(frame, app, sessions, theme);
     } else if let Some(theme_picker) = &app.theme_picker {
         draw_theme_picker(frame, app, theme_picker, theme);
     } else if let Some(picker) = &app.picker {
@@ -2210,6 +2212,7 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
         || app.commands.is_some()
         || app.theme_picker.is_some()
         || app.settings.is_some()
+        || app.sessions.is_some()
     {
         return;
     }
