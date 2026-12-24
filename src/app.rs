@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,11 +14,12 @@ use crate::auth::{self, AuthStatus};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config::{self, Config};
 use crate::images::{self, ClipboardContent, ImageAttachment};
-use crate::input::InputEvent;
+use crate::input::{InputEvent, MouseInput, MouseKind};
 use crate::llm::{
     self, ChatRequest, ChatTurn, ClaudeResume, LlmEvent, NativeCall, NativeReply, TurnRole,
 };
 use crate::question::{self, Outcome};
+use crate::selection::{self, Pos, Region, Selection, Unit};
 use crate::theme;
 use crate::tools::{self, ToolCall};
 
@@ -183,6 +185,21 @@ pub struct App {
     next_image_id: usize,
     /// Brief transient notice shown above the input (e.g. clipboard feedback).
     notice: Option<(String, Instant)>,
+    /// Text being selected with the mouse, or still highlighted after a copy.
+    pub selection: Option<Selection>,
+    /// Selected text the last draw read, ready for the clipboard.
+    pub copied: Option<String>,
+    copy_notice: Option<(String, Instant)>,
+    /// Screen row for the copy notice.
+    pub notice_row: u16,
+    /// Time, cell and count of the last click, to spot double clicks.
+    last_click: Option<(Instant, (u16, u16), u8)>,
+    pub transcript_area: Rect,
+    /// Transcript row on the first line of `transcript_area`.
+    pub transcript_top: usize,
+    pub screen_area: Rect,
+    /// The popup or sheet drawn over the chat; empty without one.
+    pub overlay: Cell<Rect>,
     /// Prompts waiting for the current turn to finish, oldest first.
     pub queue: VecDeque<QueuedPrompt>,
     pub input_area: Rect,
@@ -320,6 +337,15 @@ impl App {
             attachments: Vec::new(),
             next_image_id: 1,
             notice: None,
+            selection: None,
+            copied: None,
+            copy_notice: None,
+            notice_row: 0,
+            last_click: None,
+            transcript_area: Rect::default(),
+            transcript_top: 0,
+            screen_area: Rect::default(),
+            overlay: Cell::default(),
             queue: VecDeque::new(),
             input_area: Rect::default(),
             slash_selected: 0,
@@ -441,9 +467,156 @@ impl App {
 
     pub fn handle_input(&mut self, event: InputEvent) {
         match event {
-            InputEvent::Key(key) => self.handle_key(key),
-            InputEvent::Paste(text) => self.handle_paste(text),
+            InputEvent::Key(key) => {
+                if !is_scroll(&key) {
+                    self.selection = None;
+                }
+                self.handle_key(key);
+            }
+            InputEvent::Paste(text) => {
+                self.selection = None;
+                self.handle_paste(text);
+            }
+            InputEvent::Mouse(mouse) => self.handle_mouse(mouse),
         }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseInput) {
+        if self.screen == Screen::Splash {
+            return;
+        }
+        let at = (mouse.x, mouse.y);
+        match mouse.kind {
+            MouseKind::Down => {
+                let now = Instant::now();
+                let count = match self.last_click {
+                    Some((when, cell, count))
+                        if cell == at && now - when < Duration::from_millis(500) =>
+                    {
+                        (count + 1).min(3)
+                    }
+                    _ => 1,
+                };
+                self.last_click = Some((now, at, count));
+                // OpenCode only selects by dragging.
+                let unit = match count {
+                    _ if self.provider == ProviderId::OpencodeGo => Unit::Char,
+                    1 => Unit::Char,
+                    2 => Unit::Word,
+                    _ => Unit::Line,
+                };
+                let region = self.region_at(at);
+                let pos = self.position(region, at);
+                self.selection =
+                    Some(Selection::new(region, pos, unit, at, self.transcript_area.width));
+            }
+            MouseKind::Drag | MouseKind::Up => {
+                let Some((region, dragging)) =
+                    self.selection.as_ref().map(|held| (held.region, held.dragging))
+                else {
+                    return;
+                };
+                if !dragging {
+                    return;
+                }
+                let focus = self.position(region, at);
+                if let Some(held) = &mut self.selection {
+                    held.pointer = at;
+                    held.focus = focus;
+                    if mouse.kind == MouseKind::Up {
+                        held.dragging = false;
+                        held.copy = held.visible();
+                    }
+                }
+                self.selection = self.selection.take().filter(|held| held.dragging || held.copy);
+            }
+        }
+    }
+
+    /// The part of the screen a selection starting at this cell stays in.
+    fn region_at(&self, (x, y): (u16, u16)) -> Region {
+        let over = |area: Rect| area.contains((x, y).into());
+        let overlay = self.overlay.get();
+        let below = self.transcript_area.bottom();
+        if over(overlay) {
+            Region::Screen(overlay)
+        } else if over(self.transcript_area) {
+            Region::Transcript
+        } else if self.question.is_none() && over(self.input_area) {
+            Region::Screen(self.input_area)
+        } else {
+            let screen = self.screen_area;
+            Region::Screen(Rect::new(
+                screen.x,
+                below,
+                screen.width,
+                screen.bottom().saturating_sub(below),
+            ))
+        }
+    }
+
+    /// The nearest position to a screen cell within `region`.
+    pub fn position(&self, region: Region, (x, y): (u16, u16)) -> Pos {
+        let area = match region {
+            Region::Transcript => self.transcript_area,
+            Region::Screen(area) => area,
+        };
+        let col = x.clamp(area.x, area.right().saturating_sub(1).max(area.x)) - area.x;
+        let row = y.clamp(area.y, area.bottom().saturating_sub(1).max(area.y));
+        let row = match region {
+            Region::Transcript => self.transcript_top + (row - area.y) as usize,
+            Region::Screen(_) => row as usize,
+        };
+        Pos { row, col }
+    }
+
+    /// Scrolls while a drag is held at the edge of the transcript.
+    pub fn drag_scroll(&mut self) {
+        let Some(held) = &self.selection else {
+            return;
+        };
+        if !held.dragging || held.region != Region::Transcript || held.anchor.row == held.focus.row {
+            return;
+        }
+        let y = held.pointer.1;
+        if y <= self.transcript_area.y {
+            self.scroll_up(1);
+        } else if y >= self.transcript_area.bottom() {
+            self.scroll_down(1);
+        }
+    }
+
+    /// Copies what the last draw read. Returns true if there was anything.
+    pub fn copy_selection(&mut self) -> bool {
+        let Some(text) = self.copied.take() else {
+            return false;
+        };
+        let confirmed = selection::copy_to_clipboard(&text);
+        self.copy_done(&text, confirmed);
+        true
+    }
+
+    /// Reports a copy the way each harness does.
+    pub fn copy_done(&mut self, text: &str, confirmed: bool) {
+        let count = text.chars().count();
+        let plural = if count == 1 { "" } else { "s" };
+        let opencode = self.provider == ProviderId::OpencodeGo;
+        let notice = match (opencode, confirmed) {
+            (true, true) => "Copied to clipboard".to_string(),
+            (true, false) => "Sent to the terminal's clipboard".to_string(),
+            (false, true) => format!("copied {count} char{plural} to clipboard"),
+            (false, false) => format!("sent {count} char{plural} to the terminal's clipboard"),
+        };
+        self.copy_notice = Some((notice, Instant::now() + Duration::from_secs(5)));
+        // OpenCode drops the highlight; Claude Code keeps it until a key press.
+        if opencode {
+            self.selection = None;
+        }
+    }
+
+    pub fn active_copy_notice(&self) -> Option<&str> {
+        let (text, expires) = self.copy_notice.as_ref()?;
+        (Instant::now() < *expires).then_some(text.as_str())
     }
 
     pub fn handle_paste(&mut self, raw: String) {
@@ -1852,6 +2025,17 @@ fn close_calls(
 
 fn new_opencode_session() -> String {
     format!("dani-{}", llm::new_session_id())
+}
+
+/// Keys that move the view and leave the text as it is. The wheel arrives as
+/// Alt+W and Alt+S.
+fn is_scroll(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('w' | 's') => key.modifiers.contains(KeyModifiers::ALT),
+        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => true,
+        KeyCode::Home | KeyCode::End => true,
+        _ => false,
+    }
 }
 
 fn is_provider_switch(key: &KeyEvent) -> bool {

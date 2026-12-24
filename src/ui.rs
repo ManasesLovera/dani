@@ -12,6 +12,7 @@ use crate::claude_view;
 use crate::logo;
 use crate::markdown::{self, LinkRegion};
 use crate::question_view;
+use crate::selection::{self, Region};
 use crate::theme::{self, Theme};
 use crate::tools::ToolCall;
 
@@ -30,6 +31,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Block::default().style(Style::default().bg(background)),
         frame.area(),
     );
+
+    app.screen_area = frame.area();
+    app.overlay.set(Rect::default());
 
     match app.screen {
         Screen::Splash => draw_splash(frame, app, theme),
@@ -57,6 +61,75 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else if let Some(commands) = &app.commands {
         draw_command_palette(frame, app, commands, theme);
     }
+
+    draw_screen_selection(frame, app, theme);
+    draw_copy_notice(frame, app, theme);
+}
+
+/// A selection anywhere but in the transcript.
+fn draw_screen_selection(frame: &mut Frame, app: &mut App, theme: Theme) {
+    let Some(mut held) = app.selection.take() else {
+        return;
+    };
+    let Region::Screen(area) = held.region else {
+        app.selection = Some(held);
+        return;
+    };
+    if held.visible() {
+        let input = (area == app.input_area && !app.input.is_empty()).then_some(app.input.as_str());
+        let text = selection::draw_screen(frame.buffer_mut(), &mut held, area, input, theme.selection);
+        match text {
+            Some(text) if !text.is_empty() => {
+                if std::mem::take(&mut held.copy) {
+                    app.copied = Some(text);
+                }
+            }
+            // Nothing there yet; the drag may still reach some text.
+            Some(_) if held.dragging => {}
+            _ => return,
+        }
+    }
+    app.selection = Some(held);
+}
+
+/// OpenCode shows a toast in the corner, Claude Code a line above the input.
+/// Antigravity has no notice of its own and gets the line too.
+fn draw_copy_notice(frame: &mut Frame, app: &App, theme: Theme) {
+    let Some(notice) = app.active_copy_notice() else {
+        return;
+    };
+    let screen = frame.area();
+    if app.provider == ProviderId::OpencodeGo {
+        let info = Color::Rgb(86, 182, 194);
+        let width = (notice.chars().count() as u16 + 6).min(screen.width);
+        let x = screen.right().saturating_sub(width + 2).max(screen.x);
+        let area = Rect::new(x, screen.y + 2, width, 3).intersection(screen);
+        let block = Block::default()
+            .borders(Borders::LEFT | Borders::RIGHT)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(info))
+            .style(Style::default().bg(theme.panel));
+        let text = Line::from(Span::styled(format!("  {notice}"), Style::default().fg(theme.fg)));
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(vec![Line::from(""), text]).block(block), area);
+        return;
+    }
+
+    let overlay = app.overlay.get();
+    let mut y = app.notice_row;
+    if (overlay.y..overlay.bottom()).contains(&y) {
+        y = overlay.y.saturating_sub(1);
+    }
+    let notice = clip(notice, screen.width.saturating_sub(4) as usize);
+    let width = notice.chars().count() as u16;
+    let x = screen.right().saturating_sub(width + 2).max(screen.x);
+    let area = Rect::new(x, y, width, 1).intersection(screen);
+    let color = if app.provider == ProviderId::Claude { theme.accent2 } else { theme.muted };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(Span::styled(notice, Style::default().fg(color).bg(theme.bg))),
+        area,
+    );
 }
 
 fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
@@ -95,7 +168,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let spinner = claude_view::spinner_lines(app, theme);
     let queued = queue_lines(app, theme, width);
     let attached = attachment_lines(app, theme, width);
-    let [transcript, _gap, spinner_rows, queue, top_rule, attach_row, input_row, rule, status, mode_row] =
+    let [transcript, gap, spinner_rows, queue, top_rule, attach_row, input_row, rule, status, mode_row] =
         Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(1),
@@ -111,6 +184,8 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         .areas(frame.area());
 
     draw_transcript(frame, app, transcript, theme);
+    // The row above the input is blank unless prompts are queued there.
+    app.notice_row = if queue.height == 0 { top_rule.y.saturating_sub(1) } else { gap.y };
     frame.render_widget(Paragraph::new(spinner), spinner_rows);
     frame.render_widget(Paragraph::new(queued), queue);
     frame.render_widget(Paragraph::new(attached), attach_row);
@@ -251,7 +326,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let queued = queue_lines(app, theme, frame.area().width);
     let attached = attachment_lines(app, theme, frame.area().width);
-    let [transcript, _gap, queue, hint_row, attach_row, input_row, rule, status_row, hints_row] =
+    let [transcript, gap, queue, hint_row, attach_row, input_row, rule, status_row, hints_row] =
         Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(1),
@@ -268,6 +343,7 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     draw_transcript(frame, app, transcript, theme);
     frame.render_widget(Paragraph::new(queued), queue);
 
+    app.notice_row = gap.y;
     let hint = Paragraph::new(Line::from(vec![
         Span::styled("◐ ", Style::default().fg(theme.effort)),
         Span::styled(app.effort, Style::default().fg(theme.effort)),
@@ -326,12 +402,63 @@ pub fn antigravity_status(app: &App, theme: Theme) -> Line<'static> {
     ])
 }
 
-pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
-    let (lines, links) = if app.provider == ProviderId::Claude {
-        claude_view::transcript_lines(app, theme, area.width)
+fn provider_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
+    if app.provider == ProviderId::Claude {
+        claude_view::transcript_lines(app, theme, width)
     } else {
-        transcript_lines(app, theme, area.width)
+        transcript_lines(app, theme, width)
+    }
+}
+
+/// Wide enough that prose never wraps, to see where the real line breaks are.
+const UNWRAPPED: u16 = 8000;
+
+/// Highlights a transcript selection, and reads its text once released.
+fn draw_transcript_selection(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    lines: Option<&[Line<'static>]>,
+    theme: Theme,
+) {
+    let Some(mut held) = app.selection.take() else {
+        return;
     };
+    if held.region == Region::Transcript {
+        // Another width wraps the text into other rows.
+        if !held.fits(area.width) {
+            return;
+        }
+        if held.dragging {
+            // The text may have moved under the pointer.
+            held.focus = app.position(held.region, held.pointer);
+        }
+        if held.visible() {
+            let claude = app.provider == ProviderId::Claude;
+            let range = selection::draw_transcript(
+                frame.buffer_mut(),
+                &mut held,
+                area,
+                app.transcript_top,
+                claude,
+                theme.selection,
+            );
+            if let Some(lines) = lines {
+                held.copy = false;
+                let (wide, _) = provider_lines(app, theme, UNWRAPPED);
+                let text = selection::transcript_text(lines, &wide, area.width, claude, range);
+                if text.trim().is_empty() {
+                    return;
+                }
+                app.copied = Some(text);
+            }
+        }
+    }
+    app.selection = Some(held);
+}
+
+pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) {
+    let (lines, links) = provider_lines(app, theme, area.width);
     // Scrolling counts screen rows, and a long line wraps into several. Count
     // them the way the paragraph wraps, or the newest lines end up off screen.
     let mut row_of = Vec::with_capacity(lines.len());
@@ -347,10 +474,19 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
     app.scroll = app.scroll.min(max_scroll);
     let scroll = max_scroll - app.scroll;
 
+    let copying = app
+        .selection
+        .as_ref()
+        .is_some_and(|held| held.copy && held.region == Region::Transcript);
+    let kept = copying.then(|| lines.clone());
     let transcript = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     frame.render_widget(transcript, area);
+
+    app.transcript_area = area;
+    app.transcript_top = scroll as usize;
+    draw_transcript_selection(frame, app, area, kept.as_deref(), theme);
 
     let visible: Vec<(u16, u16, u16, &str)> = links
         .iter()
@@ -915,6 +1051,7 @@ fn draw_tool_prompt(frame: &mut Frame, app: &App, call: &ToolCall, theme: Theme)
         height,
     );
     frame.render_widget(Clear, sheet);
+    app.overlay.set(sheet);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), sheet);
 
     let rule = "─".repeat(sheet.width as usize);
@@ -986,6 +1123,7 @@ fn draw_theme_picker(frame: &mut Frame, app: &App, picker: &ThemePicker, theme: 
         height,
     );
     frame.render_widget(Clear, sheet);
+    app.overlay.set(sheet);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), sheet);
 
     let rule = "─".repeat(sheet.width as usize);
@@ -1119,6 +1257,7 @@ fn draw_claude_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Them
         height,
     );
     frame.render_widget(Clear, sheet);
+    app.overlay.set(sheet);
 
     let rule = "─".repeat(sheet.width as usize);
     frame.render_widget(
@@ -1204,6 +1343,7 @@ fn draw_claude_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Them
 fn draw_opencode_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
     let area = centered_rect(76, 70, frame.area());
     frame.render_widget(Clear, area);
+    app.overlay.set(area);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1291,6 +1431,7 @@ fn draw_opencode_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Th
 fn draw_antigravity_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
     let area = frame.area();
     frame.render_widget(Clear, area);
+    app.overlay.set(area);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
 
     let inner = Rect::new(
@@ -1410,6 +1551,7 @@ fn draw_antigravity_picker(frame: &mut Frame, app: &App, picker: &Picker, theme:
 fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette, theme: Theme) {
     let area = centered_rect(62, 45, frame.area());
     frame.render_widget(Clear, area);
+    app.overlay.set(area);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1624,6 +1766,7 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
         height,
     );
     frame.render_widget(Clear, area);
+    app.overlay.set(area);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1697,6 +1840,139 @@ mod layout_tests {
         (0..20)
             .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    use crate::input::{InputEvent, MouseInput, MouseKind};
+
+    fn chat(provider: ProviderId, text: &str) -> App {
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.provider = provider;
+        app.messages = vec![ChatMessage {
+            role: Role::Assistant,
+            text: text.into(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+        }];
+        app
+    }
+
+    fn mouse(app: &mut App, kind: MouseKind, x: u16, y: u16) {
+        app.handle_input(InputEvent::Mouse(MouseInput { kind, x, y }));
+    }
+
+    fn find(rows: &[String], needle: &str) -> (u16, u16) {
+        rows.iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                let at = row.find(needle)?;
+                Some((row[..at].chars().count() as u16, y as u16))
+            })
+            .unwrap_or_else(|| panic!("{needle} not in {rows:#?}"))
+    }
+
+    fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) -> Option<String> {
+        mouse(app, MouseKind::Down, from.0, from.1);
+        mouse(app, MouseKind::Drag, to.0, to.1);
+        screen(app);
+        assert!(app.copied.is_none(), "copied before the release");
+        mouse(app, MouseKind::Up, to.0, to.1);
+        screen(app);
+        app.copied.take()
+    }
+
+    #[test]
+    fn releasing_a_drag_copies_without_wraps_or_gutter() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(
+                provider,
+                "alpha beta gamma delta epsilon zeta eta theta iota\n\n- omega last",
+            );
+            let rows = screen(&mut app);
+            let from = (0, find(&rows, "alpha").1);
+            let (x, y) = find(&rows, "omega");
+            let text = drag(&mut app, from, (x + 4, y)).unwrap();
+            let (first, rest) = text.split_once('\n').unwrap();
+            assert_eq!(first, "alpha beta gamma delta epsilon zeta eta theta iota");
+            assert!(rest.ends_with("omega"), "{text:?}");
+
+            app.copy_done(&text, true);
+            let shown = screen(&mut app).join("\n").to_lowercase();
+            assert!(shown.contains("copied"), "{shown}");
+            // Only OpenCode drops the highlight, the others wait for a key.
+            assert_eq!(app.selection.is_none(), provider == ProviderId::OpencodeGo);
+            app.handle_input(InputEvent::Paste("x".into()));
+            assert!(app.selection.is_none());
+        }
+    }
+
+    #[test]
+    fn a_click_copies_nothing_and_a_double_click_copies_a_word() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "open src/main.rs, please");
+            let (x, y) = find(&screen(&mut app), "main");
+            let mut click = || {
+                mouse(&mut app, MouseKind::Down, x, y);
+                mouse(&mut app, MouseKind::Up, x, y);
+                screen(&mut app);
+                app.copied.take()
+            };
+            assert_eq!(click(), None);
+            let (second, third) = (click(), click());
+            if provider == ProviderId::OpencodeGo {
+                assert_eq!((second, third), (None, None));
+            } else {
+                assert_eq!(second.as_deref(), Some("src/main.rs"));
+                assert_eq!(third.as_deref(), Some("open src/main.rs, please"));
+            }
+        }
+    }
+
+    #[test]
+    fn selection_stays_on_its_text_while_scrolling() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            let (x, y) = find(&screen(&mut app), "item59");
+            mouse(&mut app, MouseKind::Down, x + 5, y);
+            mouse(&mut app, MouseKind::Drag, x, 0);
+            for _ in 0..30 {
+                screen(&mut app);
+                app.drag_scroll();
+            }
+            let rows = screen(&mut app);
+            let top = rows[0].trim().trim_start_matches(|ch: char| !ch.is_alphabetic()).to_string();
+            mouse(&mut app, MouseKind::Up, x, 0);
+            screen(&mut app);
+            let copied = app.copied.take().unwrap();
+            assert!(copied.starts_with(&top), "{top}: {copied}");
+            assert!(copied.ends_with("item59"), "{copied}");
+            assert!(copied.lines().count() > 40, "{copied}");
+        }
+    }
+
+    #[test]
+    fn input_and_popups_can_be_copied() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            let input = "abcdefghij klmnopqrst uvwxyz 0123456789 end";
+            app.input = input.into();
+            screen(&mut app);
+            let area = app.input_area;
+            let end = (area.right() - 1, area.bottom() - 1);
+            assert_eq!(drag(&mut app, (area.x, area.y), end).as_deref(), Some(input));
+
+            app.input = "/mod".into();
+            let rows = screen(&mut app);
+            let (x, y) = find(&rows, "/model");
+            let copied = drag(&mut app, (x, y), (39, y)).unwrap();
+            assert!(copied.starts_with("/model") && !copied.contains('│'), "{copied}");
+        }
     }
 
     #[test]

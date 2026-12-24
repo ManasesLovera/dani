@@ -18,6 +18,8 @@ pub struct Theme {
     pub code: Color,
     pub ok: Color,
     pub warn: Color,
+    /// Behind selected text; None swaps the text and background colours.
+    pub selection: Option<Color>,
     pub prompt: &'static str,
 }
 
@@ -37,6 +39,7 @@ const CLAUDE: Theme = Theme {
     code: Color::Rgb(177, 185, 249),
     ok: Color::Rgb(78, 186, 101),
     warn: Color::Rgb(255, 107, 128),
+    selection: Some(Color::Rgb(25, 76, 127)),
     prompt: "❯",
 };
 
@@ -54,6 +57,7 @@ const OPENCODE: Theme = Theme {
     code: Color::Yellow,
     ok: Color::Rgb(120, 220, 150),
     warn: Color::Rgb(255, 120, 120),
+    selection: None,
     prompt: ">",
 };
 
@@ -71,6 +75,7 @@ const ANTIGRAVITY: Theme = Theme {
     code: Color::Yellow,
     ok: Color::Rgb(120, 220, 170),
     warn: Color::Rgb(255, 120, 120),
+    selection: None,
     prompt: "✦",
 };
 
@@ -88,6 +93,7 @@ const LIGHT: Theme = Theme {
     code: Color::Rgb(87, 105, 247),
     ok: Color::Rgb(30, 130, 60),
     warn: Color::Rgb(190, 50, 50),
+    selection: Some(Color::Rgb(180, 213, 255)),
     prompt: ">",
 };
 
@@ -105,6 +111,7 @@ const DARK_COLORBLIND: Theme = Theme {
     code: Color::Rgb(177, 185, 249),
     ok: Color::Rgb(140, 210, 150),
     warn: Color::Rgb(230, 160, 60),
+    selection: Some(Color::Rgb(25, 76, 127)),
     prompt: ">",
 };
 
@@ -122,6 +129,7 @@ const LIGHT_COLORBLIND: Theme = Theme {
     code: Color::Rgb(87, 105, 247),
     ok: Color::Rgb(30, 130, 60),
     warn: Color::Rgb(190, 120, 20),
+    selection: Some(Color::Rgb(180, 213, 255)),
     prompt: ">",
 };
 
@@ -139,6 +147,7 @@ const DARK_ANSI: Theme = Theme {
     code: Color::LightBlue,
     ok: Color::Green,
     warn: Color::Red,
+    selection: Some(Color::Blue),
     prompt: ">",
 };
 
@@ -156,6 +165,7 @@ const LIGHT_ANSI: Theme = Theme {
     code: Color::Blue,
     ok: Color::Green,
     warn: Color::Red,
+    selection: Some(Color::Cyan),
     prompt: ">",
 };
 

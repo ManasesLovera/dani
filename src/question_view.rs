@@ -72,6 +72,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, theme: Theme) {
     let above = Rect::new(area.x, area.y, area.width, top.saturating_sub(1));
     let below = Rect::new(area.x, area.y + top, area.width, height);
 
+    app.notice_row = top.saturating_sub(1);
     ui::draw_transcript(frame, app, above, theme);
     frame.render_widget(Clear, below);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), below);

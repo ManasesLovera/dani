@@ -10,6 +10,7 @@ mod logo;
 mod markdown;
 mod question;
 mod question_view;
+mod selection;
 mod theme;
 mod tools;
 mod ui;
@@ -28,7 +29,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use app::App;
-use input::InputEvent;
+use input::{InputEvent, MouseInput, MouseKind};
 
 #[derive(Debug, Parser)]
 #[command(name = "dani", version, about = "Rust coding-agent harness")]
@@ -88,8 +89,9 @@ fn main() -> io::Result<()> {
     let _ = out.write_all(b"\x1b[>1u");
     // Enable bracketed paste so dragged files and multi-line pastes stay intact.
     let _ = out.write_all(b"\x1b[?2004h");
-    // Report mouse wheel events (SGR encoding) so the transcript can scroll.
-    let _ = out.write_all(b"\x1b[?1000h\x1b[?1006h");
+    // Report the wheel and left-button drags (SGR encoding), so the transcript
+    // can scroll and selected text can be copied.
+    let _ = out.write_all(b"\x1b[?1002h\x1b[?1006h");
     let _ = out.flush();
 
     let backend = CrosstermBackend::new(out);
@@ -101,7 +103,7 @@ fn main() -> io::Result<()> {
 
     let _ = terminal
         .backend_mut()
-        .write_all(b"\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[<u");
+        .write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[<u");
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, Show)?;
     terminal.show_cursor()?;
@@ -135,6 +137,10 @@ fn run(
 ) -> io::Result<()> {
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
+        if app.copy_selection() {
+            // Show the notice right away.
+            terminal.draw(|frame| ui::draw(frame, app))?;
+        }
 
         let timeout = if app.busy() {
             Duration::from_millis(40)
@@ -143,11 +149,26 @@ fn run(
         };
 
         match keys.recv_timeout(timeout) {
-            Ok(event) => app.handle_input(event),
+            Ok(mut event) => loop {
+                // Drags come in bursts; draw once for all that are waiting.
+                let drag = matches!(
+                    event,
+                    InputEvent::Mouse(MouseInput { kind: MouseKind::Drag, .. })
+                );
+                app.handle_input(event);
+                if !drag {
+                    break;
+                }
+                let Ok(next) = keys.try_recv() else {
+                    break;
+                };
+                event = next;
+            },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
+        app.drag_scroll();
         app.poll_llm();
         app.poll_usage();
         app.poll_tool();
@@ -165,7 +186,7 @@ fn run(
 fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = stdout().write_all(b"\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[<u");
+        let _ = stdout().write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[<u");
         let _ = disable_raw_mode();
         let _ = execute!(stdout(), LeaveAlternateScreen, Show);
         original(info);

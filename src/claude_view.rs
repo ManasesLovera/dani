@@ -782,6 +782,7 @@ pub fn draw_tool_prompt(frame: &mut Frame, app: &App, call: &ToolCall, theme: Th
     let height = (lines.len() as u16 + 1).min(area.height);
     let sheet = Rect::new(area.x, area.y + area.height - height, area.width, height);
     frame.render_widget(Clear, sheet);
+    app.overlay.set(sheet);
     frame.render_widget(Panel::default().style(Style::default().bg(theme.bg)), sheet);
     frame.render_widget(
         Paragraph::new(Span::styled(

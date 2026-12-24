@@ -62,7 +62,9 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `PageUp` / `PageDown` | Scroll the transcript by a page |
 | `Up` / `Down` | Scroll the transcript by one line |
 | `Alt+W` / `Alt+S` | Scroll the transcript up / down (3 lines) |
-| Mouse wheel | Scroll the transcript (hold `Shift` to select text) |
+| Mouse wheel | Scroll the transcript |
+| Mouse drag | Select text and copy it on release; hold at the top or bottom edge to scroll (hold `Shift` for the terminal's own selection) |
+| Double / triple click | Copy a word / a line (Claude and Antigravity views) |
 | `Home` / `End` | Jump to the top / bottom of the transcript |
 | `Shift+Tab` | Switch agent mode for the current provider |
 | `Ctrl+P` | Open the command palette |
@@ -235,6 +237,7 @@ back to the config.
 | `src/tools.rs` | Local bash/read/write tools and permission-mode gating |
 | `src/theme.rs` | Claude, OpenCode and Antigravity colour themes |
 | `src/input.rs` | Raw key and bracketed-paste parser |
+| `src/selection.rs` | Mouse text selection and copying to the clipboard |
 | `src/images.rs` | Image attachment loader, clipboard reader, and base64 encoder |
 | `src/logo.rs` | Half-block renderer for the pixel logo |
 | `src/catalog.rs` | Providers and model catalog |

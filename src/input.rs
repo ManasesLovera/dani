@@ -11,6 +11,22 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 pub enum InputEvent {
     Key(KeyEvent),
     Paste(String),
+    Mouse(MouseInput),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKind {
+    Down,
+    Drag,
+    Up,
+}
+
+/// The left button; positions are zero-based screen cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseInput {
+    pub kind: MouseKind,
+    pub x: u16,
+    pub y: u16,
 }
 
 pub fn spawn_key_reader() -> Receiver<InputEvent> {
@@ -104,6 +120,12 @@ impl Parser {
                         self.in_paste = true;
                         self.paste_buf.clear();
                         continue;
+                    }
+
+                    if let Some(mouse) = parse_mouse(&self.buffer[..=end])
+                        && tx.send(InputEvent::Mouse(mouse)).is_err()
+                    {
+                        return false;
                     }
 
                     if let Some(key) = parse_csi(&self.buffer[..=end])
@@ -249,6 +271,27 @@ fn trailing_prefix_len(buf: &[u8], needle: &[u8]) -> usize {
         }
     }
     0
+}
+
+/// Left button reports: ESC [ < button ; x ; y, then M (down or drag) or m (up).
+fn parse_mouse(sequence: &[u8]) -> Option<MouseInput> {
+    let body = std::str::from_utf8(sequence).ok()?.strip_prefix("\x1b[<")?;
+    let release = body.ends_with('m');
+    let mut fields = body
+        .strip_suffix(['M', 'm'])?
+        .split(';')
+        .map(|field| field.parse::<u16>().ok());
+    let (button, x, y) = (fields.next()??, fields.next()??, fields.next()??);
+    // Bits 2 to 4 hold the modifiers and bit 5 marks motion.
+    if button & !0b111100 != 0 {
+        return None;
+    }
+    let kind = match (release, button & 32 != 0) {
+        (true, _) => MouseKind::Up,
+        (false, true) => MouseKind::Drag,
+        (false, false) => MouseKind::Down,
+    };
+    Some(MouseInput { kind, x: x.checked_sub(1)?, y: y.checked_sub(1)? })
 }
 
 fn parse_csi(sequence: &[u8]) -> Option<KeyEvent> {
@@ -402,7 +445,7 @@ mod tests {
             .into_iter()
             .filter_map(|event| match event {
                 InputEvent::Key(key) => Some(key),
-                InputEvent::Paste(_) => None,
+                InputEvent::Paste(_) | InputEvent::Mouse(_) => None,
             })
             .collect()
     }
@@ -442,9 +485,20 @@ mod tests {
         let wheel_down = keys(b"\x1b[<65;10;5M");
         assert_eq!(wheel_down[0].code, KeyCode::Char('s'));
 
-        // Clicks and releases are ignored.
+        // Clicks are not keys.
         assert!(keys(b"\x1b[<0;10;5M").is_empty());
         assert!(keys(b"\x1b[<0;10;5m").is_empty());
+    }
+
+    #[test]
+    fn left_button_reports_are_mouse_events() {
+        let mouse = |kind| InputEvent::Mouse(MouseInput { kind, x: 9, y: 4 });
+        assert_eq!(
+            events(&[b"\x1b[<0;10;5M\x1b[<32;10", b";5M\x1b[<0;10;5m"]),
+            [mouse(MouseKind::Down), mouse(MouseKind::Drag), mouse(MouseKind::Up)]
+        );
+        // Middle, right, and motion without a button.
+        assert!(events(&[b"\x1b[<1;10;5M\x1b[<2;10;5M\x1b[<35;10;5M"]).is_empty());
     }
 
     #[test]

@@ -5,8 +5,7 @@
 //! marker characters before rendering (zero width, so wrapping and table
 //! layout stay correct), then read the markers back out of the rendered lines.
 //! That yields the on-screen cell range of each link, which `apply_links`
-//! turns into OSC 8 terminal hyperlinks (Ctrl+click in most terminals). No
-//! mouse capture is needed, so normal text selection keeps working.
+//! turns into OSC 8 terminal hyperlinks (Ctrl+click in most terminals).
 
 use std::num::NonZeroU16;
 
