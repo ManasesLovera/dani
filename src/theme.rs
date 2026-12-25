@@ -361,7 +361,7 @@ impl Theme {
     }
 }
 
-fn is_light(color: Color) -> bool {
+pub(crate) fn is_light(color: Color) -> bool {
     match color {
         Color::White => true,
         Color::Rgb(r, g, b) => 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 128.0,
