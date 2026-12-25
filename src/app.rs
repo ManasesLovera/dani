@@ -1507,6 +1507,7 @@ impl App {
         if self.theme_picker.is_some()
             || self.sessions.is_some()
             || self.commands.is_some()
+            || self.usage.is_some()
         {
             return;
         }

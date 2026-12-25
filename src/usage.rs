@@ -740,6 +740,17 @@ mod tests {
     }
 
     #[test]
+    fn pasting_while_open_does_not_leak_into_the_chat_input() {
+        let mut app = seeded(ProviderId::Claude);
+        app.open_usage();
+        app.handle_paste("hidden text".into());
+        assert!(app.input.is_empty());
+        assert!(app.usage.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
     fn scrolling_keys_move_the_body_and_ctrl_or_alt_are_ignored() {
         let mut app = seeded(ProviderId::Claude);
         app.open_usage();
