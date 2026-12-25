@@ -151,8 +151,12 @@ fn main() -> io::Result<()> {
     let mut out = stdout();
     execute!(out, EnterAlternateScreen, Hide)?;
     // Ask for the kitty keyboard protocol (disambiguate only) so terminals can
-    // report Shift+Enter; terminals without support ignore it.
+    // report Shift+Enter and Ctrl+Enter; terminals without support ignore it.
     let _ = out.write_all(b"\x1b[>1u");
+    // xterm modifyOtherKeys level 2 covers terminals and multiplexers (xterm,
+    // tmux) that report extended keys in the tilde form but not kitty's CSI u
+    // form; terminals that do not implement it ignore this.
+    let _ = out.write_all(b"\x1b[>4;2m");
     // Enable bracketed paste so dragged files and multi-line pastes stay intact.
     let _ = out.write_all(b"\x1b[?2004h");
     // Report the wheel and left-button drags (SGR encoding), so the transcript
@@ -183,7 +187,7 @@ fn main() -> io::Result<()> {
 
     let _ = terminal
         .backend_mut()
-        .write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[<u");
+        .write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[>4m\x1b[<u");
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, Show)?;
     terminal.show_cursor()?;
@@ -391,7 +395,7 @@ mod tests {
 fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = stdout().write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[<u");
+        let _ = stdout().write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[>4m\x1b[<u");
         let _ = disable_raw_mode();
         let _ = execute!(stdout(), LeaveAlternateScreen, Show);
         original(info);

@@ -56,11 +56,11 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `Ctrl+V` / `Alt+V` | Paste an image (or text) from the system clipboard |
 | Drag and drop | Drop image files (PNG, JPEG, GIF, WebP) into the terminal to attach them |
 | `!<command>` | Run a shell command directly, without the model, which sees the command and its output with your next message |
-| `Shift+Enter` or `Ctrl+J` | Insert a newline (`Shift+Enter` needs a terminal with kitty keyboard protocol support) |
+| `Shift+Enter` or `Ctrl+J` | Insert a newline (`Shift+Enter` needs a terminal with extended key support: kitty keyboard protocol or xterm modifyOtherKeys) |
 | `Left` / `Right` | Move the input cursor one character |
 | `Up` / `Down` | Move the input cursor one line |
 | `Home` / `End` | Move the input cursor to the start / end of the current line |
-| `Ctrl+Enter` / `Ctrl+End` | Jump to the bottom of the transcript (`Ctrl+Enter` needs a terminal with kitty keyboard protocol support) |
+| `Ctrl+Enter` / `Ctrl+End` | Jump to the bottom of the transcript (`Ctrl+Enter` needs a terminal with extended key support: kitty keyboard protocol or xterm modifyOtherKeys) |
 | `Ctrl+Home` | Jump to the top of the transcript |
 | `Delete` | Delete the character after the input cursor |
 | `Alt+Enter` (or `Enter` while dani is working) | Queue the message; it is sent when the current turn ends, or right away if dani is idle |

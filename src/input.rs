@@ -331,6 +331,7 @@ fn parse_csi(sequence: &[u8]) -> Option<KeyEvent> {
             let codepoint = parts
                 .next()
                 .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.split(':').next())
                 .and_then(|value| value.parse::<u32>().ok())?;
 
             match codepoint {
@@ -386,7 +387,7 @@ fn parse_csi(sequence: &[u8]) -> Option<KeyEvent> {
 
 fn parse_modifiers(body: &[u8]) -> KeyModifiers {
     // CSI modifier parameters are the second parameter: key;modifiers;event.
-    // This also covers arrows, Tab/BackTab (Z), KitK keyboard (u), and
+    // This also covers arrows, Tab/BackTab (Z), kitty keyboard (u), and
     // modifyOtherKeys (~) encodings.
     let Some(value) = body.split(|byte| *byte == b';').nth(1) else {
         return KeyModifiers::NONE;
@@ -399,16 +400,23 @@ fn parse_modifiers(body: &[u8]) -> KeyModifiers {
         return KeyModifiers::NONE;
     };
 
-    match value {
-        2 => KeyModifiers::SHIFT,
-        3 => KeyModifiers::ALT,
-        4 => KeyModifiers::SHIFT | KeyModifiers::ALT,
-        5 => KeyModifiers::CONTROL,
-        6 => KeyModifiers::SHIFT | KeyModifiers::CONTROL,
-        7 => KeyModifiers::ALT | KeyModifiers::CONTROL,
-        8 => KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
-        _ => KeyModifiers::NONE,
+    // The parameter is 1 + a bit mask: shift 1, alt 2, ctrl 4, super 8,
+    // hyper 16, meta 32, caps lock 64, num lock 128. Lock keys accompany
+    // Ctrl+Enter when Caps Lock or Num Lock is on, so decode the bits rather
+    // than matching whole values (69, 133, ...). Modifiers dani does not bind
+    // (super, hyper, meta, locks) are ignored.
+    let bits = value.saturating_sub(1);
+    let mut modifiers = KeyModifiers::NONE;
+    if bits & 0b001 != 0 {
+        modifiers |= KeyModifiers::SHIFT;
     }
+    if bits & 0b010 != 0 {
+        modifiers |= KeyModifiers::ALT;
+    }
+    if bits & 0b100 != 0 {
+        modifiers |= KeyModifiers::CONTROL;
+    }
+    modifiers
 }
 
 fn utf8_len(first: u8) -> Option<usize> {
@@ -552,6 +560,30 @@ mod tests {
         let typed = keys(b"\x1b[13;5:1u");
         assert_eq!(typed[0].code, KeyCode::Enter);
         assert_eq!(typed[0].modifiers, KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn ctrl_enter_survives_lock_modifiers_event_types_and_alternate_keys() {
+        // Caps Lock (64), Num Lock (128), or both (64 + 128) add to the bit
+        // mask on top of Ctrl (4), encoded as 1 + modifiers.
+        for sequence in [
+            &b"\x1b[13;69u"[..],
+            &b"\x1b[13;133u"[..],
+            &b"\x1b[13;197u"[..],
+            &b"\x1b[13;5:2u"[..],
+            &b"\x1b[13;5:3u"[..],
+            &b"\x1b[13:13;5u"[..],
+            &b"\x1b[27;69;13~"[..],
+            &b"\x1b[27;5;13~"[..],
+        ] {
+            let key = &keys(sequence)[0];
+            assert_eq!(key.code, KeyCode::Enter, "{sequence:?}");
+            assert_eq!(key.modifiers, KeyModifiers::CONTROL, "{sequence:?}");
+        }
+
+        // Lock-only modifiers do not turn Enter into Ctrl+Enter.
+        let locked = keys(b"\x1b[13;65u");
+        assert_eq!(locked[0].modifiers, KeyModifiers::NONE);
     }
 
     #[test]
