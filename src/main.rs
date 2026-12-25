@@ -7,6 +7,7 @@ mod compact;
 mod config;
 mod conversation;
 mod guard;
+mod herdr;
 mod images;
 mod input;
 mod input_box;
@@ -171,6 +172,7 @@ fn main() -> io::Result<()> {
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
+    app.herdr = herdr::Reporter::from_env();
 
     let keys = input::spawn_key_reader();
     let (events_tx, events_rx) = channel();
@@ -188,6 +190,7 @@ fn main() -> io::Result<()> {
     let result = run(&mut terminal, &mut app, &events_rx);
     process::kill_all();
     app.save_session();
+    app.herdr.release();
 
     let _ = terminal
         .backend_mut()
@@ -261,6 +264,7 @@ fn run<B: Backend>(
         if TERMINATE.load(Ordering::Relaxed) {
             app.should_quit = true;
         }
+        app.report_herdr();
         terminal
             .draw(|frame| ui::draw(frame, app))
             .map_err(|err| io::Error::other(err.to_string()))?;

@@ -871,6 +871,28 @@ impl Board {
         self.count(State::Running) + self.count(State::Queued)
     }
 
+    /// True while any task is moving: running, or queued behind work that is.
+    /// Tasks stuck behind a failed, stopped or needs-you dependency do not
+    /// count.
+    pub fn working(&self) -> bool {
+        (0..self.tasks.len()).any(|index| self.progressing(index, 0))
+    }
+
+    fn progressing(&self, index: usize, depth: usize) -> bool {
+        if depth > self.tasks.len() {
+            return false;
+        }
+        let task = &self.tasks[index];
+        match task.state {
+            State::Running => true,
+            State::Queued => match self.waits_for(task) {
+                None => true,
+                Some(id) => self.index(id).is_some_and(|index| self.progressing(index, depth + 1)),
+            },
+            _ => false,
+        }
+    }
+
     /// The first task whose agent waits for an approval or an answer.
     pub fn needs_user(&self) -> Option<usize> {
         self.tasks.iter().find(|task| task.needs_user()).map(|task| task.id)
@@ -6543,5 +6565,56 @@ pub mod tests {
         assert!(old.sandbox_prompt.is_none());
         assert_eq!(old.sandbox_consent, crate::sandbox::Consent::Unasked);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn working_tracks_running_and_progressing_queued_tasks() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        assert!(!app.board.working());
+        create(
+            &mut app,
+            &[("one", &["general"], None), ("two", &["general"], Some("one"))],
+        );
+        assert!(app.board.working());
+        app.board.tasks[0].state = State::Running;
+        assert!(app.board.working());
+        // With "one" done, "two" has nothing left to wait for.
+        app.board.tasks[0].state = State::Done;
+        assert!(app.board.working());
+        app.board.tasks[1].state = State::Stopped;
+        assert!(!app.board.working());
+        app.board.tasks[0].state = State::Failed;
+        assert!(!app.board.working());
+    }
+
+    #[test]
+    fn queued_tasks_behind_ended_dependencies_are_not_working() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        create(
+            &mut app,
+            &[("one", &["general"], None), ("two", &["general"], Some("one"))],
+        );
+        assert!(app.board.working());
+        for state in [State::Failed, State::Stopped, State::NeedsYou] {
+            app.board.tasks[0].state = state;
+            assert!(!app.board.working(), "{state:?}");
+        }
+        app.board.tasks[0].state = State::Running;
+        assert!(app.board.working());
+        app.board.tasks[0].state = State::Queued;
+        // "one" is queued with nothing to wait for, so both are progressing.
+        assert!(app.board.working());
+        app.board.tasks[1].state = State::Done;
+        app.board.tasks[0].state = State::Done;
+        assert!(!app.board.working());
+    }
+
+    #[test]
+    fn working_terminates_on_a_dependency_cycle() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        create(&mut app, &[("one", &["general"], None)]);
+        let id = app.board.tasks[0].id;
+        app.board.tasks[0].after = Some(id);
+        assert!(!app.board.working());
     }
 }

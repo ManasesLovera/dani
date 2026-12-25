@@ -412,6 +412,7 @@ back to the config.
 | `src/session_picker.rs` | The current session and the `/sessions` popup |
 | `src/viewer.rs` | The `dani sessions` screen |
 | `src/process.rs` | Child processes that stop with everything they started |
+| `src/herdr.rs` | Herdr pane state and release reporting |
 | `src/ui.rs` | Provider-specific chat views, pickers and command palette |
 | `src/llm.rs` | Streaming clients for OpenCode Go, Claude and Antigravity |
 | `src/claude_view.rs` | Claude Code-style transcript, spinner and approval sheet |
