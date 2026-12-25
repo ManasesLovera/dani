@@ -419,6 +419,7 @@ pub mod tests {
             urgent: false,
             outbox: None,
             asked_verdict: false,
+            review_approved: false,
             elapsed_ms: None,
             ended: false,
         }
