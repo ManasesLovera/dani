@@ -207,9 +207,15 @@ mod tests {
         let done = output(&mut shell("echo hi; sleep 30"), Duration::from_millis(200), &never).unwrap();
         assert_eq!((done.code, done.stdout), (Some(124), b"hi\n".to_vec()));
 
+        let pid_file = std::env::temp_dir().join(format!("dani-bg-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("echo up; sleep 8 & echo $! > '{}'", pid_file.display());
         let started = Instant::now();
-        let done = output(&mut shell("echo up; sleep 8 &"), Duration::from_secs(20), &never).unwrap();
+        let done = output(&mut shell(&script), Duration::from_secs(20), &never).unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!((done.code, done.stdout), (Some(0), b"up\n".to_vec()));
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(Command::new("kill").args(["-KILL", pid.trim()]).status().unwrap().success());
+        let _ = std::fs::remove_file(&pid_file);
     }
 }
