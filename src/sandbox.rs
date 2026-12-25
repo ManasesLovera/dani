@@ -590,12 +590,22 @@ impl Sandbox {
     }
 }
 
-/// Runs as the calling user inside rootless Podman via `--userns=keep-id`, so
-/// the bind-mounted workspace stays writable. Docker and rootful Podman map an
-/// explicit non-root uid/gid. The container never runs as root.
+/// Runs as the calling user inside rootless Podman via `--userns=keep-id`
+/// plus an explicit `--user`, so the bind-mounted workspace stays writable.
+/// Podman 5.x's `keep-id` does not override an image `USER` (the image here
+/// has `USER 1000:1000`), which would run as container UID 1000 on a host
+/// whose user is not 1000 and make the host-owned bind mounts read-only; the
+/// explicit `--user` fixes that and is harmless on Podman 6.x. Docker and
+/// rootful Podman map an explicit non-root uid/gid. The container never runs
+/// as root. Running dani as root is not a supported path: the host-owned
+/// workspace would still be owned by root inside the container.
 fn identity_args(kind: RuntimeKind, euid: u32, egid: u32) -> Vec<String> {
     if kind == RuntimeKind::Podman && euid != 0 {
-        vec!["--userns=keep-id".to_string()]
+        vec![
+            "--userns=keep-id".to_string(),
+            "--user".to_string(),
+            format!("{euid}:{egid}"),
+        ]
     } else if euid != 0 {
         vec!["--user".to_string(), format!("{euid}:{egid}")]
     } else {
@@ -731,7 +741,10 @@ mod tests {
 
     #[test]
     fn identity_args_never_run_as_container_root() {
-        assert_eq!(identity_args(RuntimeKind::Podman, 1000, 1000), strs(&["--userns=keep-id"]));
+        assert_eq!(
+            identity_args(RuntimeKind::Podman, 1000, 1000),
+            strs(&["--userns=keep-id", "--user", "1000:1000"])
+        );
         assert_eq!(
             identity_args(RuntimeKind::Podman, 0, 0),
             strs(&["--user", "1000:1000"])
@@ -741,6 +754,15 @@ mod tests {
             strs(&["--user", "1234:5678"])
         );
         assert_eq!(identity_args(RuntimeKind::Docker, 0, 0), strs(&["--user", "1000:1000"]));
+    }
+
+    #[test]
+    fn rootless_podman_user_overrides_the_image_user_for_non_1000_hosts() {
+        // Podman 5.x leaves the image USER 1000 in place with only keep-id,
+        // breaking bind mounts for hosts whose uid is not 1000. The explicit
+        // --user makes the process run as the host uid instead.
+        let args = identity_args(RuntimeKind::Podman, 1001, 1002);
+        assert_eq!(args, strs(&["--userns=keep-id", "--user", "1001:1002"]));
     }
 
     #[test]
@@ -790,13 +812,16 @@ mod tests {
             engagement.display()
         )));
 
-        // Identity: rootless Podman uses keep-id, never --user.
+        // Identity: rootless Podman uses keep-id plus an explicit --user so
+        // the image USER 1000 does not win on Podman 5.x.
         let euid = unsafe { libc::geteuid() };
+        let user = argv.iter().position(|arg| arg == "--user").expect("--user");
         if euid != 0 {
             assert!(argv.contains(&"--userns=keep-id".to_string()));
-            assert!(!argv.contains(&"--user".to_string()));
+            let egid = unsafe { libc::getegid() };
+            assert_eq!(argv[user + 1], format!("{euid}:{egid}"));
         } else {
-            assert_eq!(argv.iter().position(|arg| arg == "--user").map(|at| argv[at + 1].as_str()), Some("1000:1000"));
+            assert_eq!(argv[user + 1], "1000:1000");
         }
 
         // Image precedes the command.
@@ -918,12 +943,21 @@ mod tests {
             "--memory=2048m",
             "--cpus=2.0",
             "--userns=keep-id",
+            "--user",
         ] {
             if flag == "--userns=keep-id" && unsafe { libc::geteuid() } == 0 {
                 continue;
             }
             assert!(run.contains(&flag.to_string()), "run lacks {flag}: {run:?}");
         }
+        let user = run.iter().position(|arg| arg == "--user").expect("--user");
+        let euid = unsafe { libc::geteuid() };
+        let expected_user = if euid != 0 {
+            format!("{euid}:{}", unsafe { libc::getegid() })
+        } else {
+            "1000:1000".to_string()
+        };
+        assert_eq!(run[user + 1], expected_user);
         assert!(run.contains(&"/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777".to_string()));
         let source = fs::canonicalize(&project).unwrap();
         assert!(run.contains(&format!(
