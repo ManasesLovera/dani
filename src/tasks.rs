@@ -72,9 +72,10 @@ enum Phase {
 }
 
 pub struct Step {
-    /// Who does it. `coder` and `reviewer` steps share per-provider caps;
-    /// other workers run one at a time. `coder#2` is a second worker that
-    /// follows the `coder` definition, `coder@glm-5.4` one on that model.
+    /// Who does it. The built-in roles (`coder`, `reviewer`, `general`,
+    /// `planner`, `cyber`) share per-provider caps; other agents run one at a
+    /// time per worker key. `coder#2` is a second worker that follows the
+    /// `coder` definition, `coder@glm-5.4` one on that model.
     pub worker: String,
     def: AgentDef,
     pub chat: Option<Conversation>,
@@ -153,26 +154,38 @@ fn worker_with_model(worker: &str, model: &ModelInfo) -> String {
     }
 }
 
-/// The two roles with parallel caps; other agents keep worker exclusivity.
+/// The roles with parallel caps; other agents keep worker exclusivity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotRole {
     Code,
     Review,
+    General,
+    Planner,
+    Cyber,
 }
 
 fn slot_role(worker: &str) -> Option<SlotRole> {
     match parse_worker(worker).0 {
         "coder" => Some(SlotRole::Code),
         "reviewer" => Some(SlotRole::Review),
+        "general" => Some(SlotRole::General),
+        "planner" => Some(SlotRole::Planner),
+        "cyber" => Some(SlotRole::Cyber),
         _ => None,
     }
 }
 
 /// How many steps of one role may run at once on a provider.
-fn role_capacity(provider: ProviderId) -> usize {
+fn role_capacity(provider: ProviderId, role: SlotRole) -> usize {
     match provider {
-        ProviderId::OpencodeGo => 5,
-        ProviderId::Antigravity => 3,
+        ProviderId::OpencodeGo => match role {
+            SlotRole::Code | SlotRole::Review | SlotRole::General => 10,
+            SlotRole::Planner | SlotRole::Cyber => 5,
+        },
+        ProviderId::Antigravity => match role {
+            SlotRole::Code | SlotRole::Review => 3,
+            SlotRole::General | SlotRole::Planner | SlotRole::Cyber => 1,
+        },
         ProviderId::Claude => 1,
     }
 }
@@ -1861,7 +1874,7 @@ impl Board {
                             }) == provider
                     })
                     .count();
-                used < role_capacity(provider)
+                used < role_capacity(provider, role)
             }
             None => !busy(&step.worker),
         };
@@ -2876,11 +2889,11 @@ pub mod tests {
     /// scheduler start what it can, and checks exactly `expected` run at once.
     fn check_role_cap(provider: ProviderId, role: &str, expected: usize) {
         use std::sync::atomic::Ordering;
-        assert!(expected < 6, "test needs fewer than seven tasks");
+        let titles = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+        assert!(expected < titles.len(), "test needs at most eleven tasks");
         let (mut app, open) = held_app();
         app.provider = provider;
         app.model = catalog::default_model(provider).id;
-        let titles = ["a", "b", "c", "d", "e", "f"];
         let steps = [role];
         let specs: Vec<(&str, &[&str], Option<&str>)> =
             titles[..=expected].iter().map(|title| (*title, &steps[..], None)).collect();
@@ -2895,9 +2908,25 @@ pub mod tests {
     }
 
     #[test]
-    fn opencode_go_runs_five_coders_and_five_reviewers() {
-        check_role_cap(ProviderId::OpencodeGo, "coder", 5);
-        check_role_cap(ProviderId::OpencodeGo, "reviewer", 5);
+    fn opencode_go_runs_ten_coders_and_ten_reviewers() {
+        check_role_cap(ProviderId::OpencodeGo, "coder", 10);
+        check_role_cap(ProviderId::OpencodeGo, "reviewer", 10);
+    }
+
+    #[test]
+    fn opencode_go_runs_general_planner_and_cyber_in_parallel() {
+        check_role_cap(ProviderId::OpencodeGo, "general", 10);
+        check_role_cap(ProviderId::OpencodeGo, "planner", 5);
+        check_role_cap(ProviderId::OpencodeGo, "cyber", 5);
+    }
+
+    #[test]
+    fn other_providers_run_general_planner_and_cyber_one_at_a_time() {
+        for provider in [ProviderId::Antigravity, ProviderId::Claude] {
+            for role in ["general", "planner", "cyber"] {
+                check_role_cap(provider, role, 1);
+            }
+        }
     }
 
     #[test]
@@ -2936,12 +2965,12 @@ pub mod tests {
         for (main, expected) in [
             (ProviderId::Claude, 1),
             (ProviderId::Antigravity, 3),
-            (ProviderId::OpencodeGo, 5),
+            (ProviderId::OpencodeGo, 10),
         ] {
             let (mut app, open) = held_app();
             app.provider = main;
             app.model = catalog::default_model(main).id;
-            let titles = ["a", "b", "c", "d", "e", "f"];
+            let titles = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
             let steps = ["coder"];
             let specs: Vec<(&str, &[&str], Option<&str>)> =
                 titles[..=expected].iter().map(|title| (*title, &steps[..], None)).collect();
@@ -2959,7 +2988,7 @@ pub mod tests {
     }
 
     #[test]
-    fn every_provider_and_role_fills_up_to_eighteen_agents() {
+    fn every_provider_and_role_fills_up_to_twenty_agents() {
         use std::sync::atomic::Ordering;
         let (mut app, open) = held_app();
         app.provider = ProviderId::OpencodeGo;
@@ -2975,8 +3004,8 @@ pub mod tests {
             }
         }
         turn(&mut app);
-        assert_eq!(app.board.count(State::Running), 18);
-        assert_eq!(app.board.count(State::Queued), 36 - 18);
+        assert_eq!(app.board.count(State::Running), 20);
+        assert_eq!(app.board.count(State::Queued), 36 - 20);
         open.store(true, Ordering::Relaxed);
         run_until(&mut app, settled);
         assert_eq!(app.board.count(State::Done), 36);
@@ -2986,13 +3015,22 @@ pub mod tests {
     fn other_workers_still_run_one_at_a_time_per_worker_key() {
         use std::sync::atomic::Ordering;
         let (mut app, open) = held_app();
+        let mut custom = app
+            .board
+            .defs
+            .iter()
+            .find(|def| def.name == "general")
+            .cloned()
+            .expect("general agent");
+        custom.name = "docs".to_string();
+        app.board.defs.push(custom);
         create(
             &mut app,
             &[
-                ("a", &["general"], None),
-                ("b", &["general@antigravity"], None),
-                ("c", &["general#2"], None),
-                ("d", &["general#2"], None),
+                ("a", &["docs"], None),
+                ("b", &["docs@antigravity"], None),
+                ("c", &["docs#2"], None),
+                ("d", &["docs#2"], None),
             ],
         );
         turn(&mut app);

@@ -227,13 +227,16 @@ the relevant code, checks current docs and alternatives, and returns a concrete
 implementation plan a `coder` can follow. For example, "use a planner to plan the
 migration, then a coder to implement it and a reviewer to check it".
 
-Each task passes through its agents in order. Coders and reviewers run in
-parallel per provider: up to five code and five review agents on OpenCode Go,
-three and three on Antigravity, and one and one on Claude. The coder can start
-on the second bug while a reviewer checks the first. Other agents run one task
-at a time and take the next as soon as they hand one over. A rejected task goes
-back to the coder ahead of new work; after two rounds it is marked "needs you".
-When a task ends, the main agent is told and lets you know.
+Each task passes through its agents in order. Coders, reviewers, general
+workers, planners and cyber agents run in parallel per provider: up to ten
+coders, ten reviewers, ten general workers, five planners and five cyber agents
+on OpenCode Go; three coders and three reviewers on Antigravity; and one of
+each on Claude. On providers other than OpenCode Go, general workers, planners
+and cyber agents run one task at a time. The coder can start on the second bug
+while a reviewer checks the first. Any other agents run one task at a time and
+take the next as soon as they hand one over. A rejected task goes back to the
+coder ahead of new work; after two rounds it is marked "needs you". When a task
+ends, the main agent is told and lets you know.
 
 | Agent | Work | Tools | Own branch |
 | --- | --- | --- | --- |
@@ -268,9 +271,11 @@ own start on the one the main chat uses.
 - Ask for finished tasks to be deleted to clear them from the panel. Their
   branches stay, and so does a worktree with uncommitted changes; a clean one is
   removed. A task that another has yet to build on is kept.
-- Up to 18 agents work at once: five code and five review agents on OpenCode Go,
-  three and three on Antigravity, and one and one on Claude. Other agents work on
-  one task at a time. Unfinished tasks keep running after you quit.
+- Up to 54 agents work at once: on OpenCode Go ten coders, ten reviewers, ten
+  general workers, five planners and five cyber agents; on Antigravity three
+  coders, three reviewers and one of each other role; and on Claude one of each
+  role. Any other agents work on one task at a time. Unfinished tasks keep
+  running after you quit.
 
 ### Sessions
 
