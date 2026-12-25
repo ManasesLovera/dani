@@ -395,9 +395,25 @@ Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
 ## Cyber engagement scope
 
 Cyber profiles enforce authorized scope at the tool and network layer. The
-scope lives in `.dani/cyber/engagement.toml` or
-`.dani/cyber/<engagement-id>/engagement.toml` (only one subdirectory may have
-a file; the directory is gitignored):
+authoritative scope lives in host-owned state outside the project and outside
+every sandbox mount:
+
+```text
+$XDG_STATE_HOME/dani/cyber/engagements/<project-id>/engagement.toml
+# default: ~/.local/state/dani/cyber/engagements/<project-id>/engagement.toml
+```
+
+The project id is derived from the canonical project path (for example
+`myapp-0123456789abcdef`). Project-local `.dani/cyber/engagement.toml` or
+`.dani/cyber/<id>/engagement.toml` files are only explicit import templates:
+they are never loaded automatically and carry no authority until imported.
+`dani cyber import [--project <dir>] [--template <file>]` validates a template
+and copies it host-side into the trusted state directory with private
+permissions; `dani cyber show [--project <dir>]` prints the trusted path and
+mode. Re-import after editing a template. Without a trusted engagement, cyber
+runs closed (fail closed); an invalid trusted file is an error.
+
+The template format:
 
 ```toml
 id = "acme-web"         # optional
@@ -418,8 +434,16 @@ max_time = "1h30m"                         # seconds or s/m/h/d duration
 
 - `source` mode has no network scope at all: `[scope]` fields are rejected and
   `bash` runs with `--network=none`; `fetch_web` and `search_web` are blocked.
-- A missing engagement file means no network access (closed). An invalid or
-  ambiguous file is an error and never falls back to unrestricted access.
+- Project-local `.dani/cyber/` is writable working state only: findings,
+  coverage, notes, evidence, PoCs and run logs (`findings.jsonl`,
+  `coverage.jsonl`, `notes.md`, `evidence/`, `pocs/`, `runs/`). It has no scope
+  semantics and is safe for the sandbox to write; T5's engagement state lives
+  there, while scope control stays host-side.
+- The trusted scope is loaded once per chat into an in-memory `Scope` and
+  pinned for the chat's lifetime: every network check, egress-gate decision and
+  sandbox network policy uses that immutable copy. Editing files mid-chat does
+  not widen the active guard; start a new chat or `/clear` after re-importing
+  to pick up a new trusted file.
 - `blackbox` and `greybox` require at least one allowed host or domain. Every
   exclusion wins over allows, for hostnames and for resolved IPs.
 - Host rules accept exact names, `*.suffix` wildcards (subdomains only),
@@ -438,16 +462,17 @@ max_time = "1h30m"                         # seconds or s/m/h/d duration
   `allowed_hosts` covers them. Cloud metadata IPs (`169.254.169.254`,
   `fd00:ec2::254`, `100.100.100.200`) are denied unless that exact IP literal
   is listed in `allowed_hosts`.
-- The scope file is loaded once per chat and pinned for its lifetime: editing
-  `engagement.toml` mid-chat does not widen the active scope (start a new chat
-  or `/clear` after editing). Cyber agents cannot write or edit anything under
-  `.dani/cyber` through `write_file`/`edit_file`, existing `engagement.toml`
-  files are mounted read-only in the sandbox over both
-  `/workspace/.dani/cyber/...` and `/engagement/...`, and every scope file's
-  bytes, permissions and type are snapshotted before each sandboxed command
-  and restored afterwards. If a command creates, rewrites, deletes or renames
-  scope files or their directories, the tampering is reverted and the command
-  result discarded.
+- The sandbox never mounts the trusted scope directory; mounting a project
+  folder that overlaps the trusted state directory is refused. The workspace
+  (`/workspace`) and `/engagement` remain writable for code and working data
+  because control files live outside both mounts, so a sandboxed command
+  cannot change scope regardless of renames or symlinks inside `.dani/cyber`.
+  Existing project-local `engagement.toml` templates are also mounted
+  read-only over both views as extra protection.
+- `write_file` and `edit_file` refuse to modify trusted state files or
+  project-local engagement templates, resolving symlink aliases. Cyber
+  `bash` in host mode is refused while a trusted engagement is loaded; host
+  mode is only the T1 fallback for closed chats and has no container isolation.
 - Targeted `bash` inside the sandbox still runs with `--network=none`; the
   only way out is the scope-enforcing egress proxy, exposed inside the
   container over a read-only mounted Unix socket and pointed to by the proxy
@@ -456,9 +481,7 @@ max_time = "1h30m"                         # seconds or s/m/h/d duration
   request (with validated `Content-Length` or chunked body framing;
   `Expect: 100-continue` is answered with `100 Continue` and stripped before
   forwarding); pipelined bytes are never relayed. Tools that ignore the proxy
-  variables cannot connect anywhere. On `host` sandbox mode there is no
-  network isolation: the scope gate is tool-layer only until the shell approval
-  engine lands.
+  variables cannot connect anywhere.
 
 CLI flags override the config for that run. The picker writes the new selection
 back to the config.

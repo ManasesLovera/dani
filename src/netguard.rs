@@ -211,10 +211,10 @@ impl NetGuard {
         }
     }
 
-    /// Loads `.dani/cyber/**/engagement.toml` for `cwd`. A missing file means
-    /// closed; an invalid or ambiguous file is an error (fail closed).
-    pub fn for_cyber(cwd: &Path) -> Result<NetGuard, String> {
-        match Engagement::load_for(cwd)? {
+    /// Loads the trusted engagement for `cwd` from an explicit host state
+    /// root (tests inject a temporary directory).
+    pub fn for_cyber_in(cwd: &Path, state_root: &Path) -> Result<NetGuard, String> {
+        match Engagement::load_trusted_in(state_root, cwd)? {
             None => Ok(NetGuard::closed()),
             Some(engagement) => Ok(NetGuard::from_engagement(&engagement)),
         }
@@ -239,6 +239,11 @@ impl NetGuard {
 
     pub fn is_targeted(&self) -> bool {
         matches!(self.state, GuardState::Targeted(_))
+    }
+
+    /// True when a trusted engagement is loaded (source or targeted mode).
+    pub fn has_engagement(&self) -> bool {
+        !matches!(self.state, GuardState::Closed)
     }
 
     pub fn scope(&self) -> Option<&Scope> {
@@ -1366,14 +1371,27 @@ ports = [8443]
         }
         let root = std::env::temp_dir().join(format!("dani-netguard-load-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        assert!(NetGuard::for_cyber(&root).unwrap().is_closed());
-        let dir = root.join(".dani").join("cyber").join("src");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("engagement.toml"), "mode = \"source\"\n").unwrap();
-        assert!(NetGuard::for_cyber(&root).unwrap().is_source());
-        fs::write(dir.join("engagement.toml"), "mode = \"nope\"\n").unwrap();
-        assert!(NetGuard::for_cyber(&root).is_err());
+        let project = root.join("project");
+        let state = root.join("state");
+        let cyber = project.join(".dani").join("cyber");
+        fs::create_dir_all(&cyber).unwrap();
+        // No trusted engagement: closed, even with a project-local file.
+        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        assert!(NetGuard::for_cyber_in(&project, &state).unwrap().is_closed());
+        // Explicit import makes the template authoritative.
+        crate::scope::import_engagement_in(&state, &project, None).unwrap();
+        assert!(NetGuard::for_cyber_in(&project, &state).unwrap().is_source());
+        // Project-local changes after import are ignored.
+        fs::write(
+            cyber.join("engagement.toml"),
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n",
+        )
+        .unwrap();
+        assert!(NetGuard::for_cyber_in(&project, &state).unwrap().is_source());
+        // A broken trusted file fails closed.
+        let trusted = crate::scope::trusted_engagement_path_in(&state, &project);
+        fs::write(&trusted, "mode = \"nope\"\n").unwrap();
+        assert!(NetGuard::for_cyber_in(&project, &state).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

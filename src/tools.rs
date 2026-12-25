@@ -1092,12 +1092,13 @@ pub fn execute_sandboxed(
     cwd: &Path,
     settings: &crate::sandbox::Settings,
     runtime: &crate::sandbox::Runtime,
+    cyber_state_root: &Path,
     net_policy: crate::sandbox::NetPolicy,
     cancel: &AtomicBool,
 ) -> String {
     match call {
         ToolCall::Bash { command } => {
-            run_sandboxed(command, cwd, settings, runtime, net_policy, cancel)
+            run_sandboxed(command, cwd, settings, runtime, cyber_state_root, net_policy, cancel)
         }
         _ => format!("{} is not available in the sandbox.", call.name()),
     }
@@ -1113,22 +1114,15 @@ pub fn run_sandboxed(
     cwd: &Path,
     settings: &crate::sandbox::Settings,
     runtime: &crate::sandbox::Runtime,
+    cyber_state_root: &Path,
     net_policy: crate::sandbox::NetPolicy,
     cancel: &AtomicBool,
 ) -> String {
     if let Err(refused) = crate::guard::check(command) {
         return format!("Error: {refused}");
     }
-    let mounts = match crate::sandbox::default_mounts(cwd) {
+    let mounts = match crate::sandbox::default_mounts_with_state(cwd, cyber_state_root) {
         Ok(mounts) => mounts,
-        Err(err) => return format!("Sandbox setup error: {err}"),
-    };
-    // Snapshot every scope file (bytes, mode and type) before running: the
-    // read-only mounts stop direct writes, but a command could still rename
-    // directories and recreate scope files, so the snapshot is restored
-    // afterwards and any tampering discards the command result.
-    let scope_snapshot = match crate::scope::snapshot_scope_files(cwd) {
-        Ok(snapshot) => snapshot,
         Err(err) => return format!("Sandbox setup error: {err}"),
     };
     let sandbox = crate::sandbox::Sandbox::new(runtime.clone(), settings.image.clone());
@@ -1139,43 +1133,9 @@ pub fn run_sandboxed(
         &crate::sandbox::Limits::default(),
         cancel,
     ) {
-        Ok(output) => match restore_scope_after_sandbox(cwd, &scope_snapshot) {
-            Ok(None) => format_output(&output),
-            Ok(Some(details)) => tampered_message(&details),
-            Err(err) => tampered_restore_error(&err),
-        },
-        Err(err) => match restore_scope_after_sandbox(cwd, &scope_snapshot) {
-            Ok(None) => format!("Sandbox error: {err}"),
-            Ok(Some(details)) => {
-                format!("Sandbox error: {err}\n{}", tampered_message(&details))
-            }
-            Err(restore_err) => {
-                format!("Sandbox error: {err}\n{}", tampered_restore_error(&restore_err))
-            }
-        },
+        Ok(output) => format_output(&output),
+        Err(err) => format!("Sandbox error: {err}"),
     }
-}
-
-fn restore_scope_after_sandbox(
-    cwd: &Path,
-    snapshot: &[crate::scope::ScopeFileSnapshot],
-) -> Result<Option<String>, String> {
-    crate::scope::restore_scope_files(cwd, snapshot)
-}
-
-fn tampered_message(details: &str) -> String {
-    format!(
-        "Error: the sandbox modified engagement scope files ({details}); they were restored from \
-         the snapshot and the command result was discarded."
-    )
-}
-
-fn tampered_restore_error(error: &str) -> String {
-    format!(
-        "Error: the sandbox modified engagement scope files and they could not be restored \
-         automatically ({error}); the command result was discarded. Inspect and restore \
-         .dani/cyber before running anything else."
-    )
 }
 
 fn run_read(cwd: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
@@ -2214,82 +2174,51 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_scope_tampering_is_restored_and_discarded() {
-        let root =
-            std::env::temp_dir().join(format!("dani-tools-scope-create-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let cyber = root.join(".dani").join("cyber");
-        fs::create_dir_all(&cyber).unwrap();
-        let original = b"mode = \"source\"\n".to_vec();
-        fs::write(cyber.join("engagement.toml"), &original).unwrap();
-        let snapshot = crate::scope::snapshot_scope_files(&root).unwrap();
-        assert!(restore_scope_after_sandbox(&root, &snapshot).unwrap().is_none());
-
-        // A sandbox-created scope file is removed and the result discarded.
-        let created = cyber.join("new").join("engagement.toml");
-        fs::create_dir_all(created.parent().unwrap()).unwrap();
-        fs::write(&created, "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"*\"]\n").unwrap();
-        let details = restore_scope_after_sandbox(&root, &snapshot).unwrap().expect("tampering");
-        assert!(details.contains("created new/engagement.toml"), "{details}");
-        assert!(tampered_message(&details).contains("command result was discarded"));
-        assert!(!created.exists(), "the created scope file must be removed");
-
-        // Renaming the engagement directory and forging a new scope file is
-        // restored, and the forged content is gone.
-        let moved = root.join(".dani").join("cyber-old");
-        fs::rename(&cyber, &moved).unwrap();
-        fs::create_dir_all(&cyber).unwrap();
-        fs::write(
-            cyber.join("engagement.toml"),
-            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n",
-        )
-        .unwrap();
-        let details = restore_scope_after_sandbox(&root, &snapshot).unwrap().expect("tampering");
-        assert!(details.contains("changed engagement.toml"), "{details}");
-        assert_eq!(fs::read(cyber.join("engagement.toml")).unwrap(), original);
-        let _ = fs::remove_dir_all(&moved);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn guarded_web_tools_follow_the_engagement_gate() {
+    fn guarded_web_tools_follow_the_trusted_engagement() {
         let root = std::env::temp_dir().join(format!("dani-tools-scope-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let project = root.join("project");
+        let state = root.join("state");
+        let cyber = project.join(".dani").join("cyber");
+        fs::create_dir_all(&cyber).unwrap();
         let cancel = AtomicBool::new(false);
 
-        // No engagement: closed.
-        let guard = crate::netguard::NetGuard::for_cyber(&root).unwrap();
+        // No trusted engagement: closed, even with a project-local template.
+        fs::write(
+            cyber.join("engagement.toml"),
+            "mode = \"source\"\n",
+        )
+        .unwrap();
+        let guard = crate::netguard::NetGuard::for_cyber_in(&project, &state).unwrap();
         let out = execute_guarded(
             &ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() },
-            &root,
+            &project,
             &cancel,
             &guard,
         );
         assert!(out.contains("no engagement scope found"), "{out}");
         let out = execute_guarded(
             &ToolCall::SearchWeb { query: "x".into(), num_results: 1 },
-            &root,
+            &project,
             &cancel,
             &guard,
         );
         assert!(out.contains("no engagement scope found"), "{out}");
 
-        // Source mode: no network scope at all.
-        let cyber = root.join(".dani").join("cyber");
-        fs::create_dir_all(&cyber).unwrap();
-        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
-        let guard = crate::netguard::NetGuard::for_cyber(&root).unwrap();
+        // Explicit import makes the template authoritative; source mode has
+        // no network scope at all.
+        crate::scope::import_engagement_in(&state, &project, None).unwrap();
+        let guard = crate::netguard::NetGuard::for_cyber_in(&project, &state).unwrap();
         let out = execute_guarded(
             &ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() },
-            &root,
+            &project,
             &cancel,
             &guard,
         );
         assert!(out.contains("source-audit mode has no network scope"), "{out}");
         let out = execute_guarded(
             &ToolCall::SearchWeb { query: "x".into(), num_results: 1 },
-            &root,
+            &project,
             &cancel,
             &guard,
         );
@@ -2317,10 +2246,11 @@ mod tests {
             ),
         )
         .unwrap();
-        let guard = crate::netguard::NetGuard::for_cyber(&root).unwrap();
+        crate::scope::import_engagement_in(&state, &project, None).unwrap();
+        let guard = crate::netguard::NetGuard::for_cyber_in(&project, &state).unwrap();
         let out = execute_guarded(
             &ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/ok") },
-            &root,
+            &project,
             &cancel,
             &guard,
         );
@@ -2328,19 +2258,37 @@ mod tests {
         server.join().unwrap();
         let out = execute_guarded(
             &ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") },
-            &root,
+            &project,
             &cancel,
             &guard,
         );
         assert!(out.contains("Blocked by engagement scope") && out.contains("path"), "{out}");
         let out = execute_guarded(
             &ToolCall::SearchWeb { query: "x".into(), num_results: 1 },
-            &root,
+            &project,
             &cancel,
             &guard,
         );
         assert!(out.contains("Blocked by engagement scope"), "{out}");
         assert!(out.contains("not in the engagement scope"), "{out}");
+
+        // Editing the project-local template after import does not widen the
+        // trusted engagement loaded for future chats.
+        fs::write(
+            cyber.join("engagement.toml"),
+            format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\", \"evil.test\"]\nports = [{port}, 1]\npaths = [\"/ok\", \"/admin\"]\nmethods = [\"GET\", \"POST\"]\n"
+            ),
+        )
+        .unwrap();
+        let fresh = crate::netguard::NetGuard::for_cyber_in(&project, &state).unwrap();
+        let out = execute_guarded(
+            &ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") },
+            &project,
+            &cancel,
+            &fresh,
+        );
+        assert!(out.contains("Blocked by engagement scope") && out.contains("path"), "{out}");
         let _ = fs::remove_dir_all(&root);
     }
 

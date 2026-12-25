@@ -367,18 +367,44 @@ fn checked_source(source: &Path) -> Result<(PathBuf, String), String> {
     Ok((source, text))
 }
 
-/// The default mounts: the workspace read-write at `/workspace`, and
-/// `<cwd>/.dani/cyber` at `/engagement` (created when missing). Existing
-/// `engagement.toml` scope files are mounted read-only over both views (the
-/// `/workspace/.dani/cyber/...` path and `/engagement/...`) so a sandboxed
-/// command cannot widen the scope it was started with.
+/// The default mounts with the default trusted state root.
+#[cfg(test)]
 pub fn default_mounts(cwd: &Path) -> Result<Vec<Mount>, String> {
-    let engagement_dir = cwd.join(".dani").join("cyber");
+    default_mounts_with_state(cwd, &crate::scope::default_state_root())
+}
+
+/// The default mounts: the workspace read-write at `/workspace`, and
+/// `<cwd>/.dani/cyber` at `/engagement` (created when missing) as writable
+/// working data for findings, coverage and evidence. The authoritative scope
+/// lives in the host cyber state directory and is never mounted; mounting a
+/// path that overlaps it is refused. Existing project-local import templates
+/// (`engagement.toml`) are mounted read-only over both views as extra
+/// protection, though they carry no authority until explicitly imported.
+pub fn default_mounts_with_state(cwd: &Path, state_root: &Path) -> Result<Vec<Mount>, String> {
+    let workspace = fs::canonicalize(cwd)
+        .map_err(|err| format!("cannot mount {}: {err}", cwd.display()))?;
+    if crate::scope::mount_overlaps_trusted_state(&workspace, state_root) {
+        return Err(format!(
+            "refusing to mount {} into the sandbox: it overlaps the trusted cyber state \
+             directory {}; choose a project folder outside the state directory",
+            workspace.display(),
+            state_root.display()
+        ));
+    }
+    let engagement_dir = workspace.join(".dani").join("cyber");
     fs::create_dir_all(&engagement_dir).map_err(|err| {
         format!("cannot create engagement directory {}: {err}", engagement_dir.display())
     })?;
+    if crate::scope::mount_overlaps_trusted_state(&engagement_dir, state_root) {
+        return Err(format!(
+            "refusing to mount {} into the sandbox: it overlaps the trusted cyber state \
+             directory {}",
+            engagement_dir.display(),
+            state_root.display()
+        ));
+    }
     let mut mounts = vec![
-        Mount::workspace(cwd, false)?,
+        Mount::workspace(&workspace, false)?,
         Mount::engagement(&engagement_dir, false)?,
     ];
     for (relative, source) in engagement_file_mounts(&engagement_dir)? {
@@ -390,8 +416,9 @@ pub fn default_mounts(cwd: &Path) -> Result<Vec<Mount>, String> {
     Ok(mounts)
 }
 
-/// Existing engagement scope files under `<cwd>/.dani/cyber`: relative paths
-/// (`engagement.toml` or `<id>/engagement.toml`) and host paths, sorted.
+/// Existing project-local engagement import templates under
+/// `<cwd>/.dani/cyber`: relative paths (`engagement.toml` or
+/// `<id>/engagement.toml`) and host paths, sorted.
 fn engagement_file_mounts(engagement_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let root = engagement_dir.join("engagement.toml");
@@ -1003,6 +1030,32 @@ mod tests {
         assert!(argv.contains(&"--read-only".to_string()));
         let image = argv.iter().position(|arg| arg == "my/image:1").expect("image");
         assert_eq!(&argv[image + 1..], strs(&["sh", "-c", "id"]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mounts_never_expose_the_trusted_state_directory() {
+        let root = temp_dir("state-overlap");
+        let state = root.join("state");
+        let project = root.join("project");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&project).unwrap();
+
+        // A project inside the state directory is refused.
+        let inside = state.join("engagements").join("proj");
+        fs::create_dir_all(&inside).unwrap();
+        let err = default_mounts_with_state(&inside, &state).unwrap_err();
+        assert!(err.contains("overlaps the trusted cyber state directory"), "{err}");
+
+        // A project that contains the state directory would expose it through
+        // the workspace mount, so it is refused too.
+        let err = default_mounts_with_state(&root, &state).unwrap_err();
+        assert!(err.contains("overlaps the trusted cyber state directory"), "{err}");
+
+        // Sibling project and state root work.
+        let mounts = default_mounts_with_state(&project, &state).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert!(!mounts.iter().any(|mount| mount.source.starts_with(&state)));
         let _ = fs::remove_dir_all(&root);
     }
 

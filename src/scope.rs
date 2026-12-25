@@ -1,10 +1,15 @@
 //! Engagement scope for cyber profiles: parses `engagement.toml` and decides
 //! whether a target host, port, path and method is authorized.
 //!
-//! The scope file lives at `.dani/cyber/<engagement-id>/engagement.toml` (or
-//! `.dani/cyber/engagement.toml`). A missing file means no engagement: cyber
-//! network access stays closed. An invalid file is an error and never falls
-//! back to unrestricted access. Source-audit mode has no network scope at all.
+//! The authoritative scope lives in host-owned state outside the project and
+//! outside every sandbox mount:
+//! `$XDG_STATE_HOME/dani/cyber/engagements/<project-id>/engagement.toml`
+//! (default `~/.local/state/dani/cyber/...`). Project-local files under
+//! `.dani/cyber/` are writable working data (findings, coverage, evidence;
+//! T5) or explicit import templates, never authoritative on their own.
+//! A missing trusted file means no engagement: cyber network access stays
+//! closed. An invalid trusted file is an error and never falls back to
+//! unrestricted access. Source-audit mode has no network scope at all.
 
 use std::collections::HashSet;
 use std::fs;
@@ -245,51 +250,22 @@ impl Scope {
 }
 
 impl Engagement {
-    /// Loads the engagement for `cwd`, following `.dani/cyber/engagement.toml`
-    /// or a single `.dani/cyber/<id>/engagement.toml`. Returns `Ok(None)` when
-    /// no file exists, and an error when the file is invalid or ambiguous.
-    pub fn load_for(cwd: &Path) -> Result<Option<Engagement>, String> {
-        let root = cwd.join(".dani").join("cyber");
-        let root_file = root.join("engagement.toml");
-        match fs::metadata(&root_file) {
-            Ok(meta) if meta.is_file() => return Engagement::load_file(&root_file).map(Some),
-            Ok(_) => return Err(format!("{} is not a file", root_file.display())),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("cannot read {}: {err}", root_file.display())),
-        }
-        let entries = match fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(format!("cannot list {}: {err}", root.display())),
-        };
-        let mut found: Vec<(String, PathBuf)> = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("cannot list {}: {err}", root.display()))?;
-            let path = entry.path();
-            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir())
-                || fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
-            if !is_dir {
-                continue;
-            }
-            let file = path.join("engagement.toml");
-            if file.is_file() {
-                found.push((entry.file_name().to_string_lossy().into_owned(), file));
-            }
-        }
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        match found.len() {
-            0 => Ok(None),
-            1 => Engagement::load_file(&found[0].1).map(Some),
-            _ => Err(format!(
-                "multiple engagement files found under {}: {}; keep one or add \
-                 `.dani/cyber/engagement.toml`",
-                root.display(),
-                found
-                    .iter()
-                    .map(|(id, _)| format!(".dani/cyber/{id}/engagement.toml"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+    /// Loads the trusted engagement for `cwd` from the host state directory.
+    /// Project-local files are never authoritative; returns `Ok(None)` when
+    /// no trusted engagement has been imported (cyber runs closed).
+    pub fn load_trusted(cwd: &Path) -> Result<Option<Engagement>, String> {
+        Engagement::load_trusted_in(&default_state_root(), cwd)
+    }
+
+    /// Loads the trusted engagement for `cwd` from an explicit state root
+    /// (tests inject a temporary directory).
+    pub fn load_trusted_in(state_root: &Path, cwd: &Path) -> Result<Option<Engagement>, String> {
+        let path = trusted_engagement_path_in(state_root, cwd);
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => Engagement::load_file(&path).map(Some),
+            Ok(_) => Err(format!("{} is not a file", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("cannot read {}: {err}", path.display())),
         }
     }
 
@@ -305,48 +281,202 @@ impl Engagement {
     }
 }
 
-/// Relative paths (`engagement.toml` or `<id>/engagement.toml`) of every
-/// scope-file entry under `cyber`, including non-regular entries (symlinks,
-/// directories) so tampering is detected.
-fn scope_entry_relatives(cyber: &Path) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    let root_file = cyber.join("engagement.toml");
-    if fs::symlink_metadata(&root_file).is_ok() {
-        entries.push(PathBuf::from("engagement.toml"));
+/// The host-owned state root for cyber control files:
+/// `$XDG_STATE_HOME/dani/cyber` or `~/.local/state/dani/cyber`.
+pub fn default_state_root() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local").join("state"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("dani-state"));
+    base.join("dani").join("cyber")
+}
+
+fn stable_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    if let Ok(read_dir) = fs::read_dir(cyber) {
-        let mut dirs: Vec<PathBuf> = read_dir
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        dirs.sort();
-        for dir in dirs {
-            let file = dir.join("engagement.toml");
-            if fs::symlink_metadata(&file).is_ok()
-                && let Some(name) = dir.file_name()
-            {
-                entries.push(PathBuf::from(name).join("engagement.toml"));
+    hash
+}
+
+/// Stable engagement id for a project, derived from the canonical project
+/// path so the trusted file can be found deterministically from `cwd`.
+pub fn project_engagement_id(cwd: &Path) -> String {
+    let canonical = fs::canonicalize(cwd)
+        .map(|path| normalize_lexical(&path))
+        .unwrap_or_else(|_| normalize_lexical(cwd));
+    let text = canonical.to_string_lossy();
+    let name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("project");
+    let sanitized: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
             }
+        })
+        .take(32)
+        .collect();
+    let trimmed = sanitized.trim_matches('-').to_string();
+    let name = if trimmed.is_empty() { "project".to_string() } else { trimmed };
+    format!("{name}-{:016x}", stable_hash(&text))
+}
+
+/// The trusted engagement file for `cwd` under an explicit state root.
+pub fn trusted_engagement_path_in(state_root: &Path, cwd: &Path) -> PathBuf {
+    state_root
+        .join("engagements")
+        .join(project_engagement_id(cwd))
+        .join("engagement.toml")
+}
+
+/// The trusted engagement file for `cwd` under the default state root.
+pub fn trusted_engagement_path(cwd: &Path) -> PathBuf {
+    trusted_engagement_path_in(&default_state_root(), cwd)
+}
+
+/// The project-local template candidate, never authoritative: either
+/// `.dani/cyber/engagement.toml` or the single
+/// `.dani/cyber/<id>/engagement.toml`. Ambiguity is an error.
+pub fn project_template_path(cwd: &Path) -> Result<Option<PathBuf>, String> {
+    let root = cwd.join(".dani").join("cyber");
+    let root_file = root.join("engagement.toml");
+    if root_file.is_file() {
+        return Ok(Some(root_file));
+    }
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot list {}: {err}", root.display())),
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot list {}: {err}", root.display()))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let file = path.join("engagement.toml");
+        if file.is_file() {
+            found.push(file);
         }
     }
-    entries.sort();
-    entries
-}
-
-/// True when `target` (absolute or relative to `cwd`) resolves to anything
-/// inside `cwd/.dani/cyber`, following symlinks. Cyber agents may not write
-/// or edit files in the engagement directory with file tools (T5 adds state
-/// tools); this also closes symlink tricks aimed at scope files.
-pub fn is_protected_scope_path(cwd: &Path, target: &Path) -> bool {
-    let cyber = scope_dir(cwd);
-    match resolve_against(cwd, target) {
-        Some((lexical, resolved)) => is_within(&resolved, &cyber) || is_within(&lexical, &cyber),
-        None => true,
+    found.sort();
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(Some(found.remove(0))),
+        _ => Err(format!(
+            "multiple project-local engagement templates found under {}: {}; pass --template to \
+             import one explicitly",
+            root.display(),
+            found
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
     }
 }
 
-fn resolve_against(cwd: &Path, target: &Path) -> Option<(PathBuf, PathBuf)> {
+/// A project-local template that was explicitly imported into the trusted
+/// host state directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedEngagement {
+    pub id: String,
+    pub path: PathBuf,
+    pub engagement: Engagement,
+}
+
+/// Imports a project-local engagement template into the default trusted
+/// state directory. This is the only operation that makes a project-local
+/// template authoritative.
+pub fn import_engagement(
+    cwd: &Path,
+    template: Option<&Path>,
+) -> Result<ImportedEngagement, String> {
+    import_engagement_in(&default_state_root(), cwd, template)
+}
+
+/// Imports a project-local engagement template into an explicit trusted state
+/// root. The template is validated first and copied host-side with private
+/// permissions (0600) into `engagements/<id>/engagement.toml`.
+pub fn import_engagement_in(
+    state_root: &Path,
+    cwd: &Path,
+    template: Option<&Path>,
+) -> Result<ImportedEngagement, String> {
+    let project = fs::canonicalize(cwd)
+        .map_err(|err| format!("cannot use project folder {}: {err}", cwd.display()))?;
+    let template = match template {
+        Some(path) => {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                project.join(path)
+            }
+        }
+        None => project_template_path(&project)?.ok_or_else(|| {
+            format!(
+                "no project-local engagement template found under {}; create \
+                 .dani/cyber/<id>/engagement.toml (or .dani/cyber/engagement.toml) and run the \
+                 import again",
+                project.join(".dani").join("cyber").display()
+            )
+        })?,
+    };
+    let metadata = fs::metadata(&template)
+        .map_err(|err| format!("cannot read template {}: {err}", template.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("template {} is not a file", template.display()));
+    }
+    let text = fs::read_to_string(&template)
+        .map_err(|err| format!("cannot read template {}: {err}", template.display()))?;
+    let engagement = parse_engagement(&text)
+        .map_err(|err| format!("invalid engagement template {}: {err}", template.display()))?;
+
+    let id = project_engagement_id(&project);
+    ensure_private_dir(state_root)?;
+    ensure_private_dir(&state_root.join("engagements"))?;
+    let dir = state_root.join("engagements").join(&id);
+    ensure_private_dir(&dir)?;
+    let path = dir.join("engagement.toml");
+    let temporary = dir.join(format!(".engagement.toml.tmp-{}", std::process::id()));
+    fs::write(&temporary, text.as_bytes())
+        .map_err(|err| format!("cannot write {}: {err}", temporary.display()))?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
+        .map_err(|err| format!("cannot secure {}: {err}", temporary.display()))?;
+    if let Err(err) = fs::rename(&temporary, &path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("cannot install {}: {err}", path.display()));
+    }
+    Ok(ImportedEngagement { id, path, engagement })
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+    } else {
+        fs::create_dir_all(path)
+            .map_err(|err| format!("cannot create {}: {err}", path.display()))?;
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+/// True when `target` resolves to a trusted control path (anything under the
+/// host cyber state root) or to a project-local engagement import template.
+/// Both lexical and symlink-resolved paths are checked so aliases are caught.
+pub fn is_protected_control_path(state_root: &Path, cwd: &Path, target: &Path) -> bool {
     let joined = if target.is_absolute() {
         target.to_path_buf()
     } else {
@@ -355,7 +485,45 @@ fn resolve_against(cwd: &Path, target: &Path) -> Option<(PathBuf, PathBuf)> {
     let lexical = normalize_lexical(&joined);
     let mut seen = HashSet::new();
     let resolved = resolve_path(&joined, 0, &mut seen);
-    Some((lexical, resolved))
+    let trusted_lexical = normalize_lexical(state_root);
+    let mut seen = HashSet::new();
+    let trusted_resolved = resolve_path(state_root, 0, &mut seen);
+    if is_within(&resolved, &trusted_resolved)
+        || is_within(&lexical, &trusted_lexical)
+        || is_within(&resolved, &trusted_lexical)
+        || is_within(&lexical, &trusted_resolved)
+    {
+        return true;
+    }
+    let cyber = scope_dir(cwd);
+    template_match(&resolved, &cyber) || template_match(&lexical, &cyber)
+}
+
+fn template_match(path: &Path, cyber: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(cyber) else {
+        return false;
+    };
+    let parts: Vec<&std::ffi::OsStr> = relative.iter().collect();
+    match parts.as_slice() {
+        [file] => *file == "engagement.toml",
+        [dir, file] => !dir.is_empty() && *file == "engagement.toml",
+        _ => false,
+    }
+}
+
+/// True when bind-mounting `path` into a sandbox would expose the trusted
+/// host cyber state directory (or when `path` itself lives inside it).
+pub fn mount_overlaps_trusted_state(path: &Path, state_root: &Path) -> bool {
+    let lexical_path = normalize_lexical(path);
+    let lexical_state = normalize_lexical(state_root);
+    let mut seen = HashSet::new();
+    let resolved_path = resolve_path(path, 0, &mut seen);
+    let mut seen = HashSet::new();
+    let resolved_state = resolve_path(state_root, 0, &mut seen);
+    is_within(&resolved_state, &resolved_path)
+        || is_within(&resolved_path, &resolved_state)
+        || is_within(&lexical_state, &lexical_path)
+        || is_within(&lexical_path, &lexical_state)
 }
 
 fn scope_dir(cwd: &Path) -> PathBuf {
@@ -415,177 +583,6 @@ fn resolve_path(path: &Path, depth: u8, seen: &mut HashSet<PathBuf>) -> PathBuf 
         }
         _ => normalize_lexical(path),
     }
-}
-
-/// A snapshot of one existing engagement scope file, used to undo sandbox
-/// tampering (renames, rewrites, deletions) after a sandboxed command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopeFileSnapshot {
-    pub relative: PathBuf,
-    pub bytes: Vec<u8>,
-    pub mode: u32,
-    pub symlink: bool,
-}
-
-/// Snapshots the bytes, permissions and type of every existing scope file
-/// under `cwd/.dani/cyber`. Invalid or unreadable scope entries fail closed
-/// so the sandbox does not run without a trustworthy snapshot.
-pub fn snapshot_scope_files(cwd: &Path) -> Result<Vec<ScopeFileSnapshot>, String> {
-    let cyber = cwd.join(".dani").join("cyber");
-    let mut snapshot: Vec<ScopeFileSnapshot> = Vec::new();
-    for relative in scope_entry_relatives(&cyber) {
-        let path = cyber.join(&relative);
-        let link_meta = fs::symlink_metadata(&path)
-            .map_err(|err| format!("cannot snapshot {}: {err}", path.display()))?;
-        if link_meta.file_type().is_dir() {
-            return Err(format!("cannot snapshot {}: not a regular file", path.display()));
-        }
-        let meta = fs::metadata(&path)
-            .map_err(|err| format!("cannot snapshot {}: {err}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("cannot snapshot {}: not a regular file", path.display()));
-        }
-        let bytes =
-            fs::read(&path).map_err(|err| format!("cannot snapshot {}: {err}", path.display()))?;
-        snapshot.push(ScopeFileSnapshot {
-            relative,
-            bytes,
-            mode: meta.permissions().mode() & 0o7777,
-            symlink: link_meta.file_type().is_symlink(),
-        });
-    }
-    snapshot.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(snapshot)
-}
-
-/// Compares the current scope files with `snapshot`, restoring any modified,
-/// removed or replaced file and removing every scope file that was not in the
-/// snapshot (rebuilding directories when they were renamed away). Returns
-/// `Ok(None)` when nothing changed and `Ok(Some(summary))` when tampering was
-/// undone.
-pub fn restore_scope_files(
-    cwd: &Path,
-    snapshot: &[ScopeFileSnapshot],
-) -> Result<Option<String>, String> {
-    let cyber = cwd.join(".dani").join("cyber");
-    let current = scope_entry_relatives(&cyber);
-    let snapshot_paths: Vec<&Path> = snapshot.iter().map(|item| item.relative.as_path()).collect();
-    let mut changes: Vec<String> = Vec::new();
-
-    for relative in &current {
-        if !snapshot_paths.contains(&relative.as_path()) {
-            changes.push(format!("created {}", relative.display()));
-        }
-    }
-    for item in snapshot {
-        let path = cyber.join(&item.relative);
-        match fs::symlink_metadata(&path) {
-            Ok(link_meta) => {
-                let meta = match fs::metadata(&path) {
-                    Ok(meta) => meta,
-                    Err(_) => {
-                        changes.push(format!("replaced {}", item.relative.display()));
-                        continue;
-                    }
-                };
-                if !meta.is_file() || link_meta.file_type().is_symlink() != item.symlink {
-                    changes.push(format!("replaced {}", item.relative.display()));
-                    continue;
-                }
-                let bytes = fs::read(&path)
-                    .map_err(|err| format!("cannot verify {}: {err}", path.display()))?;
-                let mode = meta.permissions().mode() & 0o7777;
-                if bytes != item.bytes || mode != item.mode {
-                    changes.push(format!("changed {}", item.relative.display()));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                changes.push(format!("removed {}", item.relative.display()));
-            }
-            Err(err) => {
-                return Err(format!("cannot verify {}: {err}", path.display()));
-            }
-        }
-    }
-    if changes.is_empty() {
-        return Ok(None);
-    }
-
-    ensure_scope_dir(cwd, &cyber)?;
-    for relative in &current {
-        if !snapshot_paths.contains(&relative.as_path()) {
-            remove_path_any(&cyber.join(relative))?;
-            if let Some(parent) = cyber.join(relative).parent()
-                && parent != cyber
-            {
-                let _ = fs::remove_dir(parent);
-            }
-        }
-    }
-    for item in snapshot {
-        let path = cyber.join(&item.relative);
-        if let Some(parent) = path.parent()
-            && parent != cyber
-        {
-            ensure_scope_dir(cwd, parent)?;
-        }
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && !meta.file_type().is_file()
-        {
-            remove_path_any(&path)?;
-        }
-        fs::write(&path, &item.bytes)
-            .map_err(|err| format!("cannot restore {}: {err}", path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(item.mode))
-            .map_err(|err| format!("cannot restore permissions on {}: {err}", path.display()))?;
-    }
-    for item in snapshot {
-        let path = cyber.join(&item.relative);
-        let bytes =
-            fs::read(&path).map_err(|err| format!("cannot verify restored {}: {err}", path.display()))?;
-        if bytes != item.bytes {
-            return Err(format!("restored {} does not match the snapshot", path.display()));
-        }
-    }
-    Ok(Some(changes.join(", ")))
-}
-
-fn ensure_scope_dir(cwd: &Path, dir: &Path) -> Result<(), String> {
-    let dani = cwd.join(".dani");
-    let cyber = dani.join("cyber");
-    for ancestor in [&dani, &cyber, dir] {
-        if let Ok(meta) = fs::symlink_metadata(ancestor)
-            && !meta.is_dir()
-        {
-            remove_path_any(ancestor)?;
-        }
-    }
-    match fs::create_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            for path in [&dani, &cyber, dir] {
-                if path.is_dir() {
-                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-                }
-            }
-            fs::create_dir_all(dir)
-                .map_err(|err| format!("cannot restore scope directory {}: {err}", dir.display()))
-        }
-    }
-}
-
-fn remove_path_any(path: &Path) -> Result<(), String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("cannot inspect {}: {err}", path.display())),
-    };
-    let result = if meta.file_type().is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    };
-    result.map_err(|err| format!("cannot remove {}: {err}", path.display()))
 }
 
 /// Raw TOML shape. New engagement keys (for example T3 approval rules or T5
@@ -1634,53 +1631,6 @@ methods = ["POST"]"#,
     }
 
     #[test]
-    fn loads_from_root_or_a_single_subdirectory() {
-        let root = std::env::temp_dir().join(format!("dani-scope-load-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        assert!(Engagement::load_for(&root).unwrap().is_none());
-
-        let engagement_dir = root.join(".dani").join("cyber").join("acme");
-        fs::create_dir_all(&engagement_dir).unwrap();
-        fs::write(
-            engagement_dir.join("engagement.toml"),
-            "id = \"acme\"\nmode = \"blackbox\"\n[scope]\nallowed_hosts = [\"app.acme.test\"]\n",
-        )
-        .unwrap();
-        let loaded = Engagement::load_for(&root).unwrap().expect("engagement");
-        assert_eq!(loaded.id.as_deref(), Some("acme"));
-        assert_eq!(loaded.mode, Mode::Blackbox);
-
-        // A second subdirectory is ambiguous.
-        let other = root.join(".dani").join("cyber").join("other");
-        fs::create_dir_all(&other).unwrap();
-        fs::write(other.join("engagement.toml"), "mode = \"source\"\n").unwrap();
-        let err = Engagement::load_for(&root).unwrap_err();
-        assert!(err.contains("multiple engagement files"), "{err}");
-        assert!(err.contains("acme") && err.contains("other"), "{err}");
-
-        // A root file takes precedence over subdirectories.
-        fs::write(
-            root.join(".dani").join("cyber").join("engagement.toml"),
-            "mode = \"source\"\n",
-        )
-        .unwrap();
-        let loaded = Engagement::load_for(&root).unwrap().expect("root engagement");
-        assert_eq!(loaded.mode, Mode::Source);
-
-        // Invalid files fail closed.
-        fs::write(
-            root.join(".dani").join("cyber").join("engagement.toml"),
-            "mode = \"nope\"\n",
-        )
-        .unwrap();
-        let err = Engagement::load_for(&root).unwrap_err();
-        assert!(err.contains("invalid engagement file"), "{err}");
-        assert!(err.contains("unknown engagement mode"), "{err}");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn wildcard_glob_matches_paths() {
         assert!(glob_match("/api/*", "/api/"));
         assert!(glob_match("/api/*", "/api/a/b/c"));
@@ -1694,154 +1644,156 @@ methods = ["POST"]"#,
     }
 
     #[test]
-    fn scope_entries_are_limited_to_engagement_files() {
-        let root = std::env::temp_dir().join(format!("dani-scope-files-{}", std::process::id()));
+    fn trusted_engagements_live_in_state_and_ignore_project_files() {
+        let root = std::env::temp_dir().join(format!("dani-scope-trust-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let cyber = root.join(".dani").join("cyber");
-        fs::create_dir_all(cyber.join("acme")).unwrap();
-        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
-        fs::write(cyber.join("acme").join("engagement.toml"), "mode = \"source\"\n").unwrap();
-        fs::write(cyber.join("acme").join("notes.md"), "notes").unwrap();
-        fs::write(cyber.join("other.toml"), "x").unwrap();
-        fs::write(root.join("src.txt"), "x").unwrap();
+        let project = root.join("project");
+        let state = root.join("state");
+        let cyber = project.join(".dani").join("cyber");
+        let template = cyber.join("acme").join("engagement.toml");
+        fs::create_dir_all(template.parent().unwrap()).unwrap();
+        fs::write(
+            &template,
+            "id = \"acme\"\nmode = \"blackbox\"\n[scope]\nallowed_hosts = [\"app.acme.test\"]\n",
+        )
+        .unwrap();
 
-        assert_eq!(
-            scope_entry_relatives(&cyber),
-            vec![
-                PathBuf::from("acme").join("engagement.toml"),
-                PathBuf::from("engagement.toml"),
-            ]
-        );
-        let snapshot = snapshot_scope_files(&root).unwrap();
-        assert_eq!(snapshot.len(), 2);
+        // Project-local files are never authoritative.
+        assert!(Engagement::load_trusted_in(&state, &project).unwrap().is_none());
+        assert!(project_template_path(&project).unwrap().unwrap().ends_with("acme/engagement.toml"));
+        let expected = trusted_engagement_path_in(&state, &project);
+        assert!(expected.starts_with(state.join("engagements")), "{}", expected.display());
+        assert!(project_engagement_id(&project).starts_with("project-"));
 
-        // Every path inside the engagement directory is protected, including
-        // symlinked views and paths that do not exist yet.
-        for target in [
-            ".dani/cyber/engagement.toml",
-            ".dani/cyber/./engagement.toml",
-            ".dani/cyber/acme/engagement.toml",
-            ".dani/cyber/acme/notes.md",
-            ".dani/cyber/../cyber/engagement.toml",
-            ".dani/cyber/newid/engagement.toml",
-        ] {
-            assert!(is_protected_scope_path(&root, Path::new(target)), "{target}");
-        }
-        assert!(!is_protected_scope_path(&root, Path::new("src.txt")));
-        assert!(!is_protected_scope_path(&root, Path::new(".dani/cyber-old/engagement.toml")));
+        // Explicit import installs it host-side with private permissions.
+        let imported = import_engagement_in(&state, &project, None).unwrap();
+        assert_eq!(imported.path, expected);
+        assert_eq!(imported.engagement.mode, Mode::Blackbox);
+        assert!(expected.is_file());
+        let mode = fs::metadata(&expected).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "trusted file mode {mode:o}");
+        let loaded = Engagement::load_trusted_in(&state, &project).unwrap().expect("trusted");
+        assert_eq!(loaded.id.as_deref(), Some("acme"));
+        assert!(loaded.scope.check_host_port("app.acme.test", 443).is_ok());
 
-        std::os::unix::fs::symlink(cyber.join("engagement.toml"), root.join("sneaky.toml")).unwrap();
-        assert!(is_protected_scope_path(&root, Path::new("sneaky.toml")));
-        std::os::unix::fs::symlink(".dani/cyber", root.join("linked")).unwrap();
-        assert!(is_protected_scope_path(&root, Path::new("linked/engagement.toml")));
-        assert!(is_protected_scope_path(&root, Path::new("linked/acme/engagement.toml")));
+        // Changing the project-local template after import has no effect on
+        // the trusted engagement.
+        fs::write(&template, "mode = \"source\"\n").unwrap();
+        let loaded = Engagement::load_trusted_in(&state, &project).unwrap().expect("trusted");
+        assert_eq!(loaded.mode, Mode::Blackbox);
+        assert!(loaded.scope.check_host_port("app.acme.test", 443).is_ok());
 
+        // An explicit --template import replaces the trusted engagement.
+        let explicit = root.join("explicit.toml");
+        fs::write(&explicit, "mode = \"source\"\n").unwrap();
+        let imported = import_engagement_in(&state, &project, Some(&explicit)).unwrap();
+        assert_eq!(imported.engagement.mode, Mode::Source);
+        assert_eq!(Engagement::load_trusted_in(&state, &project).unwrap().unwrap().mode, Mode::Source);
+
+        // Invalid templates fail and leave the previous trusted file alone.
+        fs::write(&explicit, "mode = \"nope\"\n").unwrap();
+        let err = import_engagement_in(&state, &project, Some(&explicit)).unwrap_err();
+        assert!(err.contains("invalid engagement template"), "{err}");
+        assert_eq!(Engagement::load_trusted_in(&state, &project).unwrap().unwrap().mode, Mode::Source);
+
+        // Missing and ambiguous project-local templates are reported.
         let fresh = root.join("fresh");
         fs::create_dir_all(&fresh).unwrap();
-        assert!(is_protected_scope_path(&fresh, Path::new(".dani/cyber/engagement.toml")));
-        std::os::unix::fs::symlink(".dani/cyber/engagement.toml", fresh.join("dangling.toml"))
-            .unwrap();
-        assert!(is_protected_scope_path(&fresh, Path::new("dangling.toml")));
+        let err = import_engagement_in(&state, &fresh, None).unwrap_err();
+        assert!(err.contains("no project-local engagement template"), "{err}");
+        let ambiguous = fresh.join(".dani").join("cyber");
+        fs::create_dir_all(ambiguous.join("a")).unwrap();
+        fs::create_dir_all(ambiguous.join("b")).unwrap();
+        fs::write(ambiguous.join("a").join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(ambiguous.join("b").join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        let err = project_template_path(&fresh).unwrap_err();
+        assert!(err.contains("multiple project-local engagement templates"), "{err}");
+        // A root template takes precedence over subdirectories.
+        fs::write(ambiguous.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        assert_eq!(project_template_path(&fresh).unwrap().unwrap(), ambiguous.join("engagement.toml"));
+
+        // A broken trusted file fails closed.
+        fs::write(&expected, "mode = \"nope\"\n").unwrap();
+        let err = Engagement::load_trusted_in(&state, &project).unwrap_err();
+        assert!(err.contains("invalid engagement file"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn protected_scope_path_includes_the_whole_cyber_tree() {
+    fn protects_trusted_state_and_import_templates_against_aliases() {
         let root = std::env::temp_dir().join(format!("dani-scope-protect-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let cyber = root.join(".dani").join("cyber");
+        let project = root.join("project");
+        let state = root.join("state");
+        let cyber = project.join(".dani").join("cyber");
         fs::create_dir_all(cyber.join("acme")).unwrap();
-        assert!(is_protected_scope_path(&root, Path::new(".dani/cyber")));
-        assert!(is_protected_scope_path(&root, Path::new(".dani/cyber/engagement.toml")));
-        assert!(is_protected_scope_path(&root, Path::new(".dani/cyber/acme/notes.md")));
-        assert!(is_protected_scope_path(&root, Path::new(".dani/cyber/a/b/anything")));
-        assert!(!is_protected_scope_path(&root, Path::new(".dani/agents/auditor.md")));
-        assert!(!is_protected_scope_path(&root, Path::new("src/main.rs")));
-        assert!(!is_protected_scope_path(&root, Path::new(".dani/cyber-old/engagement.toml")));
-        // A symlink chain into the engagement directory stays protected.
-        let mut previous = cyber.join("acme").join("notes.md");
-        fs::write(&previous, "x").unwrap();
-        for index in 0..20 {
-            let link = root.join(format!("link-{index}.txt"));
-            std::os::unix::fs::symlink(&previous, &link).unwrap();
-            previous = link;
-        }
-        assert!(is_protected_scope_path(&root, &previous));
-        let link_dir = root.join("linked");
-        std::os::unix::fs::symlink(&cyber, &link_dir).unwrap();
-        assert!(is_protected_scope_path(&root, Path::new("linked/newid/engagement.toml")));
-        let _ = fs::remove_dir_all(&root);
-    }
+        let trusted = trusted_engagement_path_in(&state, &project);
+        fs::create_dir_all(trusted.parent().unwrap()).unwrap();
+        fs::write(&trusted, "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("acme").join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("acme").join("notes.md"), "findings").unwrap();
 
-    #[test]
-    fn scope_snapshots_undo_renames_and_rewrites() {
-        let root = std::env::temp_dir().join(format!("dani-scope-restore-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let cyber = root.join(".dani").join("cyber");
-        fs::create_dir_all(cyber.join("acme")).unwrap();
-        let root_file = cyber.join("engagement.toml");
-        let acme_file = cyber.join("acme").join("engagement.toml");
-        let root_bytes = b"mode = \"source\"\n".to_vec();
-        let acme_bytes = b"mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"a.test\"]\n".to_vec();
-        fs::write(&root_file, &root_bytes).unwrap();
-        fs::write(&acme_file, &acme_bytes).unwrap();
-        let snapshot = snapshot_scope_files(&root).unwrap();
-        assert_eq!(snapshot.len(), 2);
-        assert!(restore_scope_files(&root, &snapshot).unwrap().is_none());
-
-        // Root layout: rename .dani/cyber away and forge a new scope file.
-        let old = root.join(".dani").join("cyber-old");
-        fs::rename(&cyber, &old).unwrap();
-        fs::create_dir_all(&cyber).unwrap();
-        let forged = b"mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n".to_vec();
-        fs::write(&root_file, &forged).unwrap();
-        let changes = restore_scope_files(&root, &snapshot).unwrap().expect("tampering detected");
-        assert!(changes.contains("changed engagement.toml"), "{changes}");
-        assert_eq!(fs::read(&root_file).unwrap(), root_bytes);
-        assert_eq!(fs::read(cyber.join("acme").join("engagement.toml")).unwrap(), acme_bytes);
-        fs::remove_dir_all(&old).unwrap();
-
-        // Subdirectory layout: rename an engagement directory and forge it,
-        // plus add an extra scope file.
-        fs::rename(cyber.join("acme"), cyber.join("old")).unwrap();
-        fs::create_dir_all(cyber.join("acme")).unwrap();
-        fs::write(&acme_file, &forged).unwrap();
-        fs::create_dir_all(cyber.join("extra")).unwrap();
-        fs::write(cyber.join("extra").join("engagement.toml"), &forged).unwrap();
-        let changes = restore_scope_files(&root, &snapshot).unwrap().expect("tampering detected");
-        assert!(changes.contains("changed acme/engagement.toml"), "{changes}");
-        assert!(changes.contains("created extra/engagement.toml"), "{changes}");
-        assert_eq!(fs::read(&acme_file).unwrap(), acme_bytes);
-        assert!(!cyber.join("old").join("engagement.toml").exists());
-        assert!(!cyber.join("extra").join("engagement.toml").exists());
-
-        // Deleted scope file is restored; mode changes are restored too.
-        fs::remove_file(&acme_file).unwrap();
-        let changes = restore_scope_files(&root, &snapshot).unwrap().expect("tampering detected");
-        assert!(changes.contains("removed acme/engagement.toml"), "{changes}");
-        assert_eq!(fs::read(&acme_file).unwrap(), acme_bytes);
-        fs::set_permissions(&root_file, fs::Permissions::from_mode(0o600)).unwrap();
-        let changes = restore_scope_files(&root, &snapshot).unwrap().expect("tampering detected");
-        assert!(changes.contains("changed engagement.toml"), "{changes}");
-        assert_eq!(
-            fs::metadata(&root_file).unwrap().permissions().mode() & 0o7777,
-            snapshot[0].mode
+        // Trusted state tree: direct, absolute, traversal and the root itself.
+        assert!(is_protected_control_path(&state, &project, &state));
+        assert!(is_protected_control_path(&state, &project, &trusted));
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            &trusted.parent().unwrap().join("engagement.toml")
+        ));
+        let relative_traversal = format!(
+            "../state/engagements/{}/engagement.toml",
+            project_engagement_id(&project)
         );
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            Path::new(&relative_traversal)
+        ));
 
-        // Replacing the file with a directory or symlink is restored too.
-        fs::remove_file(&root_file).unwrap();
-        fs::create_dir_all(&root_file).unwrap();
-        fs::write(root_file.join("junk"), "x").unwrap();
-        assert!(restore_scope_files(&root, &snapshot).unwrap().is_some());
-        assert_eq!(fs::read(&root_file).unwrap(), root_bytes);
-        fs::remove_file(&acme_file).unwrap();
-        let elsewhere = root.join("elsewhere.toml");
-        fs::write(&elsewhere, &forged).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &acme_file).unwrap();
-        assert!(restore_scope_files(&root, &snapshot).unwrap().is_some());
-        let meta = fs::symlink_metadata(&acme_file).unwrap();
-        assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
-        assert_eq!(fs::read(&acme_file).unwrap(), acme_bytes);
+        // Symlink aliases to the trusted file and directory are rejected.
+        std::os::unix::fs::symlink(&trusted, project.join("alias.toml")).unwrap();
+        assert!(is_protected_control_path(&state, &project, Path::new("alias.toml")));
+        std::os::unix::fs::symlink(&state, project.join("state-link")).unwrap();
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            Path::new("state-link/engagements")
+        ));
+        let chain = project.join("chain.toml");
+        std::os::unix::fs::symlink("alias.toml", &chain).unwrap();
+        assert!(is_protected_control_path(&state, &project, Path::new("chain.toml")));
+
+        // Import templates are protected too, directly and through symlinks.
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            Path::new(".dani/cyber/engagement.toml")
+        ));
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            Path::new(".dani/cyber/acme/engagement.toml")
+        ));
+        std::os::unix::fs::symlink(
+            ".dani/cyber/engagement.toml",
+            project.join("template-alias.toml"),
+        )
+        .unwrap();
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            Path::new("template-alias.toml")
+        ));
+
+        // Working state under .dani/cyber and ordinary project files are not
+        // control files: findings, coverage and evidence are writable data.
+        assert!(!is_protected_control_path(&state, &project, Path::new("src/main.rs")));
+        assert!(!is_protected_control_path(&state, &project, Path::new(".dani/cyber/findings.jsonl")));
+        assert!(!is_protected_control_path(&state, &project, Path::new(".dani/cyber/acme/notes.md")));
+        assert!(!is_protected_control_path(&state, &project, Path::new(".dani/cyber/acme/evidence/x.txt")));
+        assert!(!is_protected_control_path(&state, &project, Path::new(".dani/agents/auditor.md")));
         let _ = fs::remove_dir_all(&root);
     }
 

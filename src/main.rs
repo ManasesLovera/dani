@@ -81,6 +81,33 @@ enum Command {
     /// Watch the sessions and tasks of every project.
     #[command(visible_alias = "agents")]
     Sessions,
+    /// Manage cyber engagement scopes stored in the host state directory.
+    Cyber {
+        #[command(subcommand)]
+        action: CyberAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CyberAction {
+    /// Import a project-local engagement.toml template into the trusted host
+    /// state directory. Project-local files are never authoritative until
+    /// imported.
+    Import {
+        /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+        /// Template file to import (default: .dani/cyber/engagement.toml or
+        /// the single .dani/cyber/<id>/engagement.toml of the project).
+        #[arg(long)]
+        template: Option<std::path::PathBuf>,
+    },
+    /// Show the trusted engagement path and mode for a project.
+    Show {
+        /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+    },
 }
 
 /// Set by SIGTERM, SIGINT or SIGHUP so the TUI restores the terminal before
@@ -114,10 +141,20 @@ fn main() -> io::Result<()> {
         });
     }
 
-    if let Some(Command::Sessions) = cli.command {
-        install_panic_hook();
-        install_signal_handlers();
-        return viewer::run(&TERMINATE);
+    match cli.command {
+        Some(Command::Sessions) => {
+            install_panic_hook();
+            install_signal_handlers();
+            return viewer::run(&TERMINATE);
+        }
+        Some(Command::Cyber { action }) => {
+            if let Err(err) = run_cyber_command(action) {
+                eprintln!("dani cyber: {err}");
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
+        None => {}
     }
 
     let mut app = App::new();
@@ -204,6 +241,71 @@ fn main() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn run_cyber_command(action: CyberAction) -> Result<(), String> {
+    let resolve_project = |project: Option<std::path::PathBuf>| -> Result<std::path::PathBuf, String> {
+        let dir = project.unwrap_or_else(|| std::path::PathBuf::from("."));
+        std::fs::canonicalize(&dir)
+            .map_err(|err| format!("cannot use project folder {}: {err}", dir.display()))
+    };
+    match action {
+        CyberAction::Import { project, template } => {
+            let project = resolve_project(project)?;
+            // A relative --template path is resolved from the current process
+            // directory, not from --project; make it absolute up front.
+            let template = match template {
+                Some(path) if path.is_absolute() => Some(path),
+                Some(path) => Some(
+                    std::env::current_dir()
+                        .map_err(|err| format!("cannot resolve template path: {err}"))?
+                        .join(path),
+                ),
+                None => None,
+            };
+            let imported = scope::import_engagement(&project, template.as_deref())?;
+            println!("Imported {}", imported.path.display());
+            println!(
+                "Trusted engagement {} for {}: mode = {}",
+                imported.id,
+                project.display(),
+                match imported.engagement.mode {
+                    scope::Mode::Source => "source",
+                    scope::Mode::Blackbox => "blackbox",
+                    scope::Mode::Greybox => "greybox",
+                }
+            );
+            Ok(())
+        }
+        CyberAction::Show { project } => {
+            let project = resolve_project(project)?;
+            let path = scope::trusted_engagement_path(&project);
+            match scope::Engagement::load_trusted(&project) {
+                Ok(Some(engagement)) => {
+                    println!("{}", path.display());
+                    println!(
+                        "mode = {}",
+                        match engagement.mode {
+                            scope::Mode::Source => "source",
+                            scope::Mode::Blackbox => "blackbox",
+                            scope::Mode::Greybox => "greybox",
+                        }
+                    );
+                    Ok(())
+                }
+                Ok(None) => {
+                    println!("No trusted engagement for {}", project.display());
+                    println!("Expected {}", path.display());
+                    println!(
+                        "Create a project-local template under .dani/cyber/ and run \
+                         `dani cyber import` to install it."
+                    );
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
 }
 
 /// Shortens the home directory prefix to `~` for display.
@@ -346,6 +448,36 @@ mod tests {
         let cli = Cli::try_parse_from(["dani", "./sessions"]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.path.as_deref(), Some(std::path::Path::new("./sessions")));
+    }
+
+    #[test]
+    fn cyber_import_and_show_parse_as_subcommands() {
+        let cli = Cli::try_parse_from(["dani", "cyber", "import"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Cyber { action: CyberAction::Import { .. } })));
+        let cli = Cli::try_parse_from([
+            "dani",
+            "cyber",
+            "import",
+            "--project",
+            "/tmp/p",
+            "--template",
+            "scope.toml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Cyber {
+                action: CyberAction::Import { project, template },
+            }) => {
+                assert_eq!(project.as_deref(), Some(std::path::Path::new("/tmp/p")));
+                assert_eq!(template.as_deref(), Some(std::path::Path::new("scope.toml")));
+            }
+            _ => panic!("expected cyber import"),
+        }
+        let cli = Cli::try_parse_from(["dani", "cyber", "show", "--project", "/tmp/p"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Show { .. } })
+        ));
     }
 
     #[test]
