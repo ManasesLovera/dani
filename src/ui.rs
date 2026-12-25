@@ -1791,12 +1791,12 @@ fn input_height(app: &App, width: u16) -> u16 {
         .clamp(1, MAX_INPUT_LINES) as u16
 }
 
-/// Columns of the pixel-art mic itself, which is what can be clicked.
-const MIC_ICON_W: u16 = 5;
-/// Terminal rows the icon takes, centred on the first prompt row.
-const MIC_ICON_H: u16 = 3;
+/// Columns of the mic itself, which is what can be clicked.
+const MIC_ICON_W: u16 = 4;
+/// Terminal rows the icon takes, ending on the first prompt row.
+const MIC_ICON_H: u16 = 2;
 /// Columns on each side of the mic for its sound waves, kept in every state.
-const MIC_ARC_W: u16 = 3;
+const MIC_ARC_W: u16 = 1;
 const MIC_GAP_W: u16 = 1;
 /// Columns at the right of the prompt kept for the mic.
 const MIC_WIDTH: u16 = MIC_GAP_W + MIC_ARC_W + MIC_ICON_W + MIC_ARC_W;
@@ -1809,7 +1809,7 @@ fn mic_width(app: &App, width: u16) -> u16 {
     }
 }
 
-/// The icon's cells, or None when its three rows do not fit around the input
+/// The icon's cells, or None when its two rows do not fit around the input
 /// row inside the frame.
 fn mic_icon_area(app: &App, area: Rect, mic: u16) -> Option<Rect> {
     if mic == 0 || area.height == 0 {
@@ -1838,97 +1838,51 @@ fn place_input(app: &mut App, area: Rect) {
     app.mic_area = icon.unwrap_or_default();
 }
 
-/// The mic and its sound waves, 2x3 pixels per cell: `#` body, `+` highlight,
-/// `i` and `o` inner and outer waves, `/` the muted slash. A cell can only show
-/// two colours, the empty background included.
-type MicSprite = [&'static str; MIC_ICON_H as usize * 3];
+/// A rounded capsule standing in its cradle. Light line-drawing characters keep
+/// every stroke thin and joined, and need no special font.
+const MIC: [&str; MIC_ICON_H as usize] = [" ╭╮ ", "╰┴┴╯"];
+/// The same, slashed from bottom-left to top-right through its middle.
+const MIC_MUTED: [&str; MIC_ICON_H as usize] = [" ╭╱ ", "╰╱┴╯"];
+/// Ticks the sound waves take to brighten and fade.
+const MIC_PULSE: u64 = 32;
 
-const MIC: MicSprite = [
-    ".o.......#++#.......o.",
-    "o...i...######...i...o",
-    "o..i....######....i..o",
-    "o..i..#.######.#..i..o",
-    "o..i..#.######.#..i..o",
-    "o...i.##......##.i...o",
-    ".o.....########.....o.",
-    "..........##..........",
-    "........######........",
-];
-
-const MIC_MUTED: MicSprite = [
-    ".........#++#...//....",
-    "........######.//.....",
-    "........######//......",
-    "......#.####//.#......",
-    "......#.###//..#......",
-    "......##..//..##......",
-    "........//#####.......",
-    ".......//.##..........",
-    ".....//...####........",
-];
-
-/// The block character with the given pixels of a 2x3 cell set, counted from
-/// the lowest bit left to right, top to bottom.
-fn sextant(mask: u32) -> char {
-    match mask {
-        0 => ' ',
-        0b010101 => '▌',
-        0b101010 => '▐',
-        0b111111 => '█',
-        // Unicode leaves out the four above, which existed already.
-        _ => {
-            let skipped = 1 + u32::from(mask > 0b010101) + u32::from(mask > 0b101010);
-            char::from_u32(0x1FB00 + mask - skipped).unwrap_or(' ')
-        }
-    }
+/// `amount` of the way from one RGB colour to another.
+fn mix(from: (u8, u8, u8), to: (u8, u8, u8), amount: f32) -> Color {
+    let channel = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount) as u8;
+    Color::Rgb(channel(from.0, to.0), channel(from.1, to.1), channel(from.2, to.2))
 }
 
-/// The mic: light when idle, green between pulsing waves while listening,
-/// slashed without a key, and beside a countdown before a send.
+/// The mic: neutral when idle, green between pulsing waves while listening,
+/// slashed without a key, and still beside a countdown before a send.
 fn draw_mic(frame: &mut Frame, app: &App, theme: Theme) {
     if app.mic_area.is_empty() {
         return;
     }
     // Darker on light themes, to stand out from the background.
     let light = theme::is_light(theme.bg);
-    let (body, highlight) = if light {
-        (Color::Rgb(107, 112, 133), Color::Rgb(138, 142, 163))
+    let (green, faint, red) = if light {
+        ((24, 128, 66), (176, 208, 188), Color::Rgb(205, 40, 40))
     } else {
-        (Color::Rgb(225, 228, 238), Color::Rgb(255, 255, 255))
+        ((96, 198, 128), (44, 84, 62), Color::Rgb(255, 75, 62))
     };
-    let (bright, dim) = if light {
-        (Color::Rgb(26, 148, 42), Color::Rgb(140, 205, 148))
-    } else {
-        (Color::Rgb(92, 245, 106), Color::Rgb(42, 145, 52))
-    };
-    let red = Color::Rgb(255, 75, 62);
 
     let listening = app.voice.as_ref().is_some_and(crate::voice::Voice::listening);
     let sending = app.voice.as_ref().and_then(crate::voice::Voice::sending_in);
-    let (sprite, body, highlight, waves, label) = if !app.voice_ready {
-        (&MIC_MUTED, body, highlight, None, String::new())
-    } else if let Some(seconds) = sending {
-        (&MIC, theme.warn, theme.warn, None, format!("⏎{seconds}s"))
-    } else if listening {
-        // A pulse that travels outwards, then a pause.
-        let waves = match app.tick / 4 % 3 {
-            0 => (bright, dim),
-            1 => (dim, bright),
-            _ => (dim, dim),
-        };
-        (&MIC, bright, bright, Some(waves), String::new())
-    } else if app.voice.is_some() {
-        (&MIC, body, highlight, None, "  ⋯".to_string())
+    let muted = !app.voice_ready;
+    let green_body = Color::Rgb(green.0, green.1, green.2);
+    let body = if muted {
+        match theme.muted {
+            Color::Rgb(r, g, b) => {
+                let toward = if light { (255, 255, 255) } else { (0, 0, 0) };
+                mix((r, g, b), toward, 0.4)
+            }
+            _ if light => Color::Gray,
+            _ => Color::DarkGray,
+        }
+    } else if listening || sending.is_some() {
+        green_body
     } else {
-        (&MIC, body, highlight, None, String::new())
-    };
-    let pixel = |x: usize, y: usize| match sprite[y].as_bytes()[x] {
-        b'#' => Some(body),
-        b'+' => Some(highlight),
-        b'i' => waves.map(|(inner, _)| inner),
-        b'o' => waves.map(|(_, outer)| outer),
-        b'/' => Some(red),
-        _ => None,
+        theme.muted
     };
 
     let background = if app.provider == ProviderId::OpencodeGo {
@@ -1936,26 +1890,44 @@ fn draw_mic(frame: &mut Frame, app: &App, theme: Theme) {
     } else {
         theme.bg
     };
-    let area = Rect {
-        x: app.mic_area.x - MIC_ARC_W,
-        width: MIC_ARC_W + MIC_ICON_W + MIC_ARC_W,
-        ..app.mic_area
-    };
+    let icon = app.mic_area;
     let buffer = frame.buffer_mut();
+    // Also clears the rule that some prompts draw behind the mic.
+    let area = Rect {
+        x: icon.x - MIC_ARC_W,
+        width: MIC_ARC_W + MIC_ICON_W + MIC_ARC_W,
+        ..icon
+    };
     for at in area.positions() {
-        let (left, top) = ((at.x - area.x) as usize * 2, (at.y - area.y) as usize * 3);
-        let pixels: [_; 6] = std::array::from_fn(|i| pixel(left + i % 2, top + i / 2));
-        let fg = pixels.iter().flatten().next().copied();
-        let bg = pixels.iter().flatten().find(|&&color| Some(color) != fg).copied();
-        let mask = (0..6).filter(|&i| fg.is_some() && pixels[i] == fg).map(|i| 1 << i).sum();
-        // Also clears the rule that some prompts draw behind the mic.
-        buffer[at]
-            .set_char(sextant(mask))
-            .set_fg(fg.unwrap_or(theme.fg))
-            .set_bg(bg.unwrap_or(background));
+        buffer[at].reset();
+        buffer[at].set_fg(theme.fg).set_bg(background);
     }
-    let color = if sending.is_some() { theme.warn } else { theme.muted };
-    let at = (app.input_area.right(), app.input_area.y);
+    let sprite = if muted { MIC_MUTED } else { MIC };
+    for (y, row) in (icon.y..).zip(sprite) {
+        for (x, glyph) in (icon.x..).zip(row.chars()) {
+            let color = if glyph == '╱' { red } else { body };
+            buffer[(x, y)].set_char(glyph).set_fg(color);
+        }
+    }
+    // A pending send holds the mic still, so that only the countdown changes.
+    if listening && !muted && sending.is_none() {
+        let phase = app.tick % MIC_PULSE;
+        let level = 1.0 - phase.abs_diff(MIC_PULSE / 2) as f32 / (MIC_PULSE / 2) as f32;
+        let color = mix(faint, green, level);
+        buffer[(icon.x - MIC_ARC_W, icon.y)].set_char('(').set_fg(color);
+        buffer[(icon.right(), icon.y)].set_char(')').set_fg(color);
+    }
+
+    // Beside the capsule, in the columns that the gap, the left wave and the
+    // icon's own margin keep free.
+    let label = match sending {
+        _ if muted => return,
+        Some(seconds) => format!("⏎{seconds}s"),
+        None if !listening && app.voice.is_some() => " ⋯".to_string(),
+        None => return,
+    };
+    let color = if sending.is_some() { green_body } else { theme.muted };
+    let at = (app.input_area.right(), icon.y);
     buffer.set_string(at.0, at.1, label, Style::default().fg(color));
 }
 
@@ -3578,40 +3550,25 @@ mod layout_tests {
         }
     }
 
-    /// The colour of every pixel of the mic and its waves, read off the screen.
-    fn mic_pixels(app: &mut App) -> Vec<Vec<Color>> {
+    /// The cells of the mic and its waves, row by row, read off the screen.
+    fn mic_cells(app: &mut App) -> [Vec<ratatui::buffer::Cell>; 2] {
         let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
         terminal.draw(|frame| draw(frame, app)).unwrap();
         let buffer = terminal.backend().buffer();
         let mic = app.mic_area;
-        let mut rows = Vec::new();
-        for y in 0..mic.height * 3 {
-            let mut row = Vec::new();
-            for x in 0..(MIC_ARC_W + MIC_ICON_W + MIC_ARC_W) * 2 {
-                let cell = &buffer[(mic.x - MIC_ARC_W + x / 2, mic.y + y / 3)];
-                let symbol = cell.symbol().chars().next().unwrap();
-                let mask = (0..64).find(|&mask| sextant(mask) == symbol).unwrap_or(0);
-                let on = mask >> (y % 3 * 2 + x % 2) & 1 == 1;
-                row.push(if on { cell.fg } else { cell.bg });
-            }
-            rows.push(row);
-        }
-        rows
+        [mic.y, mic.y + 1].map(|y| {
+            (mic.x - MIC_ARC_W..mic.right() + MIC_ARC_W).map(|x| buffer[(x, y)].clone()).collect()
+        })
     }
 
-    const MIC_GREEN: Color = Color::Rgb(92, 245, 106);
+    fn glyphs(cells: &[ratatui::buffer::Cell]) -> String {
+        cells.iter().map(|cell| cell.symbol()).collect()
+    }
+
     const MIC_RED: Color = Color::Rgb(255, 75, 62);
 
     #[test]
-    fn sextants_match_their_unicode_names() {
-        let expected = [(0, ' '), (1, '🬀'), (20, '🬓'), (21, '▌'), (22, '🬔'), (41, '🬧'), (42, '▐'), (43, '🬨'), (62, '🬻'), (63, '█')];
-        for (mask, symbol) in expected {
-            assert_eq!(sextant(mask), symbol, "{mask}");
-        }
-    }
-
-    #[test]
-    fn the_mic_draws_each_state_pixel_by_pixel_on_every_theme() {
+    fn the_mic_draws_each_state_on_every_theme() {
         for provider in ProviderId::ALL {
             for choice in 0..theme::THEMES.len() {
                 for (ready, listening) in [(true, false), (true, true), (false, false)] {
@@ -3619,29 +3576,36 @@ mod layout_tests {
                     app.theme_choice = choice;
                     app.voice_ready = ready;
                     app.voice = listening.then(crate::voice::Voice::idle);
+                    app.tick = MIC_PULSE / 2;
                     let theme = theme::active(provider, choice);
                     let background =
                         if provider == ProviderId::OpencodeGo { theme.panel } else { theme.bg };
-                    let pixels = mic_pixels(&mut app);
-                    let sprite = if ready { MIC } else { MIC_MUTED };
-                    // Every pixel of a kind has one colour, unlike the background.
-                    let colour = |kind: char| {
-                        let mut found = sprite.iter().zip(&pixels).flat_map(|(row, colours)| {
-                            row.chars().zip(colours).filter(|(ch, _)| *ch == kind).map(|(_, c)| *c)
-                        });
-                        let first = found.next();
-                        assert!(found.all(|c| Some(c) == first), "{provider:?} {choice} {kind}");
-                        first
-                    };
+                    let [top, bottom] = mic_cells(&mut app);
                     let label = format!("{provider:?} {choice} {ready} {listening}");
-                    assert_eq!(colour('.'), Some(background), "{label}");
-                    assert_ne!(colour('#'), Some(background), "{label}");
-                    assert_eq!(colour('o') != Some(background), listening || !ready, "{label}");
-                    assert_eq!(colour('i') != Some(background), listening || !ready, "{label}");
-                    assert_eq!(colour('/'), (!ready).then_some(MIC_RED), "{label}");
+                    let expected = match (ready, listening) {
+                        (true, false) => ["  ╭╮  ", " ╰┴┴╯ "],
+                        (true, true) => ["( ╭╮ )", " ╰┴┴╯ "],
+                        _ => ["  ╭╱  ", " ╰╱┴╯ "],
+                    };
+                    assert_eq!([glyphs(&top), glyphs(&bottom)], expected, "{label}");
+                    // One flat colour for the whole mic, apart from the slash.
+                    let body = top[2].fg;
+                    assert_ne!(body, background, "{label}");
+                    for cell in [&bottom[1], &bottom[3], &bottom[4]] {
+                        assert_eq!(cell.fg, body, "{label}");
+                    }
+                    if ready {
+                        assert_eq!((top[3].fg, bottom[2].fg), (body, body), "{label}");
+                    } else {
+                        assert_ne!(body, theme.muted, "{label}: not dimmed");
+                        assert_eq!(top[3].fg, bottom[2].fg, "{label}");
+                        assert!(matches!(top[3].fg, Color::Rgb(r, g, _) if r > 3 * g), "{label}");
+                    }
                     if listening {
-                        let Some(Color::Rgb(r, g, b)) = colour('#') else { panic!("{label}") };
-                        assert!(g > 2 * r && g > 2 * b, "{label}: not green");
+                        for color in [body, top[0].fg, top[5].fg] {
+                            let Color::Rgb(r, g, b) = color else { panic!("{label}") };
+                            assert!(g > r && g > b, "{label}: not green");
+                        }
                     }
                 }
             }
@@ -3649,23 +3613,25 @@ mod layout_tests {
     }
 
     #[test]
-    fn the_waves_pulse_outwards_while_the_mic_stays_green() {
+    fn the_waves_pulse_smoothly() {
         for provider in ProviderId::ALL {
             let mut app = chat(provider, "hi");
             app.voice_ready = true;
             app.voice = Some(crate::voice::Voice::idle());
-            let mut frames = Vec::new();
-            for _ in 0..3 {
-                let pixels = mic_pixels(&mut app);
-                // Mid-height: outer and inner wave on both sides, and the head.
-                let [outer, inner, head, right_inner, right_outer] =
-                    [0, 3, 10, 18, 21].map(|x| pixels[3][x]);
-                assert_eq!((outer, inner), (right_outer, right_inner), "{provider:?}");
-                assert_eq!(head, MIC_GREEN, "{provider:?}");
-                frames.push((inner == MIC_GREEN, outer == MIC_GREEN));
-                app.tick += 4;
-            }
-            assert_eq!(frames, [(true, false), (false, true), (false, false)], "{provider:?}");
+            let frames: Vec<i32> = (0..=MIC_PULSE)
+                .map(|tick| {
+                    app.tick = tick;
+                    let [top, _] = mic_cells(&mut app);
+                    assert_eq!(top[0].fg, top[5].fg, "{provider:?}");
+                    match top[0].fg {
+                        Color::Rgb(_, g, _) => i32::from(g),
+                        other => panic!("{other:?}"),
+                    }
+                })
+                .collect();
+            assert!(frames.windows(2).all(|w| (w[1] - w[0]).abs() <= 12), "{provider:?}: {frames:?}");
+            assert_eq!(frames.first(), frames.last(), "{provider:?}");
+            assert!(frames[MIC_PULSE as usize / 2] > frames[0] + 60, "{provider:?}: {frames:?}");
         }
     }
 
@@ -3693,7 +3659,7 @@ mod layout_tests {
     fn clicking_the_muted_mic_points_to_settings_without_recording() {
         for provider in ProviderId::ALL {
             let mut app = chat(provider, "hi");
-            assert!(mic_pixels(&mut app).concat().contains(&MIC_RED), "{provider:?}");
+            assert!(mic_cells(&mut app).concat().iter().any(|cell| cell.fg == MIC_RED), "{provider:?}");
             let at = app.mic_area;
             mouse(&mut app, MouseKind::Down, at.x + MIC_ICON_W / 2, at.y + 1);
             assert!(app.voice.is_none(), "{provider:?}");
@@ -3723,8 +3689,8 @@ mod layout_tests {
     fn the_mic_keeps_working_on_narrow_terminals() {
         for provider in ProviderId::ALL {
             let first = match provider {
-                ProviderId::OpencodeGo => 25,
-                _ => 24,
+                ProviderId::OpencodeGo => 15,
+                _ => 14,
             };
             for width in [2, 8, 12, first - 1, first, first + 4, 40] {
                 let mut app = chat(provider, "hi");
@@ -3771,7 +3737,7 @@ mod layout_tests {
             );
             let buffer = terminal.backend().buffer();
             let head: String = (mic.x..mic.right()).map(|x| buffer[(x, mic.y)].symbol()).collect();
-            assert_eq!(head, " 🬻🬂🬺 ", "{provider:?}");
+            assert_eq!(head, MIC[0], "{provider:?}");
         }
     }
 
@@ -3800,9 +3766,8 @@ mod layout_tests {
                 let row = |dy: u16| -> String {
                     (mic.x..mic.right()).map(|x| buffer[(x, mic.y + dy)].symbol()).collect()
                 };
-                assert_eq!(row(0), " 🬻🬂🬺 ", "{provider:?} notice={notice}");
-                assert_eq!(row(1), "🬲🬎🬎🬎🬷", "{provider:?} notice={notice}");
-                assert_eq!(row(2), "🬁🬰█🬰🬀", "{provider:?} notice={notice}");
+                assert_eq!(row(0), MIC[0], "{provider:?} notice={notice}");
+                assert_eq!(row(1), MIC[1], "{provider:?} notice={notice}");
                 let shown: String = (0..20u16)
                     .flat_map(|y| (0..40u16).map(move |x| (x, y)))
                     .map(|(x, y)| buffer[(x, y)].symbol())
@@ -3880,7 +3845,7 @@ mod layout_tests {
                         let buffer = terminal.backend().buffer();
                         let head: String =
                             (mic.x..mic.right()).map(|x| buffer[(x, mic.y)].symbol()).collect();
-                        assert_eq!(head, " 🬻🬂🬺 ", "{provider:?} h={height} long={long}");
+                        assert_eq!(head, MIC[0], "{provider:?} h={height} long={long}");
                     }
                 }
             }

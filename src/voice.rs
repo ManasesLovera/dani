@@ -734,6 +734,33 @@ mod tests {
     }
 
     #[test]
+    fn the_countdown_and_the_wait_for_words_show_beside_the_mic() {
+        let shown = |app: &mut App| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            let (mic, row) = (app.mic_area, app.mic_area.y);
+            let buffer = terminal.backend().buffer();
+            (app.input_area.right()..mic.right())
+                .map(|x| buffer[(x, row)].symbol())
+                .collect::<String>()
+        };
+        let (mut app, tx) = listening("go");
+        app.screen = Screen::Chat;
+        app.voice_ready = true;
+        hear(&mut app, &tx, done("Enter."), Instant::now());
+        assert_eq!(shown(&mut app), "⏎2s╭╮ ");
+        // Still listening, so the mic stays green rather than looking muted.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, &mut app)).unwrap();
+        let capsule = &terminal.backend().buffer()[(app.mic_area.x + 1, app.mic_area.y)];
+        assert!(matches!(capsule.fg, ratatui::style::Color::Rgb(r, g, b) if g > r && g > b));
+        app.toggle_voice();
+        assert_eq!(shown(&mut app), " ⋯ ╭╮ ");
+    }
+
+    #[test]
     fn clicking_the_mic_stops_listening_and_cancels_the_send() {
         let now = Instant::now();
         let (mut app, _tx) = about_to_send(now);
