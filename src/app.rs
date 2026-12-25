@@ -243,7 +243,7 @@ pub fn filter_slash(input: &str) -> Vec<&'static SlashCommand> {
 }
 
 /// The Claude Code session backing this chat, kept across provider switches.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClaudeSession {
     pub id: String,
     /// True once a call succeeded, so later calls use `--resume`.

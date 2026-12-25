@@ -300,6 +300,7 @@ impl App {
         self.context_used_pct = saved.context_used_pct;
         self.context_tokens = saved.context_tokens;
         self.session_cost_usd = saved.session_cost_usd;
+        self.claude_session = saved.claude_session.clone();
     }
 
     /// Listens to the session's runner if one is up.
@@ -418,7 +419,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::app::ChatMessage;
+    use crate::app::{ChatMessage, ClaudeSession};
     use crate::sessions::tests::{task, temp};
     use crate::tasks::State;
 
@@ -496,6 +497,34 @@ mod tests {
             assert_eq!(saved.board.tasks[0].title, "second task");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn claude_session_survives_switching_sessions() {
+        let (mut app, dir) = app("claude-session");
+        app.select_model(catalog::default_model(ProviderId::Claude), false);
+        let saved = ClaudeSession {
+            id: "11111111-2222-4333-8444-555555555555".to_string(),
+            started: true,
+            synced: 7,
+            cost_usd: 1.5,
+        };
+        app.claude_session = Some(saved.clone());
+        say(&mut app, "first prompt");
+        let first = id(&app);
+        app.save_session();
+
+        app.open_sessions();
+        press(&mut app, KeyCode::Enter); // + New session
+        assert!(app.claude_session.is_none());
+
+        app.switch_session(Some(&first)).unwrap();
+        let restored = app.claude_session.as_ref().unwrap();
+        assert_eq!(restored.id, saved.id);
+        assert_eq!(restored.started, saved.started);
+        assert_eq!(restored.synced, saved.synced);
+        assert_eq!(restored.cost_usd, saved.cost_usd);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -209,8 +209,9 @@ impl AgyProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = process::spawn(&mut command)
-            .map_err(|err| format!("could not start {program}: {err}"))?;
+        let mut child = process::spawn(&mut command).map_err(|err| {
+            LlmError::new(ErrorKind::Spawn, format!("could not start {program}: {err}"))
+        })?;
         let stdin = child.stdin.take();
         let stdout = child
             .stdout
@@ -416,6 +417,8 @@ pub enum ErrorKind {
     Server,
     /// Provider endpoint/binary unavailable.
     Endpoint,
+    /// The provider process could not be started at all.
+    Spawn,
     /// Context length exceeded (request problem, never fall back).
     ContextLength,
     /// Invalid request body or rejected tool call (never fall back).
@@ -440,6 +443,7 @@ impl ErrorKind {
                 | ErrorKind::Timeout
                 | ErrorKind::Server
                 | ErrorKind::Endpoint
+                | ErrorKind::Spawn
         )
     }
 
@@ -452,6 +456,7 @@ impl ErrorKind {
                 | ErrorKind::Timeout
                 | ErrorKind::Server
                 | ErrorKind::Endpoint
+                | ErrorKind::Spawn
         )
     }
 
@@ -467,6 +472,7 @@ impl ErrorKind {
             ErrorKind::Timeout => "timed out",
             ErrorKind::Server => "provider server error",
             ErrorKind::Endpoint => "provider unavailable",
+            ErrorKind::Spawn => "provider could not start",
             ErrorKind::ContextLength => "context length exceeded",
             ErrorKind::InvalidRequest => "invalid request",
             ErrorKind::Cancelled => "cancelled",
@@ -1921,8 +1927,9 @@ fn run_json_stream(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = process::spawn(command)
-        .map_err(|err| format!("could not start {program}: {err}"))?;
+    let mut child = process::spawn(command).map_err(|err| {
+        LlmError::new(ErrorKind::Spawn, format!("could not start {program}: {err}"))
+    })?;
 
     // Write large stream-json payloads (prompts and base64 images) on a dedicated
     // thread and close stdin immediately so the child cannot deadlock on pipe

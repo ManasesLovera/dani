@@ -827,7 +827,10 @@ impl Conversation {
             return;
         }
         if self.failure.is_some() {
-            self.claude_session = None;
+            // A process that never started could not have touched its session.
+            if self.failure_kind != Some(llm::ErrorKind::Spawn) {
+                self.claude_session = None;
+            }
             return;
         }
         let synced = self.chat_turn_count();
@@ -1399,6 +1402,115 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("chat never settled");
+    }
+
+    #[test]
+    fn spawn_failure_keeps_the_claude_session_for_the_next_try() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("dani-claude-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<ChatRequest>>> = Default::default();
+        let log = seen.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut chat = Conversation::new(ProviderId::Claude, "claude-sonnet-5-6", "high");
+        chat.cwd = dir.clone();
+        chat.backend = Arc::new(move |request, tx, _| {
+            log.lock().unwrap().push(request);
+            match count.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    let _ = tx.send(LlmEvent::Delta("first reply".to_string()));
+                }
+                1 => {
+                    let _ = tx.send(LlmEvent::Failure {
+                        kind: llm::ErrorKind::Spawn,
+                        message: "could not start claude: Argument list too long (os error 7)"
+                            .to_string(),
+                    });
+                }
+                _ => {
+                    let _ = tx.send(LlmEvent::Delta("third reply".to_string()));
+                }
+            }
+            let _ = tx.send(LlmEvent::Done);
+        });
+
+        chat.send_prompt("first".to_string(), Vec::new(), "t1".to_string());
+        settle_chat(&mut chat);
+        let first = chat.claude_session.clone().unwrap();
+        assert!(first.started);
+        assert!(first.synced > 0);
+
+        chat.send_prompt("second".to_string(), Vec::new(), "t2".to_string());
+        settle_chat(&mut chat);
+        assert!(chat.failure.is_some());
+        let kept = chat.claude_session.as_ref().unwrap();
+        assert_eq!(kept.id, first.id);
+        assert!(kept.started);
+        assert_eq!(kept.synced, first.synced);
+
+        chat.send_prompt("third".to_string(), Vec::new(), "t3".to_string());
+        settle_chat(&mut chat);
+        let seen = seen.lock().unwrap();
+        let third = seen.last().unwrap().claude.as_ref().unwrap();
+        assert_eq!(third.id, first.id);
+        assert!(third.resume);
+        assert_eq!(third.skip, first.synced);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claude_failure_after_start_drops_the_session() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("dani-claude-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<ChatRequest>>> = Default::default();
+        let log = seen.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut chat = Conversation::new(ProviderId::Claude, "claude-sonnet-5-6", "high");
+        chat.cwd = dir.clone();
+        chat.backend = Arc::new(move |request, tx, _| {
+            log.lock().unwrap().push(request);
+            match count.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    let _ = tx.send(LlmEvent::Delta("first reply".to_string()));
+                }
+                1 => {
+                    let _ = tx.send(LlmEvent::Failure {
+                        kind: llm::ErrorKind::RateLimit,
+                        message: "rate limit reached".to_string(),
+                    });
+                }
+                _ => {
+                    let _ = tx.send(LlmEvent::Delta("third reply".to_string()));
+                }
+            }
+            let _ = tx.send(LlmEvent::Done);
+        });
+
+        chat.send_prompt("first".to_string(), Vec::new(), "t1".to_string());
+        settle_chat(&mut chat);
+        let first = chat.claude_session.clone().unwrap();
+
+        chat.send_prompt("second".to_string(), Vec::new(), "t2".to_string());
+        settle_chat(&mut chat);
+        assert!(chat.claude_session.is_none());
+
+        chat.send_prompt("third".to_string(), Vec::new(), "t3".to_string());
+        settle_chat(&mut chat);
+        let seen = seen.lock().unwrap();
+        let third = seen.last().unwrap().claude.as_ref().unwrap();
+        assert_ne!(third.id, first.id);
+        assert!(!third.resume);
+        assert_eq!(third.skip, 0);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
