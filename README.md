@@ -456,6 +456,9 @@ max_time = "1h30m"                         # seconds or s/m/h/d duration
 - `fetch_web` and `search_web` are checked per target and every redirect hop
   is re-validated. DNS is resolved once, every address must pass, and the
   validated addresses are pinned for the connection (no rebinding).
+- Trusted engagements are keyed by the canonical project path, so each git
+  worktree has its own project id and fails closed until a template is
+  imported for that worktree path (`dani cyber import --project <worktree>`).
 - IP policy: unspecified, multicast, broadcast, NAT64, 6to4, Teredo and other
   reserved targets are always denied. Loopback, private, link-local, CGNAT,
   unique-local and benchmarking ranges are denied unless an IP or CIDR rule in
