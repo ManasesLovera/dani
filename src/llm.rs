@@ -2574,7 +2574,19 @@ mod tests {
 
     fn script_file(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, body).unwrap();
+        // Write from a child process: a writable file descriptor in the test
+        // process can be inherited by a child forked in another test thread,
+        // keeping the script "busy" until that child execs.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(r#"cat > "$1""#)
+            .arg("sh")
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
         let mut mode = std::fs::metadata(&path).unwrap().permissions();
         mode.set_mode(0o755);
         std::fs::set_permissions(&path, mode).unwrap();
