@@ -38,6 +38,8 @@ pub struct Sidebar {
     /// The list window follows the selected task after a wheel move, even
     /// while the panel does not own the keyboard.
     list_scrolled: bool,
+    /// Task rows that fit in the list body of the last draw.
+    room: usize,
     pub area: Rect,
     close: Rect,
     back: Rect,
@@ -97,8 +99,9 @@ impl App {
     }
 
     /// A wheel notch over the panel: `direction` is +1 for up and -1 for
-    /// down. The list moves its selection; an open task scrolls its
-    /// transcript. Focus stays where it was.
+    /// down. An open task scrolls its transcript. In the list, a focused
+    /// panel moves the selection, while an unfocused one scrolls the window
+    /// itself by one task per notch. Focus stays where it was.
     pub(crate) fn wheel_sidebar(&mut self, direction: i32) {
         let Some(last) = self.board.tasks.len().checked_sub(1) else {
             return;
@@ -110,10 +113,41 @@ impl App {
             return;
         }
         self.sidebar.selected = self.sidebar.selected.min(last);
-        self.sidebar.selected = if direction > 0 {
-            self.sidebar.selected.saturating_sub(1)
+        if self.sidebar.focused {
+            self.sidebar.selected = if direction > 0 {
+                self.sidebar.selected.saturating_sub(1)
+            } else {
+                (self.sidebar.selected + 1).min(last)
+            };
+            return;
+        }
+        // Unfocused, the window is what scrolls: start from where the list is
+        // anchored now, move it one task, and park the selection on the row
+        // that moved into view.
+        let room = self.sidebar.room.max(1);
+        let max_first = self.board.tasks.len().saturating_sub(room);
+        let first = list_first(self, room);
+        let next_first = if direction > 0 {
+            first.saturating_sub(1)
         } else {
-            (self.sidebar.selected + 1).min(last)
+            (first + 1).min(max_first)
+        };
+        self.sidebar.selected = if next_first == first {
+            if max_first == 0 {
+                // Every task fits: walk the selection like the focused list.
+                if direction > 0 {
+                    self.sidebar.selected.saturating_sub(1)
+                } else {
+                    (self.sidebar.selected + 1).min(last)
+                }
+            } else if direction > 0 {
+                // Already at that end of the list: the edge row takes it.
+                first
+            } else {
+                (first + room - 1).min(last)
+            }
+        } else {
+            (next_first + room - 1).min(last)
         };
         self.sidebar.list_scrolled = true;
     }
@@ -273,6 +307,24 @@ fn width(app: &App, screen: u16) -> u16 {
 /// Columns left for the chat.
 pub fn chat_width(app: &App, screen: u16) -> u16 {
     screen - width(app, screen)
+}
+
+/// The first task shown in the list window, given how many rows fit.
+fn list_first(app: &App, room: usize) -> usize {
+    let total = app.board.tasks.len();
+    let max_first = total.saturating_sub(room);
+    if app.sidebar.focused || app.sidebar.list_scrolled {
+        (app.sidebar.selected + 1).saturating_sub(room).min(max_first)
+    } else {
+        // Unattended, keep the oldest unfinished task in view.
+        let live = app
+            .board
+            .tasks
+            .iter()
+            .position(|task| !matches!(task.state, State::Done | State::Stopped))
+            .unwrap_or(total);
+        live.min(max_first)
+    }
 }
 
 /// Counts for the status bar, while the panel is hidden.
@@ -446,18 +498,8 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
     // One row stays free for "↓ n more".
     let list = Rect::new(area.x, area.y + 3, area.width, area.height.saturating_sub(4));
     let room = (list.height as usize / ROWS).max(1);
-    let first = if app.sidebar.focused || app.sidebar.list_scrolled {
-        (app.sidebar.selected + 1).saturating_sub(room)
-    } else {
-        // Unattended, keep the oldest unfinished task in view.
-        let live = app
-            .board
-            .tasks
-            .iter()
-            .position(|task| !matches!(task.state, State::Done | State::Stopped))
-            .unwrap_or(total);
-        live.min(total.saturating_sub(room))
-    };
+    app.sidebar.room = room;
+    let first = list_first(app, room);
 
     let mut rows = Vec::new();
     for (nth, task) in app.board.tasks.iter().enumerate().skip(first).take(room) {
@@ -1038,6 +1080,39 @@ mod tests {
             let text = screen(&mut app, 140, 20);
             has(&text, &["1. One", "↓ "]);
             assert!(!text.contains("↑ "), "{provider:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn one_unfocused_wheel_notch_moves_the_window_by_one_task() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            let text = screen(&mut app, 140, 20);
+            has(&text, &["2. Two", "3. Three", "↑ 1 more"]);
+            assert!(!text.contains("1. One") && !text.contains("4. Four"), "{provider:?}: {text}");
+            let at = over_sidebar(&app);
+
+            wheel_at(&mut app, MouseKind::WheelDown, at);
+            assert_eq!(app.sidebar.selected, 3, "{provider:?}");
+            let text = screen(&mut app, 140, 20);
+            has(&text, &["3. Three", "4. Four"]);
+            assert!(!text.contains("1. One") && !text.contains("2. Two"), "{provider:?}: {text}");
+
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            let text = screen(&mut app, 140, 20);
+            has(&text, &["2. Two", "3. Three"]);
+            assert!(!text.contains("1. One") && !text.contains("4. Four"), "{provider:?}: {text}");
+
+            // With every task unfinished, one notch down reveals the next task.
+            let mut app = busy_board(provider);
+            app.board.tasks[0].state = State::Running;
+            let text = screen(&mut app, 140, 20);
+            has(&text, &["1. One", "2. Two", "↓ 2 more"]);
+            let at = over_sidebar(&app);
+            wheel_at(&mut app, MouseKind::WheelDown, at);
+            let text = screen(&mut app, 140, 20);
+            has(&text, &["2. Two", "3. Three"]);
+            assert!(!text.contains("1. One"), "{provider:?}: {text}");
         }
     }
 
