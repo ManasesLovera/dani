@@ -394,6 +394,7 @@ pub struct UsageUpdate {
     pub five_hour_used_pct: Option<f32>,
     pub five_hour_resets_at: Option<u64>,
     pub seven_day_used_pct: Option<f32>,
+    pub seven_day_resets_at: Option<u64>,
 }
 
 /// What kind of failure ended a request, so a sub-task knows whether another
@@ -1290,7 +1291,12 @@ pub fn fetch_claude_usage() -> Result<UsageUpdate, String> {
 
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("Claude usage request failed with {status}"));
+        let hint = if status.as_u16() == 401 {
+            "; run `claude` to refresh the login"
+        } else {
+            ""
+        };
+        return Err(format!("Claude usage request failed with {status}{hint}"));
     }
 
     let value: Value = response
@@ -1333,7 +1339,7 @@ fn describe_realtime(status: Result<u16, String>) -> String {
     }
 }
 
-fn parse_claude_usage(value: &Value) -> UsageUpdate {
+pub(crate) fn parse_claude_usage(value: &Value) -> UsageUpdate {
     let utilization = |key: &str| {
         value
             .get(key)
@@ -1352,11 +1358,12 @@ fn parse_claude_usage(value: &Value) -> UsageUpdate {
         five_hour_used_pct: utilization("five_hour"),
         five_hour_resets_at: reset("five_hour"),
         seven_day_used_pct: utilization("seven_day"),
+        seven_day_resets_at: reset("seven_day"),
         ..Default::default()
     }
 }
 
-fn parse_reset(value: &Value) -> Option<u64> {
+pub(crate) fn parse_reset(value: &Value) -> Option<u64> {
     if let Some(seconds) = value.as_u64() {
         return Some(seconds);
     }
@@ -2420,6 +2427,7 @@ mod tests {
         assert_eq!(update.five_hour_used_pct, Some(34.5));
         assert_eq!(update.five_hour_resets_at, Some(1_797_876_000));
         assert_eq!(update.seven_day_used_pct, Some(12.0));
+        assert_eq!(update.seven_day_resets_at, Some(1_798_416_000));
     }
 
     #[test]

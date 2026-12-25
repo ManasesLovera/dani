@@ -30,6 +30,7 @@ use crate::tasks::{Board, Task};
 use crate::theme;
 use crate::voice::Voice;
 use crate::tools;
+use crate::usage::{Slot, UsagePopup};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Role {
@@ -482,7 +483,7 @@ impl Settings {
     }
 }
 
-pub const COMMANDS: [(&str, &str); 9] = [
+pub const COMMANDS: [(&str, &str); 10] = [
     ("Model picker", "Choose a model for the current provider"),
     (
         "Switch provider",
@@ -494,6 +495,7 @@ pub const COMMANDS: [(&str, &str); 9] = [
     ("Tasks", "Show what agents are working on"),
     ("Compact", "Summarize the conversation to free up context"),
     ("Help", "Show commands and shortcuts"),
+    ("Usage", "Show provider subscription usage"),
     ("Quit", "Exit dani"),
 ];
 
@@ -503,7 +505,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 13] = [
+pub const SLASH_COMMANDS: [SlashCommand; 14] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
@@ -511,6 +513,7 @@ pub const SLASH_COMMANDS: [SlashCommand; 13] = [
     SlashCommand { name: "/agents", arg: None, description: "Show agents and their tasks" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
     SlashCommand { name: "/settings", arg: None, description: "Task settings and the OpenRouter API key" },
+    SlashCommand { name: "/usage", arg: None, description: "Show provider subscription usage" },
     SlashCommand { name: "/compact", arg: Some("[@model] [instructions]"), description: "Summarize the conversation to free up context" },
     SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
@@ -618,6 +621,10 @@ pub struct App {
     pub sessions: Option<SessionsPicker>,
     /// The `/compact` popup.
     pub compact: Option<CompactPopup>,
+    /// The `/usage` popup.
+    pub usage: Option<UsagePopup>,
+    /// Latest usage report per [`crate::usage::TABS`] entry.
+    pub usage_slots: [Slot; 2],
     /// Where the chat and tasks are saved.
     pub session: Option<ActiveSession>,
     pub theme_choice: usize,
@@ -773,6 +780,8 @@ impl App {
             settings: None,
             sessions: None,
             compact: None,
+            usage: None,
+            usage_slots: [Slot::default(), Slot::default()],
             session: None,
             theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
@@ -1306,6 +1315,10 @@ impl App {
                     self.selection = None;
                     return;
                 }
+                if self.click_usage(at) {
+                    self.selection = None;
+                    return;
+                }
                 if !self.overlay.get().contains(at.into()) && self.click_sidebar(at) {
                     return;
                 }
@@ -1360,6 +1373,12 @@ impl App {
     fn handle_wheel(&mut self, direction: i32, at: (u16, u16)) {
         let overlay = self.overlay.get();
         let on_overlay = !overlay.is_empty() && overlay.contains(at.into());
+        if self.usage.is_some() {
+            if on_overlay {
+                self.wheel_usage(direction);
+            }
+            return;
+        }
         // The `/compact` model list keeps its wheel behaviour while the
         // pointer is on it.
         if self.compact.is_some()
@@ -1384,7 +1403,8 @@ impl App {
             || self.sessions.is_some()
             || self.compact.is_some()
             || self.commands.is_some()
-            || self.picker.is_some();
+            || self.picker.is_some()
+            || self.usage.is_some();
         if modal || on_overlay {
             return;
         }
@@ -1514,6 +1534,7 @@ impl App {
         if self.theme_picker.is_some()
             || self.sessions.is_some()
             || self.commands.is_some()
+            || self.usage.is_some()
         {
             return;
         }
@@ -1643,6 +1664,11 @@ impl App {
 
         if self.compact.is_some() {
             self.handle_compact_key(key);
+            return;
+        }
+
+        if self.usage.is_some() {
+            self.handle_usage_key(&key);
             return;
         }
 
@@ -1872,7 +1898,8 @@ impl App {
             5 => self.show_tasks(),
             6 => self.command_compact(""),
             7 => self.show_help(),
-            8 => self.quit(),
+            8 => self.open_usage(),
+            9 => self.quit(),
             _ => {}
         }
     }
@@ -2601,6 +2628,7 @@ impl App {
             "/agents" | "/tasks" => self.show_tasks(),
             "/theme" | "/themes" => self.open_theme_picker(),
             "/settings" => self.open_settings(),
+            "/usage" => self.open_usage(),
             "/sessions" => self.open_sessions(),
             "/compact" => self.command_compact(rest),
             "/clear" => self.clear_session(),
@@ -2697,7 +2725,7 @@ impl App {
             self.system(format!("Session: {label}"));
         }
         self.system(
-            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /compact [@model] [instructions], /clear, /commands, /help, /quit, /exit. /settings holds task defaults and the OpenRouter API key. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Alt+G or clicking Jump to bottom jumps to bottom (Ctrl+Enter/Ctrl+End also jump to bottom), Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /usage, /compact [@model] [instructions], /clear, /commands, /help, /quit, /exit. /settings holds task defaults and the OpenRouter API key. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Alt+G or clicking Jump to bottom jumps to bottom (Ctrl+Enter/Ctrl+End also jump to bottom), Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2746,7 +2774,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 13);
+        assert_eq!(names("/").len(), 14);
         assert_eq!(names("/comp"), vec!["/compact"]);
         assert_eq!(names("/set"), vec!["/settings"]);
         assert_eq!(names("/sess"), vec!["/sessions"]);
