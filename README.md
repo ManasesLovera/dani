@@ -129,7 +129,7 @@ re-authenticate the Antigravity CLI.
 
 ## Voice input
 
-A pixel-art mic sits at the right of the prompt in every provider view. A red
+A small mic sits at the right of the prompt in every provider view. A red
 slash means that no OpenRouter key is set (`/settings` or `OPENROUTER_API_KEY`).
 With one, click the mic to listen and click again to stop: recording ends at
 once, and the words still being transcribed follow a moment later (`⋯`) without
