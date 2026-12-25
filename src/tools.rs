@@ -1035,11 +1035,15 @@ fn run_bash(command: &str, cwd: &Path, cancel: &AtomicBool) -> String {
     }
     let mut shell = Command::new("sh");
     shell.arg("-c").arg(command).current_dir(cwd);
-    let output = match process::output(&mut shell, Duration::from_secs(120), cancel) {
-        Ok(output) => output,
-        Err(err) => return format!("Failed to run command: {err}"),
-    };
+    match process::output(&mut shell, Duration::from_secs(120), cancel) {
+        Ok(output) => format_output(&output),
+        Err(err) => format!("Failed to run command: {err}"),
+    }
+}
 
+/// Renders a process output the way every bash result is shown: exit code on
+/// the first line, then stdout and stderr, truncated to `MAX_OUTPUT`.
+fn format_output(output: &process::Output) -> String {
     let mut text = String::new();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1060,6 +1064,54 @@ fn run_bash(command: &str, cwd: &Path, cancel: &AtomicBool) -> String {
         .map(|code| code.to_string())
         .unwrap_or_else(|| "signal".to_string());
     truncate(format!("exit {code}\n{text}"))
+}
+
+/// Runs `ToolCall::Bash` inside the sandbox with the configured image and
+/// limits. A future `run_in_sandbox` tool should pass its command through
+/// `run_sandboxed` too; `guard::check` always runs first in both paths.
+pub fn execute_sandboxed(
+    call: &ToolCall,
+    cwd: &Path,
+    settings: &crate::sandbox::Settings,
+    runtime: &crate::sandbox::Runtime,
+    cancel: &AtomicBool,
+) -> String {
+    match call {
+        ToolCall::Bash { command } => run_sandboxed(command, cwd, settings, runtime, cancel),
+        _ => format!("{} is not available in the sandbox.", call.name()),
+    }
+}
+
+/// Runs a shell command in a fresh container with the cyber baseline:
+/// non-root user, read-only rootfs with tmpfs `/tmp`, `--cap-drop=ALL`,
+/// `--security-opt=no-new-privileges`, pid/memory/cpu limits, `--rm`, no
+/// network by default, and the workspace and engagement directory mounted at
+/// fixed paths. `guard::check` runs before anything else.
+pub fn run_sandboxed(
+    command: &str,
+    cwd: &Path,
+    settings: &crate::sandbox::Settings,
+    runtime: &crate::sandbox::Runtime,
+    cancel: &AtomicBool,
+) -> String {
+    if let Err(refused) = crate::guard::check(command) {
+        return format!("Error: {refused}");
+    }
+    let mounts = match crate::sandbox::default_mounts(cwd) {
+        Ok(mounts) => mounts,
+        Err(err) => return format!("Sandbox setup error: {err}"),
+    };
+    let sandbox = crate::sandbox::Sandbox::new(runtime.clone(), settings.image.clone());
+    match sandbox.run(
+        command,
+        &mounts,
+        crate::sandbox::NetPolicy::None,
+        &crate::sandbox::Limits::default(),
+        cancel,
+    ) {
+        Ok(output) => format_output(&output),
+        Err(err) => format!("Sandbox error: {err}"),
+    }
 }
 
 fn run_read(cwd: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> String {

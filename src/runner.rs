@@ -623,6 +623,10 @@ fn answer_task(board: &mut Board, task: usize, result: Option<String>) -> Result
         return Err(format!("task {task} is not waiting for an answer"));
     }
     chat.scroll = 0;
+    if chat.sandbox_prompt.is_some() {
+        chat.answer_sandbox_prompt(result.as_deref());
+        return Ok("Answer sent.".to_string());
+    }
     match result {
         Some(text) => {
             chat.push_tool_result(text);

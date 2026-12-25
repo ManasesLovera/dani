@@ -2488,6 +2488,16 @@ impl App {
             return;
         };
         chat.scroll = 0;
+        if chat.sandbox_prompt.is_some() {
+            if outcome == Outcome::Submit {
+                let result = prompt.result(provider);
+                chat.answer_sandbox_prompt(Some(&result));
+            } else {
+                chat.answer_sandbox_prompt(None);
+            }
+            self.agent_prompt = None;
+            return;
+        }
         if outcome == Outcome::Submit {
             chat.push_tool_result(prompt.result(provider));
             chat.advance_tools();

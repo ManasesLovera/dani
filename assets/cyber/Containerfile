@@ -1,0 +1,56 @@
+# Cyber sandbox image for dani.
+#
+# dani never builds or pulls images on its own. Build this recipe once on the
+# host, then restart dani (or point [sandbox] image at your tag in config.toml):
+#
+#   podman build -t localhost/dani-cyber:latest -f assets/cyber/Containerfile assets/cyber
+#   # Docker fallback:
+#   docker build -t localhost/dani-cyber:latest -f assets/cyber/Containerfile assets/cyber
+#
+# External cyber tools (Semgrep, Trivy, OSV-Scanner, Gitleaks, Rust helpers)
+# are owned by later tasks (T9/T10); add them here when they land and rebuild
+# the image so commands run inside the sandbox without host installs.
+#
+# The container runs with a read-only rootfs, tmpfs /tmp, a non-root user
+# (1000:1000), dropped capabilities, no new privileges, and no network unless
+# the policy allows target(s). Keep packages minimal and prefer Python/shell
+# recipes over heavy runtimes such as Node or Java.
+
+FROM docker.io/library/debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        dnsutils \
+        file \
+        git \
+        iproute2 \
+        jq \
+        less \
+        netcat-openbsd \
+        nmap \
+        openssl \
+        passwd \
+        procps \
+        python3 \
+        python3-venv \
+        socat \
+        wget \
+    && rm -rf /var/lib/apt/lists/*
+
+# Fixed non-root identity matching dani's CONTAINER_UID/CONTAINER_GID.
+RUN groupadd --gid 1000 cyber \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash cyber \
+    && mkdir -p /workspace /engagement \
+    && chown cyber:cyber /workspace /engagement
+
+USER 1000:1000
+ENV HOME=/tmp
+WORKDIR /workspace
+
+CMD ["sh"]

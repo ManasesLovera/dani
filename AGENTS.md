@@ -40,6 +40,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/app.rs` | `App` state, `handle_key` key handling, commands, provider/mode switching |
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
 | `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`) and `.dani/agents/*.md` files |
+| `src/sandbox.rs` | container runtime detection (Podman then Docker) and sandboxed commands for cyber profiles |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |
 | `src/workspace.rs` | git worktree and branch per coding task |
 | `src/sidebar.rs` | task panel: list and detail views |
