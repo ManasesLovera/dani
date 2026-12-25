@@ -78,6 +78,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `/provider id` | Select a provider's default model |
 | `/mode` | Cycle the provider agent mode |
 | `/effort` | Cycle effort through low, medium, high and xhigh |
+| `/compact [@model] [instructions]` | Replace the history with a summary written by any provider's model; without arguments, pick the model and add instructions in a popup |
 | `/theme` | Open the Claude theme picker |
 | `/sessions` | Switch to another session or a new one; `Ctrl+D` twice deletes one |
 | `/settings` | Set and test the OpenRouter API key, saved in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |

@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use crate::agents;
 use crate::auth::{self, AuthStatus, KeySource};
 use crate::catalog::{self, ModelInfo, ProviderId};
+use crate::compact::CompactPopup;
 use crate::config::{self, Config};
 use crate::conversation::Conversation;
 use crate::images::{self, ClipboardContent, ImageAttachment};
@@ -190,7 +191,7 @@ impl Settings {
     }
 }
 
-pub const COMMANDS: [(&str, &str); 8] = [
+pub const COMMANDS: [(&str, &str); 9] = [
     ("Model picker", "Choose a model for the current provider"),
     (
         "Switch provider",
@@ -200,6 +201,7 @@ pub const COMMANDS: [(&str, &str); 8] = [
     ("Cycle effort", "low, medium, high, xhigh"),
     ("Theme", "Choose the text style that looks best with your terminal"),
     ("Tasks", "Show what agents are working on"),
+    ("Compact", "Summarize the conversation to free up context"),
     ("Help", "Show commands and shortcuts"),
     ("Quit", "Exit dani"),
 ];
@@ -210,7 +212,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 12] = [
+pub const SLASH_COMMANDS: [SlashCommand; 13] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
@@ -218,6 +220,7 @@ pub const SLASH_COMMANDS: [SlashCommand; 12] = [
     SlashCommand { name: "/agents", arg: None, description: "Show agents and their tasks" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
     SlashCommand { name: "/settings", arg: None, description: "Set the OpenRouter API key" },
+    SlashCommand { name: "/compact", arg: Some("[@model] [instructions]"), description: "Summarize the conversation to free up context" },
     SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
     SlashCommand { name: "/help", arg: None, description: "Show commands and shortcuts" },
@@ -319,6 +322,8 @@ pub struct App {
     pub theme_picker: Option<ThemePicker>,
     pub settings: Option<Settings>,
     pub sessions: Option<SessionsPicker>,
+    /// The `/compact` popup.
+    pub compact: Option<CompactPopup>,
     /// Where the chat and tasks are saved.
     pub session: Option<ActiveSession>,
     pub theme_choice: usize,
@@ -468,6 +473,7 @@ impl App {
             theme_picker: None,
             settings: None,
             sessions: None,
+            compact: None,
             session: None,
             theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
@@ -657,7 +663,8 @@ impl App {
             && self.commands.is_none()
             && self.theme_picker.is_none()
             && self.settings.is_none()
-            && self.sessions.is_none();
+            && self.sessions.is_none()
+            && self.compact.is_none();
         if self.agent_prompt.is_none() && quiet {
             self.agent_prompt = self.board.needs_user();
         }
@@ -936,6 +943,13 @@ impl App {
                     self.save_settings();
                     return;
                 }
+                if self.open_question().is_none()
+                    && self.approval().is_none()
+                    && self.click_compact(at)
+                {
+                    self.selection = None;
+                    return;
+                }
                 if !self.overlay.get().contains(at.into()) && self.click_sidebar(at) {
                     return;
                 }
@@ -1091,6 +1105,11 @@ impl App {
             return;
         }
 
+        if self.compact.is_some() {
+            self.paste_into_compact(&raw);
+            return;
+        }
+
         if self.theme_picker.is_some()
             || self.sessions.is_some()
             || self.commands.is_some()
@@ -1223,6 +1242,11 @@ impl App {
 
         if self.sessions.is_some() {
             self.handle_sessions_key(key);
+            return;
+        }
+
+        if self.compact.is_some() {
+            self.handle_compact_key(key);
             return;
         }
 
@@ -1454,8 +1478,9 @@ impl App {
             3 => self.cycle_effort(1),
             4 => self.open_theme_picker(),
             5 => self.show_tasks(),
-            6 => self.show_help(),
-            7 => self.quit(),
+            6 => self.command_compact(""),
+            7 => self.show_help(),
+            8 => self.quit(),
             _ => {}
         }
     }
@@ -2045,6 +2070,7 @@ impl App {
             "/theme" | "/themes" => self.open_theme_picker(),
             "/settings" => self.open_settings(),
             "/sessions" => self.open_sessions(),
+            "/compact" => self.command_compact(rest),
             "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
@@ -2139,7 +2165,7 @@ impl App {
             self.system(format!("Session: {label}"));
         }
         self.system(
-            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /compact [@model] [instructions], /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2188,7 +2214,8 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 12);
+        assert_eq!(names("/").len(), 13);
+        assert_eq!(names("/comp"), vec!["/compact"]);
         assert_eq!(names("/set"), vec!["/settings"]);
         assert_eq!(names("/sess"), vec!["/sessions"]);
         assert_eq!(names("/se"), vec!["/sessions", "/settings"]);
