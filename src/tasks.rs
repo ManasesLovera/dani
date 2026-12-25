@@ -594,7 +594,9 @@ impl Board {
                 self.create(&[spec], main)
             }
             ToolCall::CreateTasks { tasks } => self.create(tasks, main),
-            ToolCall::MessageAgent { task, agent, message } => self.message(*task, agent.as_deref(), message),
+            ToolCall::MessageAgent { task, agent, message, interrupt } => {
+                self.deliver(*task, agent.as_deref(), message, *interrupt)
+            }
             ToolCall::SetTaskModel { task, agent, model } => {
                 self.set_model(*task, agent.as_deref(), model, main)
             }
@@ -729,6 +731,19 @@ impl Board {
     }
 
     pub fn message(&mut self, id: usize, agent: Option<&str>, message: &str) -> Result<String, String> {
+        self.deliver(id, agent, message, false)
+    }
+
+    /// Sends `message` to a task's agent. With `interrupt`, an agent working
+    /// on the task now stops its current stream or tool call and continues
+    /// the same task with the message; any other agent gets it as usual.
+    pub fn deliver(
+        &mut self,
+        id: usize,
+        agent: Option<&str>,
+        message: &str,
+        interrupt: bool,
+    ) -> Result<String, String> {
         let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
         let task = &mut self.tasks[index];
         let live = matches!(task.state, State::Running | State::Queued);
@@ -752,7 +767,25 @@ impl Board {
             let at = named.unwrap_or(task.current);
             let working = task.state == State::Running && !matches!(task.phase, Phase::Preparing(_));
             let current = task.step().worker.clone();
+            let can_interrupt = interrupt
+                && task.state == State::Running
+                && at == task.current
+                && matches!(task.phase, Phase::Working);
             let step = &mut task.steps[at];
+            if can_interrupt && step.chat.is_some() {
+                let retrying = step.retry_at.take().is_some();
+                let stopped = step.chat.as_mut().is_some_and(|chat| chat.interrupt_work());
+                if stopped || retrying {
+                    step.retries = 0;
+                    if let Some(chat) = step.chat.as_mut() {
+                        chat.send_prompt(text, Vec::new(), timestamp());
+                    }
+                    return Ok(format!(
+                        "Interrupted {} on task {id}; it gets the message now.",
+                        step.worker
+                    ));
+                }
+            }
             step.inbox.push(text);
             let worker = &step.worker;
             return Ok(if at < task.current {
@@ -3299,6 +3332,7 @@ pub mod tests {
                         task: 1,
                         agent: Some(name.into()),
                         message: "go on".into(),
+                        interrupt: false,
                     },
                     &app.chat,
                 )
@@ -3712,6 +3746,588 @@ pub mod tests {
         assert!(result.starts_with("Started"), "{result}");
         assert_eq!(restored.tasks.last().unwrap().id, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sends tool calls in the provider's own format: native events for
+    /// OpenCode Go, canonical blocks in the text for the CLI providers.
+    fn send_calls(
+        tx: &std::sync::mpsc::Sender<LlmEvent>,
+        provider: ProviderId,
+        calls: &[(&str, serde_json::Value)],
+    ) {
+        if provider == ProviderId::OpencodeGo {
+            for (name, args) in calls {
+                let _ = tx.send(LlmEvent::ToolCall {
+                    name: (*name).to_string(),
+                    arguments: args.to_string(),
+                });
+            }
+        } else {
+            let blocks: Vec<String> =
+                calls.iter().map(|(name, args)| canonical_block(name, args)).collect();
+            let _ = tx.send(LlmEvent::Delta(blocks.join("\n")));
+        }
+    }
+
+    /// Whether every call the assistant made is answered by its tool result
+    /// before the next turn.
+    fn calls_have_results(turns: &[crate::llm::ChatTurn]) -> bool {
+        let mut open: Vec<String> = Vec::new();
+        for turn in turns {
+            if let Some(id) = &turn.tool_call_id {
+                let Some(at) = open.iter().position(|call| call == id) else {
+                    return false;
+                };
+                open.remove(at);
+                continue;
+            }
+            if !open.is_empty() {
+                return false;
+            }
+            if turn.role == crate::llm::TurnRole::Assistant
+                && let Some(native) = &turn.native
+            {
+                open.extend(native.calls.iter().map(|call| call.id.clone()));
+            }
+        }
+        open.is_empty()
+    }
+
+    fn tool_results(turns: &[crate::llm::ChatTurn]) -> Vec<String> {
+        turns
+            .iter()
+            .filter(|turn| turn.tool_call_id.is_some())
+            .map(|turn| turn.text.clone())
+            .collect()
+    }
+
+    /// True while `pid` is still running rather than gone or a zombie.
+    fn process_alive(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(end) = stat.rfind(')') else {
+            return false;
+        };
+        !matches!(stat[end + 1..].split_whitespace().next(), Some("Z" | "X"))
+    }
+
+    /// Waits for the next agent request whose last turn holds `needle`.
+    fn next_agent_request(
+        requests: &Arc<Mutex<Vec<ChatRequest>>>,
+        needle: &str,
+    ) -> Option<ChatRequest> {
+        requests.lock().unwrap().iter().rev().find_map(|request| {
+            (request.tools.is_some()
+                && request.messages.last().is_some_and(|turn| turn.text.contains(needle)))
+            .then(|| request.clone())
+        })
+    }
+
+    #[test]
+    fn interrupt_stops_a_streaming_agent_and_continues_it_with_the_message() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for provider in ProviderId::ALL {
+            let requests: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
+            let (mut app, _) = app(|_, _| Ok("noted".to_string()));
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            let log = requests.clone();
+            app.backend = Arc::new(move |request: ChatRequest, tx, cancel: Arc<AtomicBool>| {
+                if request.tools.is_none() {
+                    let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+                    let _ = tx.send(LlmEvent::Done);
+                    return;
+                }
+                let asked = request
+                    .messages
+                    .last()
+                    .is_some_and(|turn| turn.text.contains("new instructions"));
+                log.lock().unwrap().push(request);
+                if asked {
+                    let _ = tx.send(LlmEvent::Delta("on it now".to_string()));
+                    let _ = tx.send(LlmEvent::Done);
+                    return;
+                }
+                let _ = tx.send(LlmEvent::Delta("half way".to_string()));
+                // Keep the first stream open until the interrupt cancels it.
+                for _ in 0..5000 {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let _ = tx.send(LlmEvent::Done);
+            });
+            create(&mut app, &[("one", &["general"], None)]);
+            run_until(&mut app, |app| {
+                app.board.tasks[0].steps[0].chat.as_ref().is_some_and(|chat| {
+                    chat.streaming
+                        && chat.messages.last().is_some_and(|message| message.text.contains("half way"))
+                })
+            });
+            let started = Instant::now();
+            let result = app.board.handle(
+                &ToolCall::MessageAgent {
+                    task: 1,
+                    agent: None,
+                    message: "new instructions".into(),
+                    interrupt: true,
+                },
+                &app.chat,
+            );
+            assert!(result.contains("Interrupted general on task 1"), "{provider:?}: {result}");
+            assert!(result.contains("gets the message now"), "{provider:?}: {result}");
+            // Interrupting neither ends nor advances the task.
+            let task = &app.board.tasks[0];
+            assert_eq!((task.state, task.current), (State::Running, 0), "{provider:?}");
+            assert!(task.steps[0].report.is_none(), "{provider:?}");
+            let chat = task.steps[0].chat.as_ref().unwrap();
+            assert!(chat.failure.is_none(), "{provider:?}");
+            assert_eq!(
+                chat.messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| message.text.as_str()),
+                Some("Message about this task:\nnew instructions"),
+                "{provider:?}"
+            );
+
+            // The new request goes out at once, on a valid history.
+            let mut next = None;
+            for _ in 0..200 {
+                if let Some(found) = next_agent_request(&requests, "new instructions") {
+                    next = Some(found);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let next = next.unwrap_or_else(|| panic!("{provider:?}: no request after the interrupt"));
+            assert!(started.elapsed() < Duration::from_secs(2), "{provider:?}");
+            assert_eq!(next.provider, provider);
+            assert!(calls_have_results(&next.messages), "{provider:?}: {:#?}", next.messages);
+            assert!(
+                next.messages.iter().any(|turn| {
+                    turn.role == crate::llm::TurnRole::Assistant
+                        && turn.text.contains("half way")
+                        && turn.text.contains("Interrupted.")
+                }),
+                "{provider:?}: partial work was not kept"
+            );
+            assert_eq!(next.messages.last().unwrap().text, "Message about this task:\nnew instructions");
+            match provider {
+                ProviderId::OpencodeGo => {
+                    assert!(next.claude.is_none() && next.antigravity.is_none(), "{provider:?}");
+                }
+                ProviderId::Claude => {
+                    let session = next.claude.as_ref().expect("claude session");
+                    assert!(!session.resume && session.skip == 0, "{provider:?}");
+                }
+                ProviderId::Antigravity => {
+                    let session = next.antigravity.as_ref().expect("antigravity session");
+                    assert!(!session.resume && session.skip == 0, "{provider:?}");
+                }
+            }
+
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{provider:?}");
+            assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("on it now"), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn interrupt_stops_a_running_tool_and_its_children_then_continues() {
+        for provider in ProviderId::ALL {
+            let dir = std::env::temp_dir()
+                .join(format!("dani-interrupt-tool-{}-{}", provider.slug(), std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let requests: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
+            let (mut app, _) = app(|_, _| Ok("noted".to_string()));
+            app.cwd = dir.clone();
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            let log = requests.clone();
+            app.backend = Arc::new(move |request: ChatRequest, tx, _| {
+                if request.tools.is_none() {
+                    let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+                    let _ = tx.send(LlmEvent::Done);
+                    return;
+                }
+                let last = request.messages.last().map(|turn| turn.text.clone()).unwrap_or_default();
+                log.lock().unwrap().push(request);
+                if last.contains("new instructions") {
+                    let _ = tx.send(LlmEvent::Delta("stopped and fixed".to_string()));
+                } else {
+                    send_calls(&tx, provider, &[
+                        ("bash", json!({"command": "sleep 30 & echo $! > child.pid; wait"})),
+                        ("read_file", json!({"path": "never-read"})),
+                    ]);
+                }
+                let _ = tx.send(LlmEvent::Done);
+            });
+            create(&mut app, &[("one", &["general"], None)]);
+            let pid_file = dir.join("child.pid");
+            let mut pid = None;
+            for _ in 0..2000 {
+                turn(&mut app);
+                let running = app.board.tasks[0].steps[0]
+                    .chat
+                    .as_ref()
+                    .and_then(|chat| chat.running_tool.clone());
+                if matches!(running, Some(ToolCall::Bash { .. })) {
+                    pid = std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<i32>().ok());
+                    if pid.is_some() {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            let pid = pid.unwrap_or_else(|| panic!("{provider:?}: the bash command never started"));
+            assert!(process_alive(pid), "{provider:?}: child {pid} is not running");
+
+            let result = app.board.handle(
+                &ToolCall::MessageAgent {
+                    task: 1,
+                    agent: None,
+                    message: "new instructions".into(),
+                    interrupt: true,
+                },
+                &app.chat,
+            );
+            assert!(result.contains("Interrupted general on task 1"), "{provider:?}: {result}");
+            let task = &app.board.tasks[0];
+            assert_eq!((task.state, task.current), (State::Running, 0), "{provider:?}");
+            let chat = task.steps[0].chat.as_ref().unwrap();
+            assert!(chat.running_tool.is_none() && chat.tool_rx.is_none(), "{provider:?}");
+            assert!(chat.failure.is_none(), "{provider:?}");
+            let results: Vec<&str> = chat
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .map(|message| message.text.as_str())
+                .collect();
+            assert_eq!(results, ["Interrupted."], "{provider:?}");
+
+            // The child process is stopped with the tool call.
+            let mut stopped = false;
+            for _ in 0..500 {
+                if !process_alive(pid) {
+                    stopped = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(stopped, "{provider:?}: child {pid} is still running");
+
+            let mut next = None;
+            for _ in 0..200 {
+                if let Some(found) = next_agent_request(&requests, "new instructions") {
+                    next = Some(found);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let next = next.unwrap_or_else(|| panic!("{provider:?}: no request after the interrupt"));
+            assert_eq!(next.provider, provider);
+            assert!(calls_have_results(&next.messages), "{provider:?}: {:#?}", next.messages);
+            assert_eq!(
+                tool_results(&next.messages),
+                ["Tool result:\nInterrupted.", "Tool result:\nNot run."],
+                "{provider:?}"
+            );
+            match provider {
+                ProviderId::OpencodeGo => assert!(next.antigravity.is_none() && next.claude.is_none()),
+                // A tool result is a new turn the existing session can take.
+                ProviderId::Claude => assert!(next.claude.as_ref().is_some_and(|session| session.resume)),
+                ProviderId::Antigravity => {
+                    assert!(next.antigravity.as_ref().is_some_and(|session| session.resume))
+                }
+            }
+
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{provider:?}");
+            assert_eq!(
+                app.board.tasks[0].steps[0].report.as_deref(),
+                Some("stopped and fixed"),
+                "{provider:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn interrupt_clears_an_agent_question_and_continues_with_the_message() {
+        for provider in ProviderId::ALL {
+            let requests: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
+            let (mut app, _) = app(|_, _| Ok("noted".to_string()));
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            let log = requests.clone();
+            app.backend = Arc::new(move |request: ChatRequest, tx, _| {
+                if request.tools.is_none() {
+                    let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+                    let _ = tx.send(LlmEvent::Done);
+                    return;
+                }
+                let last = request.messages.last().map(|turn| turn.text.clone()).unwrap_or_default();
+                log.lock().unwrap().push(request);
+                if last.contains("new instructions") {
+                    let _ = tx.send(LlmEvent::Delta("moved on".to_string()));
+                } else {
+                    send_calls(&tx, provider, &[(
+                        "ask_user",
+                        json!({"questions": [
+                            {"header": "Color", "question": "Which color?", "options": ["Red", "Blue"]},
+                        ]}),
+                    )]);
+                }
+                let _ = tx.send(LlmEvent::Done);
+            });
+            create(&mut app, &[("one", &["general"], None)]);
+            run_until(&mut app, |app| app.board.tasks[0].needs_answer());
+            let result = app.board.handle(
+                &ToolCall::MessageAgent {
+                    task: 1,
+                    agent: None,
+                    message: "new instructions".into(),
+                    interrupt: true,
+                },
+                &app.chat,
+            );
+            assert!(result.contains("Interrupted general on task 1"), "{provider:?}: {result}");
+            let task = &app.board.tasks[0];
+            assert_eq!((task.state, task.current), (State::Running, 0), "{provider:?}");
+            assert!(!task.needs_answer(), "{provider:?}");
+            let chat = task.steps[0].chat.as_ref().unwrap();
+            assert!(chat.question.is_none() && chat.failure.is_none(), "{provider:?}");
+            assert_eq!(
+                chat.messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| message.text.as_str()),
+                Some("Message about this task:\nnew instructions"),
+                "{provider:?}"
+            );
+
+            let mut next = None;
+            for _ in 0..200 {
+                if let Some(found) = next_agent_request(&requests, "new instructions") {
+                    next = Some(found);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let next = next.unwrap_or_else(|| panic!("{provider:?}: no request after the interrupt"));
+            assert!(calls_have_results(&next.messages), "{provider:?}: {:#?}", next.messages);
+            assert_eq!(tool_results(&next.messages), ["Tool result:\nInterrupted."], "{provider:?}");
+
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{provider:?}");
+            assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("moved on"), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn interrupt_clears_a_pending_approval_and_answers_queued_calls() {
+        for provider in ProviderId::ALL {
+            let requests: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
+            let (mut app, _) = app(|_, _| Ok("noted".to_string()));
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            // The second mode asks before writing on every provider.
+            app.mode_index[provider.index()] = 1;
+            let log = requests.clone();
+            app.backend = Arc::new(move |request: ChatRequest, tx, _| {
+                if request.tools.is_none() {
+                    let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+                    let _ = tx.send(LlmEvent::Done);
+                    return;
+                }
+                let last = request.messages.last().map(|turn| turn.text.clone()).unwrap_or_default();
+                log.lock().unwrap().push(request);
+                if last.contains("new instructions") {
+                    let _ = tx.send(LlmEvent::Delta("moved on".to_string()));
+                } else {
+                    send_calls(&tx, provider, &[
+                        ("write_file", json!({"path": "x", "content": "y"})),
+                        ("read_file", json!({"path": "x"})),
+                    ]);
+                }
+                let _ = tx.send(LlmEvent::Done);
+            });
+            create(&mut app, &[("one", &["general"], None)]);
+            run_until(&mut app, |app| app.board.tasks[0].needs_approval());
+            let result = app.board.handle(
+                &ToolCall::MessageAgent {
+                    task: 1,
+                    agent: None,
+                    message: "new instructions".into(),
+                    interrupt: true,
+                },
+                &app.chat,
+            );
+            assert!(result.contains("Interrupted general on task 1"), "{provider:?}: {result}");
+            let task = &app.board.tasks[0];
+            assert_eq!((task.state, task.current), (State::Running, 0), "{provider:?}");
+            assert!(!task.needs_approval(), "{provider:?}");
+            let chat = task.steps[0].chat.as_ref().unwrap();
+            assert!(chat.pending_tool.is_none() && !chat.deny_selected, "{provider:?}");
+            assert!(chat.failure.is_none(), "{provider:?}");
+            assert_eq!(
+                chat.messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| message.text.as_str()),
+                Some("Message about this task:\nnew instructions"),
+                "{provider:?}"
+            );
+
+            let mut next = None;
+            for _ in 0..200 {
+                if let Some(found) = next_agent_request(&requests, "new instructions") {
+                    next = Some(found);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let next = next.unwrap_or_else(|| panic!("{provider:?}: no request after the interrupt"));
+            assert!(calls_have_results(&next.messages), "{provider:?}: {:#?}", next.messages);
+            assert_eq!(
+                tool_results(&next.messages),
+                ["Tool result:\nInterrupted.", "Tool result:\nNot run."],
+                "{provider:?}"
+            );
+
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{provider:?}");
+            assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("moved on"), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn interrupt_keeps_a_coding_agents_worktree_and_partial_work() {
+        let dir = crate::workspace::tests::repo("interrupt");
+        let requests: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
+        let (mut app, _) = app(|_, _| Ok("noted".to_string()));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let log = requests.clone();
+        app.backend = Arc::new(move |request: ChatRequest, tx, _| {
+            if request.tools.is_none() {
+                let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+                let _ = tx.send(LlmEvent::Done);
+                return;
+            }
+            let last = request.messages.last().map(|turn| turn.text.clone()).unwrap_or_default();
+            log.lock().unwrap().push(request);
+            if last.contains("new instructions") {
+                let _ = tx.send(LlmEvent::Delta("done".to_string()));
+            } else {
+                // Write partial work, then wait in a long command.
+                let _ = tx.send(LlmEvent::Delta([
+                    canonical_block("write_file", &json!({"path": "partial.txt", "content": "kept"})),
+                    canonical_block("bash", &json!({"command": "sleep 30"})),
+                ].join("\n")));
+            }
+            let _ = tx.send(LlmEvent::Done);
+        });
+        create(&mut app, &[("one", &["coder"], None)]);
+        let worktree = dir.join("trees/project/feat/one");
+        for _ in 0..2000 {
+            turn(&mut app);
+            let running = app.board.tasks[0].steps[0]
+                .chat
+                .as_ref()
+                .and_then(|chat| chat.running_tool.clone());
+            if matches!(running, Some(ToolCall::Bash { .. }))
+                && worktree.join("partial.txt").is_file()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(std::fs::read_to_string(worktree.join("partial.txt")).unwrap(), "kept");
+
+        let result = app.board.handle(
+            &ToolCall::MessageAgent {
+                task: 1,
+                agent: None,
+                message: "new instructions".into(),
+                interrupt: true,
+            },
+            &app.chat,
+        );
+        assert!(result.contains("Interrupted coder on task 1"), "{result}");
+        // Same task and step, with the worktree and its partial work intact.
+        let task = &app.board.tasks[0];
+        assert_eq!((task.state, task.current), (State::Running, 0));
+        assert!(task.workspace.is_some());
+        assert_eq!(std::fs::read_to_string(worktree.join("partial.txt")).unwrap(), "kept");
+
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+        assert_eq!(std::fs::read_to_string(worktree.join("partial.txt")).unwrap(), "kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupt_on_a_non_working_agent_delivers_as_before() {
+        let (mut app, asked) = app(|who, message| {
+            if who == "coder" && message.contains("do one") {
+                thread::sleep(Duration::from_millis(40));
+            }
+            approving(who, message)
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", PIPELINE, None), ("queued", &["coder#2"], Some("one"))]);
+        for _ in 0..200 {
+            turn(&mut app);
+            if app.board.tasks[0].state == State::Running && app.board.tasks[0].current == 0 {
+                break;
+            }
+        }
+        // The reviewer has not started, and the dependent task still waits.
+        let later = app.board.deliver(1, Some("reviewer"), "note-a", true).unwrap();
+        assert!(later.contains("when it starts"), "{later}");
+        assert_eq!(app.board.tasks[0].steps[1].inbox.len(), 1);
+        let queued = app.board.deliver(2, None, "note-b", true).unwrap();
+        assert!(queued.contains("when it starts on task 2"), "{queued}");
+        assert_eq!(app.board.tasks[1].steps[0].inbox.len(), 1);
+
+        run_until(&mut app, |app| {
+            app.board.tasks[0].state == State::Done && app.board.tasks[1].state == State::Done
+        });
+        // A task that has ended starts again, interrupt or not.
+        let ended = app.board.deliver(1, Some("coder"), "again", true).unwrap();
+        assert!(ended.contains("back with coder"), "{ended}");
+        assert_eq!(app.board.tasks[0].state, State::Queued);
+        run_until(&mut app, settled);
+        position(&asked, "reviewer", "note-a");
+        position(&asked, "coder#2", "note-b");
+        position(&asked, "coder", "again");
+    }
+
+    #[test]
+    fn interrupt_while_a_working_agent_commits_waits_for_the_turn_like_before() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        create(&mut app, &[("one", &["general"], None)]);
+        let (_tx, rx) = std::sync::mpsc::channel::<Changes>();
+        let task = &mut app.board.tasks[0];
+        task.state = State::Running;
+        task.phase = Phase::Settling(rx);
+        let result = app.board.deliver(1, None, "note", true).unwrap();
+        assert!(result.contains("gets the message when its current turn ends"), "{result}");
+        assert_eq!(app.board.tasks[0].state, State::Running);
+        assert_eq!(app.board.tasks[0].steps[0].inbox, ["Message about this task:\nnote"]);
     }
 
 }

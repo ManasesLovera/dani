@@ -95,7 +95,13 @@ fn save_board(base: &Path, id: &str, board: &Board) {
 pub enum BoardCall {
     SpawnAgent { agent: String, title: String, prompt: String, model: Option<String> },
     CreateTasks { tasks: Vec<TaskSpec> },
-    MessageAgent { task: usize, agent: Option<String>, message: String },
+    MessageAgent {
+        task: usize,
+        agent: Option<String>,
+        message: String,
+        #[serde(default)]
+        interrupt: bool,
+    },
     SetTaskModel { task: usize, agent: Option<String>, model: String },
     ListTasks,
     StopTask { task: usize },
@@ -112,10 +118,11 @@ impl BoardCall {
                 model: model.clone(),
             },
             ToolCall::CreateTasks { tasks } => BoardCall::CreateTasks { tasks: tasks.clone() },
-            ToolCall::MessageAgent { task, agent, message } => BoardCall::MessageAgent {
+            ToolCall::MessageAgent { task, agent, message, interrupt } => BoardCall::MessageAgent {
                 task: *task,
                 agent: agent.clone(),
                 message: message.clone(),
+                interrupt: *interrupt,
             },
             ToolCall::SetTaskModel { task, agent, model } => BoardCall::SetTaskModel {
                 task: *task,
@@ -135,8 +142,8 @@ impl BoardCall {
                 ToolCall::SpawnAgent { agent, title, prompt, model }
             }
             BoardCall::CreateTasks { tasks } => ToolCall::CreateTasks { tasks },
-            BoardCall::MessageAgent { task, agent, message } => {
-                ToolCall::MessageAgent { task, agent, message }
+            BoardCall::MessageAgent { task, agent, message, interrupt } => {
+                ToolCall::MessageAgent { task, agent, message, interrupt }
             }
             BoardCall::SetTaskModel { task, agent, model } => {
                 ToolCall::SetTaskModel { task, agent, model }
@@ -794,6 +801,27 @@ mod tests {
         drop(listener);
         let _ = fs::remove_file(&sock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_interrupt_round_trips_through_board_calls() {
+        for interrupt in [false, true] {
+            let call = ToolCall::MessageAgent {
+                task: 3,
+                agent: Some("coder".into()),
+                message: "stop".into(),
+                interrupt,
+            };
+            let board = BoardCall::from_tool(&call).expect("board call");
+            let encoded = serde_json::to_string(&board).unwrap();
+            let decoded: BoardCall = serde_json::from_str(&encoded).unwrap();
+            match decoded.into_tool() {
+                ToolCall::MessageAgent { task: 3, agent: Some(agent), message, interrupt: back } => {
+                    assert_eq!((agent.as_str(), message.as_str(), back), ("coder", "stop", interrupt));
+                }
+                other => panic!("expected message_agent, got {other:?}"),
+            }
+        }
     }
 
     #[test]

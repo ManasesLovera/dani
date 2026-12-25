@@ -34,7 +34,7 @@ const TOOL_DOCS: [(&str, &str); 16] = [
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
     ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; you get a notice when it ends"),
     ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
-    ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
+    ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string, \"interrupt\": bool?} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, or with interrupt true right away, stopping its current model stream or tool call (and its child processes) and continuing the same task on the same history with the message, its work so far kept; use interrupt when its current work must stop or its direction changes; a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
     ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
     ("list_tasks", "{} show every task and its status"),
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
@@ -447,6 +447,31 @@ impl Conversation {
             || self.pending_tool.is_some()
             || self.question.is_some()
             || self.board_call.is_some()
+    }
+
+    /// Stops whatever an agent is doing so it can be continued with a new
+    /// message: a waiting approval or question is answered as interrupted, a
+    /// running tool gets an "Interrupted." result, and a partial reply is
+    /// marked as interrupted. The history stays valid for every provider.
+    /// Returns false when there was nothing to stop.
+    pub fn interrupt_work(&mut self) -> bool {
+        if self.question.take().is_some() {
+            self.scroll = 0;
+            self.tool_queue.clear();
+            self.push_tool_result("Interrupted.".to_string());
+            return true;
+        }
+        if self.pending_tool.take().is_some() {
+            self.deny_selected = false;
+            self.tool_queue.clear();
+            self.push_tool_result("Interrupted.".to_string());
+            return true;
+        }
+        if self.streaming || self.running_tool.is_some() {
+            self.interrupt();
+            return true;
+        }
+        false
     }
 
     pub fn interrupt(&mut self) {
@@ -1270,6 +1295,24 @@ mod tests {
             tools: vec!["bash"],
         });
         assert!(!agent.system_prompt().contains("set_task_model"));
+    }
+
+    #[test]
+    fn message_agent_interrupt_is_explained_to_cli_providers() {
+        let doc = TOOL_DOCS
+            .iter()
+            .find(|(name, _)| *name == "message_agent")
+            .expect("message_agent docs")
+            .1;
+        assert!(doc.contains("\"interrupt\": bool"), "{doc}");
+        assert!(doc.contains("stopping its current model stream or tool call"), "{doc}");
+        for (provider, model) in [
+            (ProviderId::Claude, "claude-sonnet-5-6"),
+            (ProviderId::Antigravity, "gemini-helium"),
+        ] {
+            let main = Conversation::new(provider, model, "high");
+            assert!(main.system_prompt().contains(doc), "{provider:?}");
+        }
     }
 
     #[test]
