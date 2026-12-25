@@ -1377,16 +1377,13 @@ fn claude(
         .flat_map(|turn| turn.images.iter())
         .collect();
 
-    let stdin_payload = if images.is_empty() {
-        command.arg("-p").arg(&prompt);
-        None
-    } else {
-        command
-            .arg("-p")
-            .arg("--input-format")
-            .arg("stream-json");
-        Some(claude_stream_json_input(&prompt, &images))
-    };
+    // Prompts can grow past Linux's 128 KiB argument limit, so they always
+    // travel through stdin instead of argv. Images use the same NDJSON input.
+    command
+        .arg("-p")
+        .arg("--input-format")
+        .arg("stream-json");
+    let stdin_payload = claude_stream_json_input(&prompt, &images);
 
     command
         .arg("--output-format")
@@ -1409,7 +1406,7 @@ fn claude(
 
     run_json_stream(
         &mut command,
-        stdin_payload.as_deref(),
+        Some(&stdin_payload),
         tx,
         cancel,
         &mut |value, tx, saw_text| parse_claude_event(value, tx, saw_text),
@@ -1417,7 +1414,8 @@ fn claude(
 }
 
 /// Builds a single NDJSON user message for `claude -p --input-format stream-json`
-/// carrying base64 image blocks before the text prompt.
+/// carrying base64 image blocks before the text prompt. The prompt lives in the
+/// message body so its size never reaches argv.
 fn claude_stream_json_input(prompt: &str, images: &[&ImageAttachment]) -> String {
     let mut content = Vec::with_capacity(images.len() + 1);
     for img in images {
@@ -1872,7 +1870,7 @@ fn run_json_stream(
     let mut child = process::spawn(command)
         .map_err(|err| format!("could not start {program}: {err}"))?;
 
-    // Write large stream-json payloads (e.g. base64 images) on a dedicated
+    // Write large stream-json payloads (prompts and base64 images) on a dedicated
     // thread and close stdin immediately so the child cannot deadlock on pipe
     // buffers while producing stdout.
     let stdin_writer = stdin_payload.and_then(|payload| {
@@ -2273,6 +2271,18 @@ mod tests {
         push_turn(&mut agy_prompt, &turn, true);
         assert!(agy_prompt.contains("/tmp/shot.png"));
         assert!(agy_prompt.contains("read_file"));
+    }
+
+    #[test]
+    fn claude_stream_json_carries_text_without_images() {
+        let prompt = "x".repeat(200_000);
+        let value: Value = serde_json::from_str(&claude_stream_json_input(&prompt, &[])).unwrap();
+        assert_eq!(value["type"], "user");
+        assert_eq!(value["message"]["role"], "user");
+        let content = value["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], prompt);
     }
 
     #[test]
