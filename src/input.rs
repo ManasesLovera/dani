@@ -172,8 +172,12 @@ impl Parser {
                     continue;
                 }
 
-                // Alt+W / Alt+S (scroll) and Alt+V (paste) arrive as ESC + letter.
-                if matches!(self.buffer[1], b'w' | b'W' | b's' | b'S' | b'v' | b'V') {
+                // Alt+W / Alt+S (scroll), Alt+V (paste) and Alt+G (jump to
+                // bottom) arrive as ESC + letter.
+                if matches!(
+                    self.buffer[1],
+                    b'w' | b'W' | b's' | b'S' | b'v' | b'V' | b'g' | b'G'
+                ) {
                     let value = self.buffer[1].to_ascii_lowercase() as char;
                     if !emit_key(tx, KeyCode::Char(value), KeyModifiers::ALT) {
                         return false;
@@ -507,6 +511,26 @@ mod tests {
         );
         // Middle, right, and motion without a button.
         assert!(events(&[b"\x1b[<1;10;5M\x1b[<2;10;5M\x1b[<35;10;5M"]).is_empty());
+    }
+
+    #[test]
+    fn alt_g_is_recognized_plain_and_with_kitty() {
+        for bytes in [&b"\x1bg"[..], &b"\x1bG"[..]] {
+            let alt_g = keys(bytes);
+            assert_eq!(alt_g.len(), 1, "{bytes:?}");
+            assert_eq!(alt_g[0].code, KeyCode::Char('g'), "{bytes:?}");
+            assert!(alt_g[0].modifiers.contains(KeyModifiers::ALT), "{bytes:?}");
+        }
+
+        let kitty_alt_g = keys(b"\x1b[103;3u");
+        assert_eq!(kitty_alt_g.len(), 1);
+        assert_eq!(kitty_alt_g[0].code, KeyCode::Char('g'));
+        assert!(kitty_alt_g[0].modifiers.contains(KeyModifiers::ALT));
+
+        let plain = keys(b"g");
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].code, KeyCode::Char('g'));
+        assert!(plain[0].modifiers.is_empty());
     }
 
     #[test]

@@ -260,7 +260,7 @@ pub struct ClaudeSession {
 /// Opening messages; the Claude view shows its own header instead.
 pub const INTRO_STATUS: &str =
     "Chat is live. Streaming responses come from the selected provider.";
-pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands, Ctrl+Enter jumps to bottom.";
+pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands, Alt+G or clicking Jump to bottom jumps to bottom.";
 
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
@@ -297,6 +297,8 @@ pub struct App {
     pub voice_ready: bool,
     /// The mic beside the prompt; empty when it is not on screen.
     pub mic_area: Rect,
+    /// The jump-to-bottom pill; empty when it is not on screen.
+    pub jump_area: Cell<Rect>,
     /// Set while listening.
     pub voice: Option<Voice>,
     /// First row of the prompt with its rule or panel; the slash list ends above it.
@@ -455,6 +457,7 @@ impl App {
             input_area: Rect::default(),
             voice_ready: false,
             mic_area: Rect::default(),
+            jump_area: Cell::new(Rect::default()),
             voice: None,
             prompt_top: 0,
             slash_selected: 0,
@@ -929,6 +932,14 @@ impl App {
         let at = (mouse.x, mouse.y);
         match mouse.kind {
             MouseKind::Down => {
+                if !self.overlay.get().contains(at.into())
+                    && self.jump_area.get().contains(at.into())
+                {
+                    self.scroll = 0;
+                    self.selection = None;
+                    self.last_click = None;
+                    return;
+                }
                 if !self.overlay.get().contains(at.into()) && self.mic_area.contains(at.into()) {
                     self.selection = None;
                     self.toggle_voice();
@@ -1211,10 +1222,10 @@ impl App {
             return;
         }
 
-        // Global shortcut: jump to the bottom from the chat and its popups.
+        // Global shortcuts: jump to the bottom from the chat and its popups.
         if self.screen == Screen::Chat
-            && key.code == KeyCode::Enter
-            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && ((key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
+                || (key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::ALT)))
         {
             self.scroll = 0;
             return;
@@ -2165,7 +2176,7 @@ impl App {
             self.system(format!("Session: {label}"));
         }
         self.system(
-            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /compact [@model] [instructions], /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /compact [@model] [instructions], /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Alt+G or clicking Jump to bottom jumps to bottom (Ctrl+Enter/Ctrl+End also jump to bottom), Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2717,6 +2728,7 @@ mod input_cursor_tests {
         assert!(is_scroll(&KeyEvent::from(KeyCode::PageDown)));
         assert!(is_scroll(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT)));
         assert!(is_scroll(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)));
+        assert!(!is_scroll(&KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT)));
     }
 }
 
@@ -3200,6 +3212,10 @@ mod jump_to_bottom_tests {
         KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
+    fn alt_g() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT)
+    }
+
     fn scrolled_app() -> App {
         let mut app = App::new();
         app.screen = Screen::Chat;
@@ -3257,6 +3273,86 @@ mod jump_to_bottom_tests {
         assert_eq!((app.input.cursor(), app.scroll), (0, 5));
         app.handle_key(KeyEvent::from(KeyCode::End));
         assert_eq!((app.input.cursor(), app.scroll), (3, 5));
+    }
+
+    #[test]
+    fn alt_g_jumps_to_bottom_without_submitting_or_editing() {
+        for provider in ProviderId::ALL {
+            let mut app = scrolled_app();
+            app.provider = provider;
+            let messages = app.messages.len();
+            let cursor = app.input.cursor();
+
+            app.handle_key(alt_g());
+
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert_eq!(app.input, "still typing", "{provider:?}");
+            assert_eq!(app.input.cursor(), cursor, "{provider:?}");
+            assert_eq!(app.messages.len(), messages, "{provider:?}");
+            assert!(app.queue.is_empty(), "{provider:?}");
+            assert!(!app.streaming, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn alt_g_leaves_a_streaming_reply_alone() {
+        for provider in ProviderId::ALL {
+            let mut app = scrolled_app();
+            app.provider = provider;
+            app.streaming = true;
+
+            app.handle_key(alt_g());
+
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert!(app.streaming, "{provider:?}");
+            assert_eq!(app.input, "still typing", "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn alt_g_with_open_slash_popup_jumps_without_running_it() {
+        let mut app = scrolled_app();
+        app.input = "/mod".into();
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.input, "/mod");
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn alt_g_jumps_from_open_popups_without_triggering_them() {
+        let mut app = scrolled_app();
+        app.picker = Some(Picker { selected: 0, query: "mode".into() });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.picker.as_ref().map(|picker| picker.query.as_str()), Some("mode"));
+
+        let mut app = scrolled_app();
+        app.commands = Some(CommandPalette { selected: 0 });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.commands.is_some());
+
+        let mut app = scrolled_app();
+        app.theme_picker = Some(ThemePicker { selected: 0 });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.theme_picker.is_some());
+
+        let mut app = scrolled_app();
+        app.compact = Some(crate::compact::CompactPopup::default());
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.compact.is_some());
+
+        let mut app = scrolled_app();
+        app.settings = Some(Settings::new(None, None));
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        let settings = app.settings.as_ref().unwrap();
+        assert!(settings.input.is_empty());
+        assert!(settings.result.is_none());
+        assert_eq!(app.input, "still typing");
     }
 
     #[test]
