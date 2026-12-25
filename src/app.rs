@@ -2021,6 +2021,16 @@ impl App {
                 return;
             }
 
+            // In the lists h, j, k and l stand in for the arrows. The OpenRouter
+            // field and the model search take them as text.
+            let list_code = match key.code {
+                KeyCode::Char('h') if !control && !alt => KeyCode::Left,
+                KeyCode::Char('j') if !control && !alt => KeyCode::Down,
+                KeyCode::Char('k') if !control && !alt => KeyCode::Up,
+                KeyCode::Char('l') if !control && !alt => KeyCode::Right,
+                code => code,
+            };
+
             if control && key.code == KeyCode::Char('s') {
                 save = true;
             } else {
@@ -2033,7 +2043,7 @@ impl App {
                         };
                     }
                     _ => match settings.focus {
-                        SettingsFocus::Sidebar => match key.code {
+                        SettingsFocus::Sidebar => match list_code {
                             KeyCode::Up => settings.move_section(-1),
                             KeyCode::Down => settings.move_section(1),
                             KeyCode::Right | KeyCode::Enter => {
@@ -2042,7 +2052,7 @@ impl App {
                             _ => {}
                         },
                         SettingsFocus::Pane => match settings.section {
-                            SettingsSection::Tasks => match key.code {
+                            SettingsSection::Tasks => match list_code {
                                 KeyCode::Left => settings.focus = SettingsFocus::Sidebar,
                                 KeyCode::Up => settings.move_task_control(-1),
                                 KeyCode::Down => settings.move_task_control(1),
@@ -4274,6 +4284,86 @@ mod settings_tests {
             saved.tasks,
         ));
         (app, config_path, credentials)
+    }
+
+    #[test]
+    fn settings_lists_accept_hjkl() {
+        let (mut app, _, _) = tasks_app("hjkl-lists", "provider = \"claude\"\n");
+        let section = |app: &App| app.settings.as_ref().unwrap().section;
+        let focus = |app: &App| app.settings.as_ref().unwrap().focus;
+        let control = |app: &App| app.settings.as_ref().unwrap().current_task_control();
+        let none = KeyModifiers::NONE;
+
+        press(&mut app, KeyCode::Char('j'), none);
+        assert_eq!(section(&app), SettingsSection::OpenRouter);
+        press(&mut app, KeyCode::Char('j'), none);
+        assert_eq!(section(&app), SettingsSection::Tasks);
+        press(&mut app, KeyCode::Char('k'), none);
+        assert_eq!(section(&app), SettingsSection::OpenRouter);
+        press(&mut app, KeyCode::Char('k'), none);
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(
+            (section(&app), focus(&app)),
+            (SettingsSection::Tasks, SettingsFocus::Sidebar)
+        );
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(focus(&app), SettingsFocus::Pane);
+
+        let first = control(&app);
+        press(&mut app, KeyCode::Char('j'), none);
+        let second = control(&app);
+        assert_ne!(first, second);
+        press(&mut app, KeyCode::Char('k'), none);
+        assert_eq!(control(&app), first);
+        press(&mut app, KeyCode::Char('k'), none);
+        assert_eq!(control(&app), TaskControl::Save);
+        press(&mut app, KeyCode::Char('j'), none);
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!((control(&app), focus(&app)), (first, SettingsFocus::Pane));
+
+        // Modified letters are not navigation.
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for c in ['h', 'j', 'k', 'l'] {
+                press(&mut app, KeyCode::Char(c), modifiers);
+                assert_eq!((control(&app), focus(&app)), (first, SettingsFocus::Pane));
+            }
+        }
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(focus(&app), SettingsFocus::Sidebar);
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for c in ['h', 'j', 'k', 'l'] {
+                press(&mut app, KeyCode::Char(c), modifiers);
+                assert_eq!(
+                    (section(&app), focus(&app)),
+                    (SettingsSection::Tasks, SettingsFocus::Sidebar)
+                );
+            }
+        }
+
+        // The model search takes the letters as text.
+        press(&mut app, KeyCode::Char('l'), none);
+        press(&mut app, KeyCode::Enter, none);
+        for c in ['h', 'j', 'k', 'l'] {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        let picker = app.settings.as_ref().unwrap().task_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "hjkl");
+    }
+
+    #[test]
+    fn settings_openrouter_field_types_hjkl() {
+        let (mut app, _, _) = tasks_app("hjkl-input", "provider = \"claude\"\n");
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        for c in ['h', 'j', 'k', 'l'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        assert_eq!(draft(&app), "hjkl");
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(draft(&app), "hjkxl");
+        assert_eq!(app.settings.as_ref().unwrap().focus, SettingsFocus::Pane);
     }
 
     #[test]
