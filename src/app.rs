@@ -3906,6 +3906,9 @@ mod settings_tests {
         let mut app = App::new();
         app.screen = Screen::Chat;
         app.open_settings();
+        // The popup opens on Task settings; move to the OpenRouter key.
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
         app.handle_input(InputEvent::Paste("sk-or-v1-testnew".into()));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
 
