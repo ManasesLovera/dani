@@ -39,7 +39,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/main.rs` | terminal lifecycle, event loop, CLI flags, terminal capability setup |
 | `src/app.rs` | `App` state, `handle_key` key handling, commands, provider/mode switching |
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
-| `src/agents.rs` | built-in agents (`general`, `coder`, `reviewer`, `cyber`) and `.dani/agents/*.md` files |
+| `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`) and `.dani/agents/*.md` files |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |
 | `src/workspace.rs` | git worktree and branch per coding task |
 | `src/sidebar.rs` | task panel: list and detail views |
@@ -69,7 +69,8 @@ Do not reformat unrelated files; keep diffs minimal.
 - **Keybindings** are handled in `App::handle_key` (`src/app.rs`) and in the
   per-popup handlers (`handle_slash_key`, `handle_picker_key`, ...). Raw bytes
   are parsed into `KeyEvent`s in `src/input.rs`. Ctrl+Enter only arrives
-  distinctly because `main.rs` enables the kitty keyboard protocol.
+  distinctly because `main.rs` enables the kitty keyboard protocol; Alt+G
+  (ESC + `g`) and clicking the Jump to bottom pill need no extended keys.
 - **Tests**: `cargo test`. Add tests in the `#[cfg(test)]` module next to the
   code you change. `cargo build` must stay clean.
 - Prefer minimal, idiomatic changes; match the style of the surrounding code.

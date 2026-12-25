@@ -1,9 +1,10 @@
+use unicode_width::UnicodeWidthStr;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
 
 use crate::app::{
@@ -12,6 +13,8 @@ use crate::app::{
 };
 use crate::catalog::{self, ProviderId};
 use crate::claude_view;
+use crate::compact::CompactPopup;
+use crate::input_box::Input;
 use crate::logo;
 use crate::markdown::{self, LinkRegion};
 use crate::question_view;
@@ -47,6 +50,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.screen_area = frame.area();
     app.overlay.set(Rect::default());
     app.mic_area = Rect::default();
+    app.jump_area.set(Rect::default());
     if let Some(settings) = &app.settings {
         settings.save_area.set(Rect::default());
         for area in &settings.section_areas {
@@ -81,6 +85,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_settings(frame, app, settings, theme);
     } else if let Some(sessions) = &app.sessions {
         crate::session_picker::draw(frame, app, sessions, theme);
+    } else if let Some(popup) = &app.compact
+        && app.open_question().is_none()
+    {
+        draw_compact(frame, app, popup, theme);
     } else if let Some(theme_picker) = &app.theme_picker {
         draw_theme_picker(frame, app, theme_picker, theme);
     } else if let Some(picker) = &app.picker {
@@ -727,9 +735,13 @@ fn chat_header(app: &App, theme: Theme) -> Vec<Line<'static>> {
 
 pub fn provider_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
     if app.provider == ProviderId::Claude {
-        claude_view::transcript_lines(app, theme, width)
+        let (mut lines, links) = claude_view::transcript_lines(app, theme, width);
+        let from = lines.len();
+        compacting_line(app, theme, &mut lines);
+        patch_dynamic_lines(&mut lines[from..], app.spinner(), blink_glyph(app.tick));
+        (lines, links)
     } else {
-        let (mut lines, links) = transcript_lines(app, theme, width);
+        let (mut lines, links) = provider_lines_marked(app, theme, width);
         patch_dynamic_lines(&mut lines, app.spinner(), blink_glyph(app.tick));
         (lines, links)
     }
@@ -740,11 +752,30 @@ fn provider_lines_marked(
     theme: Theme,
     width: u16,
 ) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
-    if app.provider == ProviderId::Claude {
+    let (mut lines, links) = if app.provider == ProviderId::Claude {
         claude_view::transcript_lines_marked(app, theme, width)
     } else {
         transcript_lines(app, theme, width)
-    }
+    };
+    compacting_line(app, theme, &mut lines);
+    (lines, links)
+}
+
+fn compacting_line(app: &App, theme: Theme, lines: &mut Vec<Line<'static>>) {
+    let Some(job) = &app.compacting else {
+        return;
+    };
+    lines.push(Line::from(vec![
+        Span::styled(SPINNER_MARKER, Style::default().fg(theme.quota)),
+        Span::styled(
+            format!(
+                " Compacting with {} ({})… (esc to cancel)",
+                job.model.short,
+                job.model.provider.label()
+            ),
+            Style::default().fg(theme.muted),
+        ),
+    ]));
 }
 
 pub(crate) fn blink_glyph(tick: u64) -> &'static str {
@@ -1001,6 +1032,7 @@ fn messages_fingerprint(app: &App) -> u64 {
             app.running_tool.is_some() as u8,
             app.pending_tool.is_some() as u8,
             app.question.is_some() as u8,
+            app.compacting.is_some() as u8,
         ],
     );
     for message in &app.messages {
@@ -1209,10 +1241,12 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
     draw_jump_to_bottom(frame, app, area, theme);
 }
 
-const JUMP_TO_BOTTOM: &str = " Jump to bottom (ctrl+enter) ↓ ";
+const JUMP_TO_BOTTOM: &str = " Jump to bottom (alt+g) ↓ ";
 
-/// A Claude Code style pill over the bottom of the transcript while scrolled up.
+/// A clickable Claude Code style pill over the bottom of the transcript while
+/// scrolled up. `alt+g` and clicking it jump to the bottom.
 fn draw_jump_to_bottom(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
+    app.jump_area.set(Rect::default());
     if app.scroll == 0 || area.height == 0 {
         return;
     }
@@ -1222,7 +1256,11 @@ fn draw_jump_to_bottom(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
     }
     let x = area.x + (area.width - width) / 2;
     let pill = Rect::new(x, area.bottom() - 1, width, 1);
-    let style = Style::default().fg(theme.muted).bg(theme.panel);
+    app.jump_area.set(pill);
+    let style = Style::default()
+        .fg(theme.highlight_fg())
+        .bg(theme.accent)
+        .add_modifier(Modifier::BOLD);
     frame.render_widget(Clear, pill);
     frame.render_widget(Paragraph::new(Span::styled(JUMP_TO_BOTTOM, style)), pill);
 }
@@ -2609,6 +2647,174 @@ fn draw_antigravity_picker(frame: &mut Frame, app: &App, picker: &Picker, theme:
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// The `/compact` popup, framed as each harness frames its model picker.
+fn draw_compact(frame: &mut Frame, app: &App, popup: &CompactPopup, theme: Theme) {
+    let screen = frame.area();
+    let inner = match app.provider {
+        ProviderId::Claude => {
+            let height = screen.height.min(20);
+            let sheet = Rect::new(screen.x, screen.bottom() - height, screen.width, height);
+            frame.render_widget(Clear, sheet);
+            app.overlay.set(sheet);
+            let block = Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(theme.border))
+                .padding(Padding::horizontal(2));
+            let inner = block.inner(sheet);
+            frame.render_widget(block, sheet);
+            inner
+        }
+        ProviderId::OpencodeGo => {
+            let width = screen.width.min(80);
+            let height = screen.height.min(22);
+            let area = Rect::new(
+                screen.x + (screen.width - width) / 2,
+                screen.y + (screen.height - height) / 2,
+                width,
+                height,
+            );
+            frame.render_widget(Clear, area);
+            app.overlay.set(area);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(" OpenCode Go · Compact ")
+                .border_style(Style::default().fg(theme.border))
+                .style(Style::default().bg(theme.panel));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            inner
+        }
+        ProviderId::Antigravity => {
+            frame.render_widget(Clear, screen);
+            app.overlay.set(screen);
+            frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), screen);
+            Block::default().padding(Padding::new(2, 2, 1, 1)).inner(screen)
+        }
+    };
+
+    let [title, search, list, label, field, error, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let muted = Style::default().fg(theme.muted);
+    let fg = Style::default().fg(theme.fg);
+    let accent = Style::default().fg(theme.accent);
+
+    frame.render_widget(
+        Paragraph::new(Span::styled("Compact conversation with", fg.add_modifier(Modifier::BOLD))),
+        title,
+    );
+    frame.render_widget(
+        Paragraph::new(field_line(
+            "Search: ",
+            &popup.query,
+            search.width,
+            !popup.editing_instructions,
+            "type to filter",
+            theme,
+        )),
+        search,
+    );
+
+    let models = popup.models();
+    let selected = popup.selected.min(models.len().saturating_sub(1));
+    let rows = list.height.max(1) as usize;
+    let offset = popup.offset.get().clamp((selected + 1).saturating_sub(rows), selected);
+    popup.offset.set(offset);
+    popup.list_area.set(list);
+    let mut lines: Vec<Line> = models
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(rows)
+        .map(|(index, model)| {
+            let style = if index == selected { accent.add_modifier(Modifier::BOLD) } else { fg };
+            let mut spans = vec![
+                Span::styled(if index == selected { "> " } else { "  " }, accent),
+                Span::styled(format!("{:<13}{}", model.provider.label(), model.short), style),
+            ];
+            if model.provider == app.provider && model.id == app.model {
+                spans.push(Span::styled("  ✓", Style::default().fg(theme.ok)));
+            }
+            if !app.auth_status[model.provider.index()].is_ready() {
+                spans.push(Span::styled("  missing auth", Style::default().fg(theme.warn)));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("  No matching models", muted)));
+    }
+    frame.render_widget(Paragraph::new(lines), list);
+
+    frame.render_widget(
+        Paragraph::new(Span::styled("Additional instructions (optional)", muted)),
+        label,
+    );
+    popup.input_area.set(field);
+    frame.render_widget(
+        Paragraph::new(field_line(
+            "› ",
+            &popup.instructions,
+            field.width,
+            popup.editing_instructions,
+            "what the summary should keep or focus on",
+            theme,
+        )),
+        field,
+    );
+    if let Some(message) = &popup.error {
+        frame.render_widget(
+            Paragraph::new(Span::styled(message.clone(), Style::default().fg(theme.warn))),
+            error,
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Span::styled("↑↓ model · tab field · enter compact · esc cancel", muted)),
+        hint,
+    );
+}
+
+/// A one-line text field, scrolled so that its cursor stays in view.
+fn field_line(
+    prefix: &'static str,
+    input: &Input,
+    width: u16,
+    focused: bool,
+    placeholder: &'static str,
+    theme: Theme,
+) -> Line<'static> {
+    let text = input.as_str();
+    let cursor = input.cursor();
+    let room = (width as usize).saturating_sub(prefix.width() + 1);
+    let mut start = 0;
+    while text[start..cursor].width() > room {
+        start += text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    let style = Style::default().fg(theme.fg);
+    let mut spans = vec![
+        Span::styled(prefix, Style::default().fg(theme.accent)),
+        Span::styled(text[start..cursor].to_string(), style),
+    ];
+    let mut rest = text[cursor..].chars();
+    if focused {
+        let under = rest.next().unwrap_or(' ').to_string();
+        spans.push(Span::styled(under, style.add_modifier(Modifier::REVERSED)));
+    }
+    spans.push(Span::styled(rest.as_str().to_string(), style));
+    if text.is_empty() {
+        spans.push(Span::styled(placeholder, Style::default().fg(theme.muted)));
+    }
+    Line::from(spans)
+}
+
 fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme) {
     let screen = frame.area();
     let width = screen.width.min(88);
@@ -3163,6 +3369,7 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
         || app.theme_picker.is_some()
         || app.settings.is_some()
         || app.sessions.is_some()
+        || app.compact.is_some()
     {
         return;
     }
@@ -3714,15 +3921,19 @@ mod layout_tests {
                 !rows.iter().any(|row| row.contains("Jump to bottom")),
                 "{provider:?}: {rows:#?}"
             );
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
 
             app.scroll = 10;
             let rows = screen(&mut app);
             let pill = rows
                 .iter()
-                .position(|row| row.contains("Jump to bottom (ctrl+enter) ↓"))
+                .position(|row| row.contains("Jump to bottom (alt+g) ↓"))
                 .unwrap_or_else(|| panic!("{provider:?}: {rows:#?}"));
             // Near the bottom of the transcript, not over the input or footer.
             assert!(pill >= 10 && pill < 20, "{provider:?}: {pill}\n{rows:#?}");
+            let area = app.jump_area.get();
+            assert_eq!(area.y as usize, pill, "{provider:?}");
+            assert!(area.width > 0 && area.height == 1, "{provider:?}: {area:?}");
 
             app.scroll = 0;
             let rows = screen(&mut app);
@@ -3730,6 +3941,123 @@ mod layout_tests {
                 !rows.iter().any(|row| row.contains("Jump to bottom")),
                 "{provider:?}: {rows:#?}"
             );
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_the_jump_to_bottom_pill_jumps_and_clears_selection() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            for streaming in [false, true] {
+                let mut app = chat(provider, &text.join("\n"));
+                app.input = "draft".into();
+                app.scroll = 10;
+                app.streaming = streaming;
+                let rows = screen(&mut app);
+                let pill = app.jump_area.get();
+                assert!(!pill.is_empty(), "{provider:?}: {rows:#?}");
+
+                // Clicking transcript text starts a selection as before.
+                let (x, y) = find(&rows, "item");
+                assert!(!pill.contains((x, y).into()), "{provider:?}");
+                mouse(&mut app, MouseKind::Down, x, y);
+                assert!(app.selection.is_some(), "{provider:?}");
+                assert_eq!(app.scroll, 10, "{provider:?}");
+
+                // Clicking the pill jumps, clears that selection and starts
+                // no new one.
+                let (px, py) = (pill.x + 1, pill.y);
+                mouse(&mut app, MouseKind::Down, px, py);
+                assert_eq!(app.scroll, 0, "{provider:?} streaming={streaming}");
+                assert!(app.selection.is_none(), "{provider:?} streaming={streaming}");
+                assert_eq!(app.input, "draft", "{provider:?}");
+                assert_eq!(app.streaming, streaming, "{provider:?}");
+                assert!(app.queue.is_empty(), "{provider:?}");
+                mouse(&mut app, MouseKind::Up, px, py);
+                assert!(app.selection.is_none(), "{provider:?}");
+
+                let rows = screen(&mut app);
+                assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+                assert!(
+                    !rows.iter().any(|row| row.contains("Jump to bottom")),
+                    "{provider:?}: {rows:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_the_pill_under_an_overlay_does_not_jump() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            screen(&mut app);
+            app.settings = Some(Settings::new(None, None));
+            slash_screen(&mut app, 40, 20);
+            let pill = app.jump_area.get();
+            let overlay = app.overlay.get();
+            let (px, py) = (pill.x + pill.width / 2, pill.y);
+            assert!(!pill.is_empty(), "{provider:?}");
+            assert!(
+                overlay.contains((px, py).into()),
+                "{provider:?}: overlay {overlay:?} pill {pill:?}"
+            );
+
+            mouse(&mut app, MouseKind::Down, px, py);
+            assert_eq!(app.scroll, 10, "{provider:?}");
+            assert!(app.settings.is_some(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn jump_area_is_cleared_when_the_pill_is_not_drawn() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            screen(&mut app);
+            assert!(!app.jump_area.get().is_empty(), "{provider:?}");
+
+            // Back at the bottom the pill is gone.
+            app.scroll = 0;
+            screen(&mut app);
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+
+            // Too narrow for the label.
+            app.scroll = 10;
+            let mut terminal = Terminal::new(TestBackend::new(20, 20)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert!(app.scroll > 0, "{provider:?}");
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+
+            // Short transcripts clamp scroll to zero and hide the pill too.
+            let mut app = chat(provider, "hi");
+            app.scroll = 10;
+            screen(&mut app);
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn jump_to_bottom_pill_looks_like_a_button() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            let theme = theme::active(provider, app.active_theme_choice());
+            let (_, buffer) = slash_screen(&mut app, 40, 20);
+            let pill = app.jump_area.get();
+            assert!(!pill.is_empty(), "{provider:?}");
+            let cell = &buffer[(pill.x + 1, pill.y)];
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (theme.highlight_fg(), theme.accent),
+                "{provider:?}"
+            );
+            assert!(cell.modifier.contains(Modifier::BOLD), "{provider:?}");
         }
     }
 

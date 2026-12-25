@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use crate::agents;
 use crate::auth::{self, AuthStatus, KeySource};
 use crate::catalog::{self, ModelInfo, ProviderId};
+use crate::compact::CompactPopup;
 use crate::config::{self, Config};
 use crate::conversation::Conversation;
 use crate::images::{self, ClipboardContent, ImageAttachment};
@@ -486,7 +487,7 @@ impl Settings {
     }
 }
 
-pub const COMMANDS: [(&str, &str); 8] = [
+pub const COMMANDS: [(&str, &str); 9] = [
     ("Model picker", "Choose a model for the current provider"),
     (
         "Switch provider",
@@ -496,6 +497,7 @@ pub const COMMANDS: [(&str, &str); 8] = [
     ("Cycle effort", "low, medium, high, xhigh"),
     ("Theme", "Choose the text style that looks best with your terminal"),
     ("Tasks", "Show what agents are working on"),
+    ("Compact", "Summarize the conversation to free up context"),
     ("Help", "Show commands and shortcuts"),
     ("Quit", "Exit dani"),
 ];
@@ -506,7 +508,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 12] = [
+pub const SLASH_COMMANDS: [SlashCommand; 13] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
@@ -514,6 +516,7 @@ pub const SLASH_COMMANDS: [SlashCommand; 12] = [
     SlashCommand { name: "/agents", arg: None, description: "Show agents and their tasks" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
     SlashCommand { name: "/settings", arg: None, description: "Task settings and the OpenRouter API key" },
+    SlashCommand { name: "/compact", arg: Some("[@model] [instructions]"), description: "Summarize the conversation to free up context" },
     SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
     SlashCommand { name: "/help", arg: None, description: "Show commands and shortcuts" },
@@ -553,7 +556,7 @@ pub struct ClaudeSession {
 /// Opening messages; the Claude view shows its own header instead.
 pub const INTRO_STATUS: &str =
     "Chat is live. Streaming responses come from the selected provider.";
-pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands, Ctrl+Enter jumps to bottom.";
+pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands, Alt+G or clicking Jump to bottom jumps to bottom.";
 
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
@@ -590,6 +593,8 @@ pub struct App {
     pub voice_ready: bool,
     /// The mic beside the prompt; empty when it is not on screen.
     pub mic_area: Rect,
+    /// The jump-to-bottom pill; empty when it is not on screen.
+    pub jump_area: Cell<Rect>,
     /// Set while listening.
     pub voice: Option<Voice>,
     /// First row of the prompt with its rule or panel; the slash list ends above it.
@@ -615,6 +620,8 @@ pub struct App {
     pub theme_picker: Option<ThemePicker>,
     pub settings: Option<Settings>,
     pub sessions: Option<SessionsPicker>,
+    /// The `/compact` popup.
+    pub compact: Option<CompactPopup>,
     /// Where the chat and tasks are saved.
     pub session: Option<ActiveSession>,
     pub theme_choice: usize,
@@ -746,6 +753,7 @@ impl App {
             input_area: Rect::default(),
             voice_ready: false,
             mic_area: Rect::default(),
+            jump_area: Cell::new(Rect::default()),
             voice: None,
             prompt_top: 0,
             slash_selected: 0,
@@ -768,6 +776,7 @@ impl App {
             theme_picker: None,
             settings: None,
             sessions: None,
+            compact: None,
             session: None,
             theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
@@ -958,7 +967,8 @@ impl App {
             && self.commands.is_none()
             && self.theme_picker.is_none()
             && self.settings.is_none()
-            && self.sessions.is_none();
+            && self.sessions.is_none()
+            && self.compact.is_none();
         if self.agent_prompt.is_none() && quiet {
             self.agent_prompt = self.board.needs_user();
         }
@@ -1041,8 +1051,8 @@ impl App {
     fn show_tasks(&mut self) {
         if self.board.tasks.is_empty() {
             let text = format!(
-                "No tasks yet. Ask for one, such as \"use a coder and a reviewer for these \
-                 fixes\". Agents: {}. Any of them can use any model.",
+                "No tasks yet. Ask for one, such as \"use a planner, a coder and a \
+                 reviewer for these fixes\". Agents: {}. Any of them can use any model.",
                 self.board.defs.iter().map(|def| def.name.as_str()).collect::<Vec<_>>().join(", ")
             );
             // Pressing the key again should not repeat it.
@@ -1222,7 +1232,17 @@ impl App {
         }
         let at = (mouse.x, mouse.y);
         match mouse.kind {
+            MouseKind::WheelUp => self.handle_wheel(1, at),
+            MouseKind::WheelDown => self.handle_wheel(-1, at),
             MouseKind::Down => {
+                if !self.overlay.get().contains(at.into())
+                    && self.jump_area.get().contains(at.into())
+                {
+                    self.scroll = 0;
+                    self.selection = None;
+                    self.last_click = None;
+                    return;
+                }
                 if !self.overlay.get().contains(at.into()) && self.mic_area.contains(at.into()) {
                     self.selection = None;
                     self.toggle_voice();
@@ -1254,6 +1274,13 @@ impl App {
                         settings.select_section(SettingsSection::ALL[index]);
                         settings.focus = SettingsFocus::Sidebar;
                     }
+                    return;
+                }
+                if self.open_question().is_none()
+                    && self.approval().is_none()
+                    && self.click_compact(at)
+                {
+                    self.selection = None;
                     return;
                 }
                 if !self.overlay.get().contains(at.into()) && self.click_sidebar(at) {
@@ -1300,6 +1327,51 @@ impl App {
                     }
                 }
                 self.selection = self.selection.take().filter(|held| held.dragging || held.copy);
+            }
+        }
+    }
+
+    /// Routes the wheel to what is under the pointer: `direction` is +1 for
+    /// up and -1 for down. Popups and sheets take it instead of what they
+    /// cover, and the keyboard focus never changes.
+    fn handle_wheel(&mut self, direction: i32, at: (u16, u16)) {
+        let overlay = self.overlay.get();
+        let on_overlay = !overlay.is_empty() && overlay.contains(at.into());
+        // The `/compact` model list keeps its wheel behaviour while the
+        // pointer is on it.
+        if self.compact.is_some()
+            && self.open_question().is_none()
+            && self.approval().is_none()
+            && self.settings.is_none()
+            && self.sessions.is_none()
+            && self.theme_picker.is_none()
+            && self.commands.is_none()
+            && self.picker.is_none()
+            && on_overlay
+        {
+            let code = if direction > 0 { 'w' } else { 's' };
+            self.handle_compact_key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::ALT));
+            return;
+        }
+        // Never scroll what a popup or sheet covers.
+        let modal = self.open_question().is_some()
+            || self.approval().is_some()
+            || self.settings.is_some()
+            || self.theme_picker.is_some()
+            || self.sessions.is_some()
+            || self.compact.is_some()
+            || self.commands.is_some()
+            || self.picker.is_some();
+        if modal || on_overlay {
+            return;
+        }
+        if self.sidebar.area.contains(at.into()) {
+            self.wheel_sidebar(direction);
+        } else if self.transcript_area.contains(at.into()) {
+            if direction > 0 {
+                self.scroll_up(3);
+            } else {
+                self.scroll_down(3);
             }
         }
     }
@@ -1411,6 +1483,11 @@ impl App {
             return;
         }
 
+        if self.compact.is_some() {
+            self.paste_into_compact(&raw);
+            return;
+        }
+
         if self.theme_picker.is_some()
             || self.sessions.is_some()
             || self.commands.is_some()
@@ -1512,10 +1589,10 @@ impl App {
             return;
         }
 
-        // Global shortcut: jump to the bottom from the chat and its popups.
+        // Global shortcuts: jump to the bottom from the chat and its popups.
         if self.screen == Screen::Chat
-            && key.code == KeyCode::Enter
-            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && ((key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
+                || (key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::ALT)))
         {
             self.scroll = 0;
             return;
@@ -1543,6 +1620,11 @@ impl App {
 
         if self.sessions.is_some() {
             self.handle_sessions_key(key);
+            return;
+        }
+
+        if self.compact.is_some() {
+            self.handle_compact_key(key);
             return;
         }
 
@@ -1774,8 +1856,9 @@ impl App {
             3 => self.cycle_effort(1),
             4 => self.open_theme_picker(),
             5 => self.show_tasks(),
-            6 => self.show_help(),
-            7 => self.quit(),
+            6 => self.command_compact(""),
+            7 => self.show_help(),
+            8 => self.quit(),
             _ => {}
         }
     }
@@ -2477,6 +2560,7 @@ impl App {
             "/theme" | "/themes" => self.open_theme_picker(),
             "/settings" => self.open_settings(),
             "/sessions" => self.open_sessions(),
+            "/compact" => self.command_compact(rest),
             "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
@@ -2571,7 +2655,7 @@ impl App {
             self.system(format!("Session: {label}"));
         }
         self.system(
-            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /clear, /commands, /help, /quit, /exit. /settings holds task defaults and the OpenRouter API key. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /compact [@model] [instructions], /clear, /commands, /help, /quit, /exit. /settings holds task defaults and the OpenRouter API key. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Alt+G or clicking Jump to bottom jumps to bottom (Ctrl+Enter/Ctrl+End also jump to bottom), Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2584,8 +2668,8 @@ impl Drop for App {
     }
 }
 
-/// Keys that move the view and leave the text as it is. The wheel arrives as
-/// Alt+W and Alt+S.
+/// Keys that move the view and leave the text as it is. The mouse wheel has
+/// its own event; keyboard Alt+W and Alt+S still scroll.
 fn is_scroll(key: &KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -2620,7 +2704,8 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 12);
+        assert_eq!(names("/").len(), 13);
+        assert_eq!(names("/comp"), vec!["/compact"]);
         assert_eq!(names("/set"), vec!["/settings"]);
         assert_eq!(names("/sess"), vec!["/sessions"]);
         assert_eq!(names("/se"), vec!["/sessions", "/settings"]);
@@ -3122,6 +3207,7 @@ mod input_cursor_tests {
         assert!(is_scroll(&KeyEvent::from(KeyCode::PageDown)));
         assert!(is_scroll(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT)));
         assert!(is_scroll(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)));
+        assert!(!is_scroll(&KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT)));
     }
 }
 
@@ -3607,6 +3693,10 @@ mod jump_to_bottom_tests {
         KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
+    fn alt_g() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT)
+    }
+
     fn scrolled_app() -> App {
         let mut app = App::new();
         app.screen = Screen::Chat;
@@ -3667,6 +3757,86 @@ mod jump_to_bottom_tests {
     }
 
     #[test]
+    fn alt_g_jumps_to_bottom_without_submitting_or_editing() {
+        for provider in ProviderId::ALL {
+            let mut app = scrolled_app();
+            app.provider = provider;
+            let messages = app.messages.len();
+            let cursor = app.input.cursor();
+
+            app.handle_key(alt_g());
+
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert_eq!(app.input, "still typing", "{provider:?}");
+            assert_eq!(app.input.cursor(), cursor, "{provider:?}");
+            assert_eq!(app.messages.len(), messages, "{provider:?}");
+            assert!(app.queue.is_empty(), "{provider:?}");
+            assert!(!app.streaming, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn alt_g_leaves_a_streaming_reply_alone() {
+        for provider in ProviderId::ALL {
+            let mut app = scrolled_app();
+            app.provider = provider;
+            app.streaming = true;
+
+            app.handle_key(alt_g());
+
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert!(app.streaming, "{provider:?}");
+            assert_eq!(app.input, "still typing", "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn alt_g_with_open_slash_popup_jumps_without_running_it() {
+        let mut app = scrolled_app();
+        app.input = "/mod".into();
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.input, "/mod");
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn alt_g_jumps_from_open_popups_without_triggering_them() {
+        let mut app = scrolled_app();
+        app.picker = Some(Picker { selected: 0, query: "mode".into() });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.picker.as_ref().map(|picker| picker.query.as_str()), Some("mode"));
+
+        let mut app = scrolled_app();
+        app.commands = Some(CommandPalette { selected: 0 });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.commands.is_some());
+
+        let mut app = scrolled_app();
+        app.theme_picker = Some(ThemePicker { selected: 0 });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.theme_picker.is_some());
+
+        let mut app = scrolled_app();
+        app.compact = Some(crate::compact::CompactPopup::default());
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.compact.is_some());
+
+        let mut app = scrolled_app();
+        app.settings = Some(Settings::new(None, None));
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        let settings = app.settings.as_ref().unwrap();
+        assert!(settings.input.is_empty());
+        assert!(settings.result.is_none());
+        assert_eq!(app.input, "still typing");
+    }
+
+    #[test]
     fn ctrl_enter_with_open_slash_popup_jumps_without_running_it() {
         let mut app = scrolled_app();
         app.input = "/mod".into();
@@ -3723,6 +3893,24 @@ mod settings_tests {
 
     fn draft(app: &App) -> &str {
         app.settings.as_ref().unwrap().input.as_str()
+    }
+
+    #[test]
+    fn opened_settings_save_to_the_test_directory() {
+        let path = config::credentials_path().unwrap();
+        // Checked before writing, so a broken isolation cannot cost a real key.
+        assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
+        assert!(config::user_config_dir().is_none_or(|real| !path.starts_with(real)));
+        config::save_openrouter_key(&path, "sk-or-v1-testold").unwrap();
+
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.open_settings();
+        app.handle_input(InputEvent::Paste("sk-or-v1-testnew".into()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert!(app.settings.is_none());
+        assert_eq!(config::load_openrouter_key(&path).as_deref(), Some("sk-or-v1-testnew"));
     }
 
     #[test]

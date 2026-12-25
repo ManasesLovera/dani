@@ -732,10 +732,13 @@ impl Board {
             format!("{} ({}{model})", def.name, def.description)
         }).collect();
         format!(
-            "Agents: {}. They use a default model for this chat's provider unless they name \
-             one, but any of them can run on any model of any provider, whichever this chat \
-             uses; choose one when the user asks for it, and use set_task_model to switch a \
-             task's agent while it works. Models: {}.",
+            "Agents: {}. Use planner instead of general when a task has a planning step or \
+             needs research before implementation: it investigates the repo, docs and \
+             alternatives and writes a concrete implementation plan a coder can follow. They \
+             use a default model for this chat's provider unless they name one, but any of \
+             them can run on any model of any provider, whichever this chat uses; choose one \
+             when the user asks for it, and use set_task_model to switch a task's agent \
+             while it works. Models: {}.",
             agents.join("; "),
             catalog::list(self.ready)
         )
@@ -3537,6 +3540,61 @@ pub mod tests {
             assert!(refused.starts_with("Error: no task was deleted."), "{refused}");
             assert!(app.board.task(4).is_some());
         }
+    }
+
+    #[test]
+    fn the_catalog_offers_planner_for_planning() {
+        let (app, _) = app(|_, _| Ok("ok".into()));
+        let catalog = app.board.catalog();
+        assert!(catalog.contains("planner ("), "{catalog}");
+        assert!(catalog.contains("general ("), "{catalog}");
+        assert!(catalog.contains("Use planner instead of general when a task has a planning step"), "{catalog}");
+        assert!(catalog.contains("writes a concrete implementation plan a coder can follow"), "{catalog}");
+    }
+
+    #[test]
+    fn planner_steps_are_accepted_like_other_agents() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let result = create(
+            &mut app,
+            &[
+                ("plain", &["planner"], None),
+                ("model", &["planner@antigravity/gemini-helium"], None),
+                ("numbered", &["planner#2"], None),
+            ],
+        );
+        assert!(result.contains("task 1: plain"), "{result}");
+        assert!(result.contains("task 3: numbered"), "{result}");
+        let workers: Vec<&str> =
+            app.board.tasks.iter().flat_map(|task| &task.steps).map(|step| step.worker.as_str()).collect();
+        assert_eq!(workers, ["planner", "planner@gemini-helium", "planner#2"]);
+        let labels: Vec<String> =
+            app.board.tasks.iter().flat_map(|task| &task.steps).map(|step| step.label()).collect();
+        assert_eq!(labels, ["planner", "planner", "planner#2"]);
+        for step in app.board.tasks.iter().flat_map(|task| &task.steps) {
+            assert_eq!(step.def.name, "planner");
+            for read_only in ["read_file", "search_web", "fetch_web", "glob", "grep", "bash", "ask_user"] {
+                assert!(step.def.tools.contains(&read_only), "{} lacks {read_only}", step.worker);
+            }
+            for writes in ["write_file", "edit_file"] {
+                assert!(!step.def.tools.contains(&writes), "{} can {writes}", step.worker);
+            }
+            assert!(!step.def.worktree && !step.def.review, "{}", step.worker);
+            assert!(step.model().is_some(), "{} needs a default model", step.worker);
+        }
+        let spawned = app.board.handle(
+            &ToolCall::SpawnAgent {
+                agent: "planner".into(),
+                title: "plan".into(),
+                prompt: "plan the change".into(),
+                model: None,
+            },
+            &app.chat,
+        );
+        assert!(spawned.starts_with("Started"), "{spawned}");
+        assert!(app.board.message(1, Some("planner"), "extra context").is_ok());
     }
 
     #[test]
