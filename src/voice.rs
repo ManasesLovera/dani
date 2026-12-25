@@ -10,7 +10,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_EVERY: Duration = Duration::from_secs(5);
 const SILENT_SERVER: Duration = Duration::from_secs(20);
+/// OpenRouter may answer a commit of under 0.3 s of audio with nothing and hold
+/// the audio for the next one, so commits are padded with this much silence.
+const MIN_PADDING: usize = SAMPLE_RATE as usize; // 0.5 s
+/// Scribe starts transcribing after about this much audio.
+const MIN_SESSION: usize = SAMPLE_RATE as usize * 4; // 2 s
+/// The longest wait for the answer to a commit.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// After stopping, an answer this long ago with none since was the last.
+const QUIET: Duration = Duration::from_millis(700);
 
 /// What the recorder writes: raw signed 16-bit little-endian mono to stdout.
 const RECORDERS: [(&str, &[&str]); 2] = [
@@ -56,7 +65,7 @@ enum Event {
 
 type Audio = Result<Vec<u8>, String>;
 
-/// Listening, from the click that starts it until it is dropped.
+/// Listening, from the click that starts it, then the wait for the last words.
 pub struct Voice {
     recorder: Option<process::Group>,
     stop: Arc<AtomicBool>,
@@ -64,6 +73,8 @@ pub struct Voice {
     dictation: Dictation,
     /// When the message goes out after a spoken "enter".
     send_at: Option<Instant>,
+    /// Stopped: only the words still being transcribed are awaited.
+    finishing: bool,
 }
 
 impl Voice {
@@ -77,7 +88,24 @@ impl Voice {
     }
 
     fn new(recorder: Option<process::Group>, stop: Arc<AtomicBool>, events: Receiver<Event>) -> Self {
-        Self { recorder, stop, events, dictation: Dictation::default(), send_at: None }
+        Self { recorder, stop, events, dictation: Dictation::default(), send_at: None, finishing: false }
+    }
+
+    /// True until the mic is clicked off.
+    pub fn listening(&self) -> bool {
+        !self.finishing
+    }
+
+    /// Stops recording at once. The session thread sends what is left and ends;
+    /// nothing heard from here on sends the message.
+    fn stop(&mut self) {
+        self.finishing = true;
+        self.send_at = None;
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(mut recorder) = self.recorder.take() {
+            recorder.kill();
+            let _ = recorder.wait();
+        }
     }
 
     /// Listening with no microphone or server behind it.
@@ -94,13 +122,8 @@ impl Voice {
 }
 
 impl Drop for Voice {
-    /// Stops the recorder at once; the session thread closes on its own.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut recorder) = self.recorder.take() {
-            recorder.kill();
-            let _ = recorder.wait();
-        }
+        self.stop();
     }
 }
 
@@ -128,10 +151,24 @@ fn capture(mut command: Command) -> io::Result<(process::Group, Receiver<Audio>)
     thread::spawn(move || {
         if let Some(mut stdout) = stdout {
             let mut chunk = vec![0; CHUNK];
-            while stdout.read_exact(&mut chunk).is_ok() {
-                if tx.send(Ok(chunk.clone())).is_err() {
-                    return;
+            let mut filled = 0;
+            loop {
+                match stdout.read(&mut chunk[filled..]) {
+                    Ok(0) => break,
+                    Ok(count) => filled += count,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
                 }
+                if filled == CHUNK {
+                    if tx.send(Ok(chunk.clone())).is_err() {
+                        return;
+                    }
+                    filled = 0;
+                }
+            }
+            // The end of the last word, in whole samples.
+            if filled > 1 {
+                let _ = tx.send(Ok(chunk[..filled & !1].to_vec()));
             }
         }
         let mut why = String::new();
@@ -151,14 +188,12 @@ fn run_session(
     events: &Sender<Event>,
     stop: &AtomicBool,
 ) {
-    if let Err(err) = session(url, key, audio, events, stop)
-        && !stop.load(Ordering::Relaxed)
-    {
+    if let Err(err) = session(url, key, audio, events, stop) {
         // The text can come from the server, so make sure the key is not in it.
         let err = err.replace(key, "***").chars().take(160).collect();
         let _ = events.send(Event::Failed(err));
-        llm::wake();
     }
+    llm::wake();
 }
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -208,6 +243,27 @@ fn refusal(status: u16) -> String {
     }
 }
 
+fn lost(err: tungstenite::Error) -> String {
+    format!("connection lost: {err}")
+}
+
+fn send_audio(socket: &mut Socket, audio: &[u8], commit: bool) -> Result<(), String> {
+    let message = json!({
+        "message_type": "input_audio_chunk",
+        "audio_base_64": images::encode_base64(audio),
+        "commit": commit,
+        "sample_rate": SAMPLE_RATE,
+    });
+    socket.send(Message::text(message.to_string())).map_err(lost)
+}
+
+/// Commits the current segment, with enough silence for it to be transcribed.
+fn commit(socket: &mut Socket, sent: &mut usize) -> Result<(), String> {
+    let silence = vec![0; MIN_SESSION.saturating_sub(*sent).max(MIN_PADDING)];
+    *sent += silence.len();
+    send_audio(socket, &silence, true)
+}
+
 fn session(
     url: &str,
     key: &str,
@@ -215,40 +271,82 @@ fn session(
     events: &Sender<Event>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    let lost = |err: tungstenite::Error| format!("connection lost: {err}");
     let mut socket = connect(url, key)?;
     let (mut heard, mut pinged, mut recorded) = (Instant::now(), Instant::now(), Instant::now());
+    let mut sent = 0;
+    // Set after an empty segment, while the follow-up commit is unanswered.
+    let mut retried: Option<Instant> = None;
+    // Set once stopped: when the last commit went, and its latest answer.
+    let mut stopped: Option<(Instant, Option<Instant>)> = None;
+    let forward = |event| {
+        let open = events.send(event).is_ok();
+        llm::wake();
+        open
+    };
 
-    while !stop.load(Ordering::Relaxed) {
-        for chunk in audio.try_iter() {
-            recorded = Instant::now();
-            let message = json!({
-                "message_type": "input_audio_chunk",
-                "audio_base_64": images::encode_base64(&chunk?),
-                "commit": false,
-                "sample_rate": SAMPLE_RATE,
-            });
-            socket.send(Message::text(message.to_string())).map_err(lost)?;
+    loop {
+        if let Some((since, answered)) = stopped {
+            if since.elapsed() > COMMIT_TIMEOUT || answered.is_some_and(|at| at.elapsed() > QUIET) {
+                break;
+            }
+        } else if stop.load(Ordering::Relaxed) {
+            // The recorder is gone; send what it had written.
+            while let Ok(Ok(chunk)) = audio.recv_timeout(Duration::from_secs(1)) {
+                sent += chunk.len();
+                send_audio(&mut socket, &chunk, false)?;
+            }
+            commit(&mut socket, &mut sent)?;
+            stopped = Some((Instant::now(), None));
+        } else {
+            for chunk in audio.try_iter() {
+                match chunk {
+                    Ok(chunk) => {
+                        recorded = Instant::now();
+                        sent += chunk.len();
+                        send_audio(&mut socket, &chunk, false)?;
+                    }
+                    // Stopping kills the recorder, which is no failure.
+                    Err(_) if stop.load(Ordering::Relaxed) => {}
+                    Err(why) => return Err(why),
+                }
+            }
+            if recorded.elapsed() > AUDIO_TIMEOUT {
+                return Err("no audio from the microphone".to_string());
+            }
+            if pinged.elapsed() > PING_EVERY {
+                pinged = Instant::now();
+                socket.send(Message::Ping(Default::default())).map_err(lost)?;
+            }
         }
-        if recorded.elapsed() > AUDIO_TIMEOUT {
-            return Err("no audio from the microphone".to_string());
-        }
-        if pinged.elapsed() > PING_EVERY {
-            pinged = Instant::now();
-            socket.send(Message::Ping(Default::default())).map_err(lost)?;
+        if retried.is_some_and(|at| at.elapsed() > COMMIT_TIMEOUT) {
+            retried = None;
+            if !forward(Event::Final(String::new())) {
+                break;
+            }
         }
         match socket.read() {
             Ok(message) => {
                 heard = Instant::now();
                 match message {
                     Message::Text(text) => {
-                        if let Some(event) = parse(&text)? {
-                            if events.send(event).is_err() {
-                                break;
+                        let Some(event) = parse(&text)? else { continue };
+                        if let Event::Final(said) = &event {
+                            if let Some((_, answered)) = &mut stopped {
+                                *answered = Some(Instant::now());
+                            } else if said.trim().is_empty() && retried.is_none() {
+                                // A short word may be held back: ask once more.
+                                commit(&mut socket, &mut sent)?;
+                                retried = Some(Instant::now());
+                                continue;
                             }
-                            llm::wake();
+                            retried = None;
+                        }
+                        if !forward(event) {
+                            break;
                         }
                     }
+                    // Nothing more is coming, which is fine once stopped.
+                    Message::Close(_) if stopped.is_some_and(|(_, at)| at.is_some()) => break,
                     Message::Close(frame) => {
                         let reason = frame.map(|frame| frame.reason.to_string()).unwrap_or_default();
                         return Err(format!("OpenRouter closed the session {reason}"));
@@ -273,6 +371,13 @@ fn session(
 fn parse(message: &str) -> Result<Option<Event>, String> {
     let value: Value =
         serde_json::from_str(message).map_err(|_| "unreadable reply from OpenRouter".to_string())?;
+    // A commit too soon or with too little speech is only a warning.
+    if matches!(
+        value["message_type"].as_str(),
+        Some("commit_throttled" | "insufficient_audio_activity")
+    ) {
+        return Ok(None);
+    }
     // Scribe sends `"error": "…"`, OpenRouter `"error": {"message": "…"}`.
     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
         let text = error.as_str().or_else(|| error.get("message")?.as_str());
@@ -338,12 +443,17 @@ impl Dictation {
 
     /// Ends the segment. True when it was the send command, which is removed.
     fn finish(&mut self, input: &mut Input, transcript: &str) -> bool {
-        // Scribe can return an empty segment while audio is still held back.
-        if transcript.trim().is_empty() {
-            return false;
-        }
-        self.show(input, transcript);
-        let command = self.kept == 0 && is_send_command(transcript);
+        let command = if transcript.trim().is_empty() {
+            // Nothing came back for it: what is shown is all there is.
+            self.shown.as_ref().is_some_and(|(start, text)| {
+                input.as_str().get(*start..*start + text.len()) == Some(text.as_str())
+                    && is_send_command(text)
+            })
+        } else {
+            self.show(input, transcript);
+            is_send_command(transcript)
+        };
+        let command = command && self.kept == 0;
         if command {
             self.show(input, "");
         }
@@ -355,7 +465,13 @@ impl Dictation {
 impl App {
     /// The mic was clicked.
     pub fn toggle_voice(&mut self) {
-        if self.voice.take().is_some() || self.prompt_hidden() {
+        if self.voice.as_ref().is_some_and(Voice::listening) {
+            self.stop_voice();
+            return;
+        }
+        // A click while the last words are awaited starts afresh.
+        self.voice = None;
+        if self.prompt_hidden() {
             return;
         }
         let Some(key) = auth::openrouter_key() else {
@@ -365,6 +481,13 @@ impl App {
         match Voice::start(key) {
             Ok(voice) => self.voice = Some(voice),
             Err(err) => self.set_notice(format!("Could not listen: {err}")),
+        }
+    }
+
+    fn stop_voice(&mut self) {
+        self.cancel_voice_send();
+        if let Some(voice) = &mut self.voice {
+            voice.stop();
         }
     }
 
@@ -395,14 +518,20 @@ impl App {
 
     fn poll_voice_at(&mut self, now: Instant) {
         // No mic to see or click, so do not keep recording.
-        if self.voice.is_some() && self.prompt_hidden() {
-            self.voice = None;
+        if self.voice.as_ref().is_some_and(Voice::listening) && self.prompt_hidden() {
+            self.stop_voice();
             self.set_notice("Voice input stopped".to_string());
         }
         let Some(mut voice) = self.voice.take() else {
             return;
         };
-        for event in voice.events.try_iter() {
+        loop {
+            let event = match voice.events.try_recv() {
+                Ok(event) => event,
+                // The session is over, and with it the wait for the last words.
+                Err(TryRecvError::Disconnected) if voice.finishing => return,
+                Err(_) => break,
+            };
             match event {
                 Event::Partial(text) => {
                     if text.chars().any(char::is_alphanumeric) && voice.send_at.take().is_some() {
@@ -412,7 +541,8 @@ impl App {
                 }
                 Event::Final(text) => {
                     if voice.dictation.finish(&mut self.input, &text) {
-                        if !self.input.trim().is_empty() || !self.attachments.is_empty() {
+                        let draft = !self.input.trim().is_empty() || !self.attachments.is_empty();
+                        if voice.listening() && draft {
                             voice.send_at = Some(now + SEND_DELAY);
                             self.set_notice("Sending… speak, type or Esc to cancel".to_string());
                         }
@@ -587,8 +717,41 @@ mod tests {
         let before = app.messages.len();
         app.toggle_voice();
         app.poll_voice_at(now + SEND_DELAY);
-        assert!(app.voice.is_none());
+        assert!(!app.voice.as_ref().is_some_and(Voice::listening));
         assert_eq!((app.input.as_str(), app.messages.len()), ("/help", before));
+    }
+
+    #[test]
+    fn words_that_arrive_after_stopping_are_kept_and_never_send() {
+        let now = Instant::now();
+        let (mut app, tx) = listening("");
+        hear(&mut app, &tx, partial("fix the"), now);
+        app.toggle_voice();
+        hear(&mut app, &tx, done("Fix the tests."), now);
+        hear(&mut app, &tx, done("Enter."), now);
+        assert_eq!(app.input, "Fix the tests.");
+        assert!(!pending(&app));
+        drop(tx);
+        app.poll_voice_at(now + SEND_DELAY);
+        assert!(app.voice.is_none());
+        assert_eq!(app.input, "Fix the tests.");
+    }
+
+    #[test]
+    fn a_short_enter_that_comes_back_empty_still_sends() {
+        let now = Instant::now();
+        let (mut app, tx) = listening("go");
+        hear(&mut app, &tx, partial("Enter"), now);
+        hear(&mut app, &tx, done(""), now);
+        assert_eq!(app.input, "go");
+        assert!(pending(&app));
+
+        // Any other words stay as they were shown.
+        let (mut app, tx) = listening("");
+        hear(&mut app, &tx, partial("yes"), now);
+        hear(&mut app, &tx, done(""), now);
+        assert_eq!(app.input, "yes");
+        assert!(!pending(&app));
     }
 
     #[test]
@@ -605,7 +768,7 @@ mod tests {
         let (mut app, _tx) = about_to_send(now);
         app.question = Some(Prompt::new(Vec::new()));
         app.poll_voice_at(now + SEND_DELAY);
-        assert!(app.voice.is_none());
+        assert!(!app.voice.as_ref().is_some_and(Voice::listening));
         assert!(app.question.is_some());
         assert_eq!(app.input, "/help");
     }
@@ -664,6 +827,64 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// The next audio message: its length in bytes and whether it commits.
+    fn received(socket: &mut WebSocket<TcpStream>) -> (usize, bool) {
+        loop {
+            let message = socket.read().unwrap();
+            if let Message::Text(text) = message {
+                let sent: Value = serde_json::from_str(&text).unwrap();
+                let encoded = sent["audio_base_64"].as_str().unwrap();
+                let padding = encoded.bytes().rev().take_while(|&byte| byte == b'=').count();
+                return (encoded.len() / 4 * 3 - padding, sent["commit"] == true);
+            }
+        }
+    }
+
+    fn committed(socket: &mut WebSocket<TcpStream>, text: &str) {
+        let reply = json!({ "message_type": "committed_transcript", "text": text });
+        socket.send(Message::text(reply.to_string())).unwrap();
+    }
+
+    #[test]
+    fn stopping_sends_the_rest_of_the_audio_and_commits_it() {
+        let (listener, url) = local_server();
+        let server = thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            assert_eq!(received(&mut socket), (CHUNK, false));
+            assert_eq!(received(&mut socket), (MIN_SESSION - CHUNK, true));
+            committed(&mut socket, "last words");
+            let _ = socket.read();
+        });
+        let (audio_tx, audio) = channel();
+        audio_tx.send(Ok(vec![0; CHUNK])).unwrap();
+        audio_tx.send(Err("microphone: killed".to_string())).unwrap();
+        let (tx, events) = channel();
+        run_session(&url, "sk-test", &audio, &tx, &AtomicBool::new(true));
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [done("last words")]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_empty_segment_is_committed_once_more_with_silence() {
+        let (listener, url) = local_server();
+        let server = thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            received(&mut socket);
+            committed(&mut socket, "");
+            let (length, commit) = received(&mut socket);
+            assert!(commit && length >= MIN_PADDING);
+            committed(&mut socket, "Enter.");
+            socket.close(None).unwrap();
+            while socket.read().is_ok() {}
+        });
+        let (audio_tx, audio) = channel();
+        audio_tx.send(Ok(vec![0; CHUNK])).unwrap();
+        let (tx, events) = channel();
+        run_session(&url, "sk-test", &audio, &tx, &AtomicBool::new(false));
+        assert_eq!(events.try_recv().unwrap(), done("Enter."));
+        server.join().unwrap();
+    }
+
     #[test]
     fn a_refused_connection_says_why() {
         let (listener, url) = local_server();
@@ -681,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreachable_server_and_a_stopped_session_end_cleanly() {
+    fn an_unreachable_server_is_reported() {
         let (listener, url) = local_server();
         drop(listener);
         let (_audio_tx, audio) = channel();
@@ -689,7 +910,7 @@ mod tests {
         run_session(&url, "sk-test", &audio, &tx, &AtomicBool::new(false));
         assert!(matches!(events.try_recv(), Ok(Event::Failed(err)) if err.starts_with("cannot reach")));
         run_session(&url, "sk-test", &audio, &tx, &AtomicBool::new(true));
-        assert!(events.try_recv().is_err(), "nobody is listening any more");
+        assert!(matches!(events.try_recv(), Ok(Event::Failed(_))), "the last words are lost");
     }
 
     #[test]

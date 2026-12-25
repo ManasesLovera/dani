@@ -1626,6 +1626,7 @@ fn draw_mic(frame: &mut Frame, app: &App, theme: Theme) {
     const BARS: [&str; 4] = ["▁▃▅", "▃▅▇", "▅▇▃", "▇▃▁"];
     let (wave, color) = match &app.voice {
         None => ("   ".to_string(), theme.muted),
+        Some(voice) if !voice.listening() => (" ⋯ ".to_string(), theme.muted),
         Some(voice) => match voice.sending_in() {
             Some(seconds) => (format!("⏎{seconds}s"), theme.warn),
             None => (BARS[(app.tick / 3 % 4) as usize].to_string(), theme.accent),
@@ -3235,7 +3236,7 @@ mod layout_tests {
             assert_ne!(first, screen(&mut app).concat(), "{provider:?}");
             let at = app.mic_area;
             mouse(&mut app, MouseKind::Down, at.right() - 1, at.y);
-            assert!(app.voice.is_none(), "{provider:?}");
+            assert!(!app.voice.as_ref().is_some_and(crate::voice::Voice::listening), "{provider:?}");
         }
     }
 
