@@ -896,19 +896,7 @@ static CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
         .map_err(|err| format!("could not build HTTP client: {err}"))
 });
 
-fn opencode_go(
-    request: &ChatRequest,
-    tx: &Sender<LlmEvent>,
-    cancel: &AtomicBool,
-) -> Result<(), LlmError> {
-    let key = auth::opencode_go_key().ok_or_else(|| {
-        LlmError::new(
-            ErrorKind::Credentials,
-            auth::AuthError::new(ProviderId::OpencodeGo).message,
-        )
-    })?;
-    let client = CLIENT.as_ref().map_err(Clone::clone)?;
-
+fn opencode_body(request: &ChatRequest) -> Value {
     let mut messages = vec![json!({"role": "system", "content": request.system})];
     let echo_reasoning = catalog::echoes_reasoning(&request.model);
     for turn in &request.messages {
@@ -922,17 +910,38 @@ fn opencode_go(
     let mut body = json!({
         "model": request.model,
         "messages": messages,
-        "tools": tools::schemas(request.tools.as_deref()),
-        "parallel_tool_calls": true,
         "max_tokens": 32768,
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    // An empty tool list is rejected, so a request without tools names none.
+    let schemas = tools::schemas(request.tools.as_deref());
+    if schemas.as_array().is_some_and(|list| !list.is_empty()) {
+        body["tools"] = schemas;
+        body["parallel_tool_calls"] = json!(true);
+    }
     if let Some(effort) =
         catalog::supported_effort(request.provider, &request.model, &request.effort)
     {
         body["reasoning_effort"] = json!(effort);
     }
+    body
+}
+
+fn opencode_go(
+    request: &ChatRequest,
+    tx: &Sender<LlmEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), LlmError> {
+    let key = auth::opencode_go_key().ok_or_else(|| {
+        LlmError::new(
+            ErrorKind::Credentials,
+            auth::AuthError::new(ProviderId::OpencodeGo).message,
+        )
+    })?;
+    let client = CLIENT.as_ref().map_err(Clone::clone)?;
+
+    let body = opencode_body(request);
 
     let urls = [
         "https://opencode.ai/inference/go/openai/v1/chat/completions",
@@ -2040,6 +2049,16 @@ fn push_turn(prompt: &mut String, turn: &ChatTurn, include_image_paths: bool) {
     prompt.push('\n');
 }
 
+/// The turns as one plain-text script, for a model that has to read a
+/// conversation rather than continue it.
+pub fn transcript(turns: &[ChatTurn]) -> String {
+    let mut script = String::new();
+    for turn in turns {
+        push_turn(&mut script, turn, false);
+    }
+    script
+}
+
 /// Prompt for a Claude Code session. A resumed session already holds the
 /// earlier turns (and Anthropic's cache of them), so only new turns are sent.
 fn build_claude_prompt(turns: &[ChatTurn], session: &ClaudeResume) -> String {
@@ -2398,6 +2417,16 @@ mod tests {
         assert_eq!(update.five_hour_used_pct, Some(34.5));
         assert_eq!(update.five_hour_resets_at, Some(1_797_876_000));
         assert_eq!(update.seven_day_used_pct, Some(12.0));
+    }
+
+    #[test]
+    fn a_request_without_tools_names_none() {
+        let mut request = agy_request(std::env::temp_dir(), vec![user_turn("hi")], None);
+        request.tools = Some(Vec::new());
+        let body = opencode_body(&request);
+        assert!(body.get("tools").is_none() && body.get("parallel_tool_calls").is_none());
+        request.tools = None;
+        assert!(!opencode_body(&request)["tools"].as_array().unwrap().is_empty());
     }
 
     #[test]

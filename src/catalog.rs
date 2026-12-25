@@ -601,6 +601,27 @@ pub fn search_models(provider: ProviderId, query: &str) -> Vec<&'static ModelInf
         .collect()
 }
 
+/// Models of every provider matching each word of `query`, grouped by provider.
+pub fn search_all_models(query: &str) -> Vec<&'static ModelInfo> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    ProviderId::ALL
+        .into_iter()
+        .flat_map(models_for)
+        .filter(|model| {
+            let fields = [
+                model.provider.slug(),
+                model.provider.label(),
+                model.id,
+                model.name,
+                model.short,
+            ]
+            .join("\n")
+            .to_lowercase();
+            words.iter().all(|word| fields.contains(word.as_str()))
+        })
+        .collect()
+}
+
 pub fn print_catalog() {
     for provider in ProviderId::ALL {
         println!(
