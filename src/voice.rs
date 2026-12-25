@@ -739,7 +739,7 @@ mod tests {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
             terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
-            let (mic, row) = (app.mic_area, app.input_area.y);
+            let (mic, row) = (app.mic_area, app.mic_area.y);
             let buffer = terminal.backend().buffer();
             (app.input_area.right()..mic.right())
                 .map(|x| buffer[(x, row)].symbol())
@@ -749,7 +749,7 @@ mod tests {
         app.screen = Screen::Chat;
         app.voice_ready = true;
         hear(&mut app, &tx, done("Enter."), Instant::now());
-        assert_eq!(shown(&mut app), "⏎2s╰┬╯");
+        assert_eq!(shown(&mut app), "⏎2s╭╮ ");
         // Still listening, so the mic stays green rather than looking muted.
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
@@ -757,7 +757,7 @@ mod tests {
         let capsule = &terminal.backend().buffer()[(app.mic_area.x + 1, app.mic_area.y)];
         assert!(matches!(capsule.fg, ratatui::style::Color::Rgb(r, g, b) if g > r && g > b));
         app.toggle_voice();
-        assert_eq!(shown(&mut app), " ⋯ ╰┬╯");
+        assert_eq!(shown(&mut app), " ⋯ ╭╮ ");
     }
 
     #[test]
