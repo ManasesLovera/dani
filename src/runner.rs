@@ -103,6 +103,7 @@ pub enum BoardCall {
         interrupt: bool,
     },
     SetTaskModel { task: usize, agent: Option<String>, model: String },
+    EditTask { task: usize, steps: Vec<String>, start: Option<String> },
     ListTasks,
     StopTask { task: usize },
     DeleteTask { tasks: Vec<usize> },
@@ -129,6 +130,11 @@ impl BoardCall {
                 agent: agent.clone(),
                 model: model.clone(),
             },
+            ToolCall::EditTask { task, steps, start } => BoardCall::EditTask {
+                task: *task,
+                steps: steps.clone(),
+                start: start.clone(),
+            },
             ToolCall::ListTasks => BoardCall::ListTasks,
             ToolCall::StopTask { task } => BoardCall::StopTask { task: *task },
             ToolCall::DeleteTask { tasks } => BoardCall::DeleteTask { tasks: tasks.clone() },
@@ -148,6 +154,7 @@ impl BoardCall {
             BoardCall::SetTaskModel { task, agent, model } => {
                 ToolCall::SetTaskModel { task, agent, model }
             }
+            BoardCall::EditTask { task, steps, start } => ToolCall::EditTask { task, steps, start },
             BoardCall::ListTasks => ToolCall::ListTasks,
             BoardCall::StopTask { task } => ToolCall::StopTask { task },
             BoardCall::DeleteTask { tasks } => ToolCall::DeleteTask { tasks },
@@ -822,6 +829,69 @@ mod tests {
                 other => panic!("expected message_agent, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn edit_task_round_trips_through_board_calls_and_the_supervisor() {
+        let call = ToolCall::EditTask {
+            task: 2,
+            steps: vec!["general".into(), "coder#2".into()],
+            start: Some("coder#2".into()),
+        };
+        let board_call = BoardCall::from_tool(&call).expect("board call");
+        let encoded = serde_json::to_string(&board_call).unwrap();
+        assert!(encoded.contains("\"call\":\"edit_task\""), "{encoded}");
+        let decoded: BoardCall = serde_json::from_str(&encoded).unwrap();
+        match decoded.into_tool() {
+            ToolCall::EditTask { task: 2, steps, start } => {
+                assert_eq!(steps, ["general", "coder#2"]);
+                assert_eq!(start.as_deref(), Some("coder#2"));
+            }
+            other => panic!("expected edit_task, got {other:?}"),
+        }
+
+        let dir = temp_dir("edit");
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let main = main_chat(&project);
+        let mut board = board_for(&project);
+        board.handle(&ToolCall::CreateTasks { tasks: vec![task_spec("one")] }, &main);
+        let mut inner = Inner { board, main };
+        let (mut dirty, mut shutdown) = (false, false);
+        let (reply, replies) = mpsc::channel();
+        process_request(
+            &mut inner,
+            Request::Handle {
+                call: BoardCall::EditTask {
+                    task: 1,
+                    steps: vec!["general".into(), "reviewer".into()],
+                    start: Some("reviewer".into()),
+                },
+                context: MainContext::default(),
+            },
+            &mut dirty,
+            &mut shutdown,
+            reply,
+        );
+        match replies.recv().unwrap() {
+            ReplyKind::Result { result } => {
+                let result = result.unwrap();
+                assert!(result.contains("queued at step 1 (reviewer)"), "{result}");
+            }
+            _ => panic!("expected a result"),
+        }
+        assert!(dirty);
+        let task = inner.board.task(1).unwrap();
+        assert_eq!(
+            task.steps.iter().map(|step| step.worker.as_str()).collect::<Vec<_>>(),
+            ["general", "reviewer"]
+        );
+        assert_eq!(task.current, 1);
+        // The snapshot mirrors the edit back to the TUI.
+        let state = inner.board.to_state();
+        assert_eq!(state.tasks[0].current, 1);
+        assert_eq!(state.tasks[0].steps[1].worker, "reviewer");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
