@@ -63,6 +63,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `Alt+G` / `Ctrl+Enter` / `Ctrl+End` / clicking the Jump to bottom pill | Jump to the bottom of the transcript (`Ctrl+Enter` needs a terminal with extended key support: kitty keyboard protocol or xterm modifyOtherKeys; `Alt+G` and clicking always work) |
 | `Ctrl+Home` | Jump to the top of the transcript |
 | `Delete` | Delete the character after the input cursor |
+| `Ctrl+W` / `Alt+Backspace` / `Ctrl+Backspace` | Delete the word before the input cursor, stopping at a newline (`Ctrl+Backspace` needs a terminal with extended key support: kitty keyboard protocol or xterm modifyOtherKeys) |
 | `Alt+Enter` (or `Enter` while dani is working) | Queue the message; it is sent when the current turn ends, or right away if dani is idle |
 | `Ctrl+O` | Switch provider |
 | `PageUp` / `PageDown` | Scroll the transcript by a page |

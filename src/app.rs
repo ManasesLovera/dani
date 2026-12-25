@@ -895,6 +895,14 @@ impl App {
         }
     }
 
+    /// Deletes the word before the cursor in the chat input.
+    fn delete_word(&mut self) {
+        self.keep_cursor_after_shell_marker();
+        self.input.delete_word_backward();
+        self.keep_cursor_after_shell_marker();
+        self.slash_selected = 0;
+    }
+
     pub fn cursor_visible(&self) -> bool {
         let idle = self.tick.saturating_sub(self.last_key_tick);
         idle < 5 || (self.tick / 5) % 2 == 0
@@ -1390,6 +1398,9 @@ impl App {
                     self.input.insert_char('\n');
                 }
                 KeyCode::Enter => self.submit(),
+                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.delete_word();
+                }
                 KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::ALT) => {
                     self.scroll_up(3)
                 }
@@ -1432,6 +1443,13 @@ impl App {
                     self.keep_cursor_after_shell_marker();
                     self.input.delete();
                     self.slash_selected = 0;
+                }
+                KeyCode::Backspace
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.delete_word();
                 }
                 KeyCode::Backspace => {
                     self.keep_cursor_after_shell_marker();
@@ -1695,11 +1713,21 @@ impl App {
                 settings.input.clear();
                 settings.edited();
             }
+            KeyCode::Char('w') if control => {
+                settings.input.delete_word_backward();
+                settings.edited();
+            }
             KeyCode::Char(c)
                 if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && !c.is_whitespace() =>
             {
                 settings.input.insert_char(c);
+                settings.edited();
+            }
+            KeyCode::Backspace
+                if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                settings.input.delete_word_backward();
                 settings.edited();
             }
             KeyCode::Backspace => {
@@ -2725,6 +2753,55 @@ mod input_cursor_tests {
     }
 
     #[test]
+    fn ctrl_w_alt_backspace_and_ctrl_backspace_delete_the_word_before_the_cursor() {
+        let mut app = chat();
+        app.input = "one two three".into();
+        app.slash_selected = 2;
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.input, "one two ");
+        assert_eq!(app.input.cursor(), 8);
+        assert_eq!(app.slash_selected, 0);
+
+        app.slash_selected = 1;
+        press_with(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(app.input, "one ");
+        assert_eq!(app.input.cursor(), 4);
+        assert_eq!(app.slash_selected, 0);
+
+        app.slash_selected = 1;
+        press_with(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
+        assert_eq!(app.input, "");
+        assert_eq!(app.input.cursor(), 0);
+        assert_eq!(app.slash_selected, 0);
+
+        // Alt+W still scrolls the transcript and leaves the draft alone.
+        app.input = "keep me".into();
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::ALT);
+        assert_eq!(app.input, "keep me");
+        assert_eq!(app.input.cursor(), 7);
+    }
+
+    #[test]
+    fn word_delete_works_in_slash_commands_and_keeps_the_shell_marker() {
+        let mut app = chat();
+        app.input = "/model claude".into();
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.input, "/model ");
+        assert_eq!(app.input.cursor(), 7);
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.input, "");
+        assert_eq!(app.input.cursor(), 0);
+
+        app.input.set("!echo hello world");
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.input, "!echo hello ");
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.input, "!echo ");
+        assert!(app.shell_mode());
+        assert_eq!(app.input.cursor(), 6);
+    }
+
+    #[test]
     fn shift_enter_and_ctrl_j_insert_a_newline_at_the_cursor() {
         let mut app = chat();
         app.input = "ab".into();
@@ -3489,6 +3566,18 @@ mod settings_tests {
             config::load_openrouter_key(&path).as_deref(),
             Some("sk-or-v1-testnew000000wxyz")
         );
+    }
+
+    #[test]
+    fn ctrl_w_and_alt_backspace_delete_words_in_the_settings_key() {
+        let (mut app, _path) = app("word", "sk-or-v1-test");
+        press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(draft(&app), "");
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(draft(&app), "");
     }
 
     #[test]

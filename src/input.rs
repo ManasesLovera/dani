@@ -174,6 +174,15 @@ impl Parser {
                     continue;
                 }
 
+                // Alt+Backspace arrives as ESC followed by DEL or BS.
+                if matches!(self.buffer[1], 0x7f | 0x08) {
+                    if !emit_key(tx, KeyCode::Backspace, KeyModifiers::ALT) {
+                        return false;
+                    }
+                    self.buffer.drain(..2);
+                    continue;
+                }
+
                 // Alt+W / Alt+S (scroll), Alt+V (paste) and Alt+G (jump to
                 // bottom) arrive as ESC + letter.
                 if matches!(
@@ -555,6 +564,42 @@ mod tests {
         let alt_v = keys(b"\x1bv");
         assert_eq!(alt_v[0].code, KeyCode::Char('v'));
         assert!(alt_v[0].modifiers.contains(KeyModifiers::ALT));
+    }
+
+    #[test]
+    fn word_delete_keys_parse_distinctly() {
+        let ctrl_w = keys(&[0x17]);
+        assert_eq!(ctrl_w.len(), 1);
+        assert_eq!(ctrl_w[0].code, KeyCode::Char('w'));
+        assert_eq!(ctrl_w[0].modifiers, KeyModifiers::CONTROL);
+
+        let kitty_ctrl_w = keys(b"\x1b[119;5u");
+        assert_eq!(kitty_ctrl_w[0].code, KeyCode::Char('w'));
+        assert_eq!(kitty_ctrl_w[0].modifiers, KeyModifiers::CONTROL);
+
+        for sequence in [&b"\x1b\x7f"[..], &b"\x1b\x08"[..]] {
+            let alt_backspace = keys(sequence);
+            assert_eq!(alt_backspace.len(), 1, "{sequence:?}");
+            assert_eq!(alt_backspace[0].code, KeyCode::Backspace, "{sequence:?}");
+            assert_eq!(alt_backspace[0].modifiers, KeyModifiers::ALT, "{sequence:?}");
+        }
+
+        let kitty_alt_backspace = keys(b"\x1b[127;3u");
+        assert_eq!(kitty_alt_backspace[0].code, KeyCode::Backspace);
+        assert_eq!(kitty_alt_backspace[0].modifiers, KeyModifiers::ALT);
+
+        let ctrl_backspace = keys(b"\x1b[127;5u");
+        assert_eq!(ctrl_backspace[0].code, KeyCode::Backspace);
+        assert_eq!(ctrl_backspace[0].modifiers, KeyModifiers::CONTROL);
+
+        let modify_other = keys(b"\x1b[27;5;127~");
+        assert_eq!(modify_other[0].code, KeyCode::Backspace);
+        assert_eq!(modify_other[0].modifiers, KeyModifiers::CONTROL);
+
+        // A bare BS stays Ctrl+H for terminals configured with Backspace=^H.
+        let ctrl_h = keys(&[0x08]);
+        assert_eq!(ctrl_h[0].code, KeyCode::Char('h'));
+        assert_eq!(ctrl_h[0].modifiers, KeyModifiers::CONTROL);
     }
 
     #[test]

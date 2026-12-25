@@ -67,6 +67,41 @@ impl Input {
         true
     }
 
+    /// Deletes the word before the cursor, readline-style: skips trailing
+    /// whitespace and the word before it on the current line, never crossing
+    /// a newline. False when nothing is deleted.
+    pub fn delete_word_backward(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let (line_start, _) = self.line_bounds(self.cursor);
+        let mut start = self.cursor;
+        let mut chars = self.text[line_start..self.cursor]
+            .char_indices()
+            .rev()
+            .peekable();
+        while let Some(&(index, ch)) = chars.peek() {
+            if !ch.is_whitespace() {
+                break;
+            }
+            start = line_start + index;
+            chars.next();
+        }
+        while let Some(&(index, ch)) = chars.peek() {
+            if ch.is_whitespace() {
+                break;
+            }
+            start = line_start + index;
+            chars.next();
+        }
+        if start == self.cursor {
+            return false;
+        }
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        true
+    }
+
     /// Deletes the character after the cursor. False when already at the end.
     pub fn delete(&mut self) -> bool {
         if self.cursor >= self.text.len() {
@@ -262,6 +297,95 @@ mod tests {
         assert_eq!(input.cursor(), input.as_str().len());
         input.down();
         assert_eq!(input.cursor(), input.as_str().len());
+    }
+
+    #[test]
+    fn delete_word_removes_only_the_word_before_the_cursor() {
+        let mut input = Input::from("one two three");
+        assert!(input.delete_word_backward());
+        assert_eq!(input, "one two ");
+        assert_eq!(input.cursor(), 8);
+        assert!(input.delete_word_backward());
+        assert_eq!(input, "one ");
+        assert_eq!(input.cursor(), 4);
+        assert!(input.delete_word_backward());
+        assert_eq!(input, "");
+        assert_eq!(input.cursor(), 0);
+        assert!(!input.delete_word_backward());
+        assert_eq!(input, "");
+    }
+
+    #[test]
+    fn delete_word_skips_trailing_spaces() {
+        let mut input = Input::from("one two   ");
+        assert!(input.delete_word_backward());
+        assert_eq!(input, "one ");
+        assert_eq!(input.cursor(), 4);
+
+        let mut spaces = Input::from("   ");
+        assert!(spaces.delete_word_backward());
+        assert_eq!(spaces, "");
+        assert_eq!(spaces.cursor(), 0);
+    }
+
+    #[test]
+    fn delete_word_in_the_middle_keeps_the_text_after_the_cursor() {
+        let mut input = Input::from("alpha beta gamma");
+        for _ in 0..5 {
+            input.left();
+        }
+        assert!(input.delete_word_backward());
+        assert_eq!(input, "alpha gamma");
+        assert_eq!(input.cursor(), 6);
+
+        // A cursor inside a word deletes the part before it.
+        let mut partial = Input::from("alpha beta");
+        for _ in 0..2 {
+            partial.left();
+        }
+        assert!(partial.delete_word_backward());
+        assert_eq!(partial, "alpha ta");
+        assert_eq!(partial.cursor(), 6);
+    }
+
+    #[test]
+    fn delete_word_never_crosses_a_newline() {
+        let mut input = Input::from("alpha\nbeta");
+        assert!(input.delete_word_backward());
+        assert_eq!(input, "alpha\n");
+        assert_eq!(input.cursor(), 6);
+        // Right after the newline there is no word on the line to delete.
+        assert!(!input.delete_word_backward());
+        assert_eq!(input, "alpha\n");
+
+        let mut first_line = Input::from("alpha \nbeta");
+        for _ in 0..5 {
+            first_line.left();
+        }
+        assert!(first_line.delete_word_backward());
+        assert_eq!(first_line, "\nbeta");
+        assert_eq!(first_line.cursor(), 0);
+    }
+
+    #[test]
+    fn delete_word_handles_unicode() {
+        let mut input = Input::from("héllo wörld");
+        assert!(input.delete_word_backward());
+        assert_eq!(input, "héllo ");
+        assert_eq!(input.cursor(), "héllo ".len());
+
+        let mut emoji = Input::from("hi 👋🎉");
+        assert!(emoji.delete_word_backward());
+        assert_eq!(emoji, "hi ");
+        assert_eq!(emoji.cursor(), 3);
+
+        let mut nbsp = Input::from("one\u{a0}two");
+        assert!(nbsp.delete_word_backward());
+        assert_eq!(nbsp, "one\u{a0}");
+        assert_eq!(nbsp.cursor(), "one\u{a0}".len());
+        assert!(nbsp.delete_word_backward());
+        assert_eq!(nbsp, "");
+        assert_eq!(nbsp.cursor(), 0);
     }
 
     #[test]

@@ -147,6 +147,18 @@ impl App {
             KeyCode::Right => popup.field().right(),
             KeyCode::Home => popup.field().home(),
             KeyCode::End => popup.field().end(),
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if popup.field().delete_word_backward() {
+                    popup.edited();
+                }
+            }
+            KeyCode::Backspace
+                if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if popup.field().delete_word_backward() {
+                    popup.edited();
+                }
+            }
             KeyCode::Backspace => {
                 if popup.field().backspace() {
                     popup.edited();
