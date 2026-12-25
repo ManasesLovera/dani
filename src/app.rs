@@ -912,9 +912,12 @@ impl App {
         let at = (mouse.x, mouse.y);
         match mouse.kind {
             MouseKind::Down => {
-                if let Some(settings) = &self.settings
+                if self.open_question().is_none()
+                    && self.approval().is_none()
+                    && let Some(settings) = &self.settings
                     && settings.save_area.get().contains(at.into())
                 {
+                    self.selection = None;
                     self.save_settings();
                     return;
                 }
@@ -3368,6 +3371,79 @@ mod settings_tests {
         assert!(app.settings.is_some());
         assert_eq!(draft(&app), "sk-or-v1-testnew000000wxyz");
         assert_eq!(config::load_openrouter_key(&path).as_deref(), Some("sk-or-v1-testold"));
+    }
+
+    #[test]
+    fn clicking_save_clears_a_selection_in_the_popup() {
+        for provider in ProviderId::ALL {
+            let (mut app, _) = app(&format!("select-{}", provider.slug()), "sk-or-v1-testold");
+            app.provider = provider;
+            app.handle_input(InputEvent::Paste("sk-or-v1-testnew000000wxyz".into()));
+            render(&mut app);
+            let save = app.settings.as_ref().unwrap().save_area.get();
+            app.handle_input(InputEvent::Mouse(MouseInput {
+                kind: MouseKind::Down,
+                x: save.x,
+                y: save.y.saturating_sub(3),
+            }));
+            assert!(app.selection.is_some(), "{provider:?}");
+            click(&mut app, save.x, save.y);
+            assert!(app.selection.is_none(), "{provider:?}");
+            assert!(app.settings.is_none(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_settings_save_button_does_not_save_behind_question_or_approval() {
+        for provider in ProviderId::ALL {
+            for behind_question in [false, true] {
+                let name = format!("hidden-{}-{behind_question}", provider.slug());
+                let (mut app, path) = app(&name, "sk-or-v1-testold");
+                app.provider = provider;
+                app.handle_input(InputEvent::Paste("sk-or-v1-testnew000000wxyz".into()));
+                render(&mut app);
+                let save = app.settings.as_ref().unwrap().save_area.get();
+                assert!(save.width > 0, "{provider:?}");
+
+                if behind_question {
+                    app.chat.question = Some(question::Prompt::new(vec![question::Question {
+                        header: "Q".into(),
+                        text: "Which?".into(),
+                        multi: false,
+                        options: vec![question::Choice {
+                            label: "A".into(),
+                            description: String::new(),
+                        }],
+                    }]));
+                } else {
+                    app.chat.pending_tool =
+                        Some(tools::ToolCall::Bash { command: "echo hi".into() });
+                }
+                render(&mut app);
+                assert_eq!(
+                    app.settings.as_ref().unwrap().save_area.get(),
+                    Rect::default(),
+                    "{provider:?}"
+                );
+                click(&mut app, save.x, save.y);
+                assert!(app.settings.is_some(), "{provider:?}");
+                assert_eq!(
+                    config::load_openrouter_key(&path).as_deref(),
+                    Some("sk-or-v1-testold"),
+                    "{provider:?}"
+                );
+
+                // A stale area from before the next draw is ignored too.
+                app.settings.as_ref().unwrap().save_area.set(save);
+                click(&mut app, save.x, save.y);
+                assert!(app.settings.is_some(), "{provider:?}");
+                assert_eq!(
+                    config::load_openrouter_key(&path).as_deref(),
+                    Some("sk-or-v1-testold"),
+                    "{provider:?}"
+                );
+            }
+        }
     }
 
     #[test]

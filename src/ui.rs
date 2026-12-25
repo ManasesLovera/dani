@@ -46,6 +46,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     app.screen_area = frame.area();
     app.overlay.set(Rect::default());
+    if let Some(settings) = &app.settings {
+        settings.save_area.set(Rect::default());
+    }
 
     match app.screen {
         Screen::Splash => draw_splash(frame, app, theme),
@@ -2203,7 +2206,7 @@ fn draw_antigravity_picker(frame: &mut Frame, app: &App, picker: &Picker, theme:
 fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme) {
     let screen = frame.area();
     let width = screen.width.min(72);
-    let height = screen.height.min(12);
+    let height = screen.height.min(15);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
@@ -2837,6 +2840,27 @@ mod layout_tests {
             assert!(rows.contains(&"•".repeat(18)), "{rows}");
             assert!(rows.contains("[ Save ]"), "{rows}");
             assert!(!rows.contains("secret") && !rows.contains("draft"), "{rows}");
+        }
+    }
+
+    #[test]
+    fn settings_popup_keeps_wrapped_file_and_result_visible() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            let mut settings = Settings::new(
+                Some(std::path::PathBuf::from(
+                    "/home/someone/very/long/path/to/config/credentials.toml",
+                )),
+                None,
+            );
+            settings.input = "sk-or-v1-testdraft".into();
+            settings.result =
+                Some("Could not save the OpenRouter key: invalid TOML file".to_string());
+            app.settings = Some(settings);
+            let rows = screen(&mut app).join("\n");
+            assert!(rows.contains("[ Save ]"), "{provider:?}: {rows}");
+            assert!(rows.contains("Could not save"), "{provider:?}: {rows}");
+            assert!(rows.contains("invalid TOML"), "{provider:?}: {rows}");
         }
     }
 
