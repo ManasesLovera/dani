@@ -499,31 +499,51 @@ fn verdict(report: &str) -> Option<bool> {
 }
 
 /// Matches each new step to the old one it can reuse, never using an old
-/// step twice: an exact worker first (same number and, when named, the same
-/// model), then the same agent definition.
+/// step twice: an exact worker first (the same number and model: a named
+/// model against the old step's current or origin model, or a plain worker
+/// against an old step whose name carries no model), then the same worker
+/// key, then the same agent definition. Stronger matches across the whole
+/// list come first, so a plain entry cannot take a model-specific step's
+/// place before that step's own entry is matched.
 fn plan_matches(old: &[Step], fresh: &[Step], explicit: &[bool]) -> Vec<Option<usize>> {
     let mut used = vec![false; old.len()];
-    let mut mapping = Vec::with_capacity(fresh.len());
-    for (at, new) in fresh.iter().enumerate() {
-        let wanted = explicit[at]
-            .then_some(new.def.model)
-            .flatten()
-            .map(|model| (model.provider, model.id));
-        let exact = (0..old.len()).find(|&index| {
-            !used[index]
-                && worker_key(&old[index].worker) == worker_key(&new.worker)
-                && wanted.is_none_or(|wanted| {
-                    old[index].current_model() == Some(wanted)
-                        || old[index].origin.map(|model| (model.provider, model.id)) == Some(wanted)
-                })
-        });
-        let found = exact.or_else(|| {
-            (0..old.len()).find(|&index| !used[index] && old[index].def.name == new.def.name)
-        });
-        if let Some(index) = found {
-            used[index] = true;
+    let mut mapping = vec![None; fresh.len()];
+    for pass in 0..3 {
+        for (at, new) in fresh.iter().enumerate() {
+            if mapping[at].is_some() {
+                continue;
+            }
+            let wanted = explicit[at]
+                .then_some(new.def.model)
+                .flatten()
+                .map(|model| (model.provider, model.id));
+            let found = (0..old.len()).find(|&index| {
+                if used[index] {
+                    return false;
+                }
+                match pass {
+                    0 => {
+                        if worker_key(&old[index].worker) != worker_key(&new.worker) {
+                            return false;
+                        }
+                        match wanted {
+                            Some(wanted) => {
+                                old[index].current_model() == Some(wanted)
+                                    || old[index].origin.map(|model| (model.provider, model.id))
+                                        == Some(wanted)
+                            }
+                            None => parse_worker(&old[index].worker).1.is_none(),
+                        }
+                    }
+                    1 => worker_key(&old[index].worker) == worker_key(&new.worker),
+                    _ => old[index].def.name == new.def.name,
+                }
+            });
+            if let Some(index) = found {
+                used[index] = true;
+                mapping[at] = Some(index);
+            }
         }
-        mapping.push(found);
     }
     mapping
 }
@@ -4317,6 +4337,43 @@ pub mod tests {
 
         run_until(&mut app, settled);
         assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+    }
+
+    #[test]
+    fn edit_task_matches_a_plain_step_before_a_model_specific_one() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["general@opencode/deepseek-v4.1-flash", "general"], None)]);
+        run_until(&mut app, settled);
+        {
+            let task = &mut app.board.tasks[0];
+            task.state = State::Done;
+            task.steps[0].report = Some("deep".into());
+            task.steps[1].report = Some("claude".into());
+        }
+        let result = edit(&mut app, 1, &["general", "general@opencode/deepseek-v4.1-flash"], None);
+        assert!(
+            result.contains("Steps: reordered general (1 → 0), general@deepseek-v4.1-flash (0 → 1)."),
+            "{result}"
+        );
+        let task = &app.board.tasks[0];
+        assert_eq!(task.steps[0].worker, "general");
+        assert_eq!(task.steps[0].model().unwrap().id, "claude-sonnet-5-6");
+        assert_eq!(task.steps[0].report.as_deref(), Some("claude"));
+        assert_eq!(task.steps[1].worker, "general@deepseek-v4.1-flash");
+        assert_eq!(task.steps[1].model().unwrap().id, "deepseek-v4.1-flash");
+        assert_eq!(task.steps[1].report.as_deref(), Some("deep"));
+
+        // Dropping the model-specific step keeps the plain one, not the reverse.
+        app.board.tasks[0].state = State::Done;
+        let result = edit(&mut app, 1, &["general"], None);
+        assert!(result.contains("Steps: removed general@deepseek-v4.1-flash; kept general."), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!(task.steps.len(), 1);
+        assert_eq!(task.steps[0].worker, "general");
+        assert_eq!(task.steps[0].model().unwrap().id, "claude-sonnet-5-6");
+        assert_eq!(task.steps[0].report.as_deref(), Some("claude"));
     }
 
     #[test]
