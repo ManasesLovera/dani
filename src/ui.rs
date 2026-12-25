@@ -345,7 +345,8 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chat_width = sidebar::chat_width(app, width);
     let spinner = claude_view::spinner_lines(app, theme);
     let queued = queue_lines(app, theme, chat_width);
-    let attached = attachment_lines(app, theme, width);
+    let mic_inset = if mic_width(app, width) > 0 { MIC_ICON_W } else { 0 };
+    let attached = attachment_lines(app, theme, width.saturating_sub(mic_inset));
     let [transcript, gap, spinner_rows, queue, top_rule, attach_row, input_row, rule, status, mode_row] =
         Layout::vertical([
             Constraint::Min(0),
@@ -370,7 +371,8 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(Paragraph::new(spinner), spinner_rows);
     frame.render_widget(Paragraph::new(queued), queue);
     sidebar::draw(frame, app, rows, theme);
-    frame.render_widget(Paragraph::new(attached), attach_row);
+    let attach_area = Rect { width: attach_row.width.saturating_sub(mic_inset), ..attach_row };
+    frame.render_widget(Paragraph::new(attached), attach_area);
 
     for area in [top_rule, rule] {
         frame.render_widget(
@@ -463,7 +465,11 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     .split(inner);
 
     if !attached.is_empty() {
-        frame.render_widget(Paragraph::new(attached), inner_chunks[1]);
+        let attach_area = Rect {
+            width: inner_chunks[1].width.saturating_sub(attach_inset),
+            ..inner_chunks[1]
+        };
+        frame.render_widget(Paragraph::new(attached), attach_area);
     }
 
     place_input(app, inner_chunks[2]);
@@ -602,7 +608,11 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     frame.render_widget(hint, hint_area);
 
     if !attached.is_empty() {
-        frame.render_widget(Paragraph::new(attached), attach_row);
+        let attach_area = Rect {
+            width: attach_row.width.saturating_sub(mic_inset),
+            ..attach_row
+        };
+        frame.render_widget(Paragraph::new(attached), attach_area);
     }
 
     frame.render_widget(
@@ -613,7 +623,11 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     );
 
     place_input(app, input_row);
-    app.prompt_top = attach_row.y;
+    app.prompt_top = if app.mic_area.is_empty() {
+        attach_row.y
+    } else {
+        attach_row.y.min(app.mic_area.y)
+    };
     draw_input(frame, app, theme, "\"Ask anything\"", app.input_area);
 
     frame.render_widget(Paragraph::new(antigravity_status(app, theme)), status_row);
@@ -1253,31 +1267,46 @@ fn attachment_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
     let max_width = width as usize;
 
     if !app.attachments.is_empty() {
-        let mut spans = vec![Span::raw("  ")];
-        let mut used = 2usize;
+        let mut spans = Vec::new();
+        let mut used = 0usize;
+        if max_width >= 2 {
+            spans.push(Span::raw("  "));
+            used = 2;
+        } else if max_width == 1 {
+            spans.push(Span::raw(" "));
+            used = 1;
+        }
+        let badge_style = || {
+            Style::default()
+                .fg(theme.accent2)
+                .bg(theme.panel)
+                .add_modifier(Modifier::BOLD)
+        };
 
         for (index, img) in app.attachments.iter().enumerate() {
             let badge = img.badge();
-            let sep = if index > 0 { 1 } else { 0 };
+            let sep = usize::from(index > 0);
             let needed = sep + badge.chars().count();
-            if index > 0 && used + needed > max_width {
-                let remaining = app.attachments.len() - index;
-                spans.push(Span::styled(
-                    format!(" +{remaining} more"),
-                    Style::default().fg(theme.muted),
-                ));
+            if used + needed > max_width {
+                let room = max_width.saturating_sub(used);
+                if index > 0 {
+                    if room > 0 {
+                        let more = format!(" +{} more", app.attachments.len() - index);
+                        let text = clip(&more, room);
+                        used += text.chars().count();
+                        spans.push(Span::styled(text, Style::default().fg(theme.muted)));
+                    }
+                } else if room > 0 {
+                    let text = clip(&badge, room);
+                    used += text.chars().count();
+                    spans.push(Span::styled(text, badge_style()));
+                }
                 break;
             }
             if index > 0 {
                 spans.push(Span::raw(" "));
             }
-            spans.push(Span::styled(
-                badge,
-                Style::default()
-                    .fg(theme.accent2)
-                    .bg(theme.panel)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            spans.push(Span::styled(badge, badge_style()));
             used += needed;
         }
 
@@ -1294,10 +1323,12 @@ fn attachment_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
         // Skip the redundant "Attached ..." toast when the chip strip is already visible.
         if app.attachments.is_empty() || is_error {
             let color = if is_error { theme.warn } else { theme.muted };
-            lines.push(Line::from(Span::styled(
-                format!("  {}", clip(notice, max_width.saturating_sub(2))),
-                Style::default().fg(color),
-            )));
+            let text = if max_width >= 2 {
+                format!("  {}", clip(notice, max_width - 2))
+            } else {
+                clip(notice, max_width)
+            };
+            lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
         }
     }
 
@@ -1307,10 +1338,13 @@ fn attachment_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
 const TOOL_PREVIEW_LINES: usize = 3;
 
 fn clip(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if text.chars().count() <= max {
         return text.to_string();
     }
-    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    let mut clipped: String = text.chars().take(max - 1).collect();
     clipped.push('…');
     clipped
 }
@@ -1767,24 +1801,40 @@ const MIC_GAP_W: u16 = 1;
 const MIC_WIDTH: u16 = MIC_GAP_W + MIC_WAVE_W + MIC_ICON_W;
 
 fn mic_width(app: &App, width: u16) -> u16 {
-    if app.voice_ready && width >= MIC_WIDTH * 2 { MIC_WIDTH } else { 0 }
+    if app.voice_ready && app.screen_area.height >= MIC_ICON_H + 2 && width >= MIC_WIDTH * 2 {
+        MIC_WIDTH
+    } else {
+        0
+    }
+}
+
+/// The icon's cells, or None when its three rows do not fit around the input
+/// row inside the frame.
+fn mic_icon_area(app: &App, area: Rect, mic: u16) -> Option<Rect> {
+    if mic == 0 || area.height == 0 {
+        return None;
+    }
+    let screen = app.screen_area;
+    let x = area.right().checked_sub(MIC_ICON_W)?;
+    let y = area.y.checked_sub(1)?;
+    if x < screen.x
+        || x + MIC_ICON_W > screen.right()
+        || y < screen.y
+        || y + MIC_ICON_H > screen.bottom()
+    {
+        return None;
+    }
+    Some(Rect { x, y, width: MIC_ICON_W, height: MIC_ICON_H })
 }
 
 /// Splits the prompt's rows between the text and the mic. The clickable mic is
 /// only the icon's cells, not the animation beside it.
 fn place_input(app: &mut App, area: Rect) {
     let mic = mic_width(app, area.width);
-    app.input_area = Rect { width: area.width - mic, ..area };
-    app.mic_area = if mic > 0 && area.height > 0 {
-        Rect {
-            x: area.right() - MIC_ICON_W,
-            y: area.y.saturating_sub(1),
-            width: MIC_ICON_W,
-            height: MIC_ICON_H,
-        }
-    } else {
-        Rect::default()
-    };
+    let icon = mic_icon_area(app, area, mic);
+    let reserved = if icon.is_some() { mic } else { 0 };
+    app.input_area = Rect { width: area.width - reserved, ..area };
+    app.mic_area = icon.unwrap_or_default();
 }
 
 #[derive(Clone, Copy)]
@@ -3633,6 +3683,145 @@ mod layout_tests {
                     cursor.x >= area.x && cursor.x < area.right() && cursor.y >= area.y && cursor.y < area.bottom(),
                     "{provider:?} width {width}: {cursor:?} outside {area:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_slash_popup_leaves_the_mic_intact() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.voice_ready = true;
+            app.input = "/mod".into();
+            let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let mic = app.mic_area;
+            assert!(!mic.is_empty(), "{provider:?}");
+            let overlay = app.overlay.get();
+            assert!(!overlay.is_empty(), "{provider:?}: slash popup did not open");
+            assert!(
+                overlay.y + overlay.height <= mic.y || overlay.y >= mic.y + mic.height,
+                "{provider:?}: overlay {overlay:?} covers mic {mic:?}"
+            );
+            let buffer = terminal.backend().buffer();
+            for x in mic.x + 1..mic.right() - 1 {
+                assert_eq!(buffer[(x, mic.y)].symbol(), "▀", "{provider:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn notices_and_attachments_stay_clear_of_the_mic() {
+        let img = crate::images::load_from_path(std::path::Path::new("assets/logo-pixel.png"), 1)
+            .unwrap();
+        for provider in ProviderId::ALL {
+            for notice in [true, false] {
+                let mut app = chat(provider, "hi");
+                app.voice_ready = true;
+                app.input = String::new().into();
+                if notice {
+                    app.set_notice("install arecord (alsa-utils) or pw-record (pipewire)".into());
+                } else {
+                    let mut draft = img.clone();
+                    draft.id = 2;
+                    draft.label = "a-very-long-attachment-name-that-reaches-the-right-edge.png".into();
+                    app.attachments = vec![draft];
+                }
+                let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+                terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                let mic = app.mic_area;
+                assert!(!mic.is_empty(), "{provider:?} notice={notice}");
+                let buffer = terminal.backend().buffer();
+                let row = |dy: u16| -> String {
+                    (mic.x..mic.right()).map(|x| buffer[(x, mic.y + dy)].symbol()).collect()
+                };
+                assert_eq!(row(0), " ▀▀▀ ", "{provider:?} notice={notice}");
+                assert_eq!(row(1), "▀▀▀▀▀", "{provider:?} notice={notice}");
+                assert_eq!(row(2), "▄▀▀▀▄", "{provider:?} notice={notice}");
+                let shown: String = (0..20u16)
+                    .flat_map(|y| (0..40u16).map(move |x| (x, y)))
+                    .map(|(x, y)| buffer[(x, y)].symbol())
+                    .collect();
+                if notice {
+                    assert!(shown.contains("install arecord"), "{provider:?}: notice missing");
+                } else {
+                    assert!(shown.contains("[Image #2"), "{provider:?}: badge missing");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attachment_lines_fit_the_width() {
+        let img = crate::images::load_from_path(std::path::Path::new("assets/logo-pixel.png"), 1)
+            .unwrap();
+        let theme = theme::active(ProviderId::Claude, 0);
+        for with_attachments in [false, true] {
+            let mut app = chat(ProviderId::Claude, "hi");
+            app.input = String::new().into();
+            if with_attachments {
+                app.attachments = (1..=8)
+                    .map(|id| {
+                        let mut draft = img.clone();
+                        draft.id = id;
+                        draft.label = "a-very-long-label-for-width-testing.png".into();
+                        draft
+                    })
+                    .collect();
+            } else {
+                app.set_notice("install arecord (alsa-utils) or pw-record (pipewire)".into());
+            }
+            for width in 0..=60u16 {
+                for line in attachment_lines(&app, theme, width) {
+                    assert!(line.width() <= width as usize, "width {width}: {line:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_mic_hides_when_its_rows_do_not_fit_in_a_short_terminal() {
+        for provider in ProviderId::ALL {
+            for long in [false, true] {
+                for height in [1, 2, 3, 4, 5, 6, 12] {
+                    let mut app = chat(provider, "hi");
+                    app.voice_ready = true;
+                    if long {
+                        app.input = "x".repeat(200).into();
+                    }
+                    let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+                    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                    let mic = app.mic_area;
+                    let frame_width = app.screen_area.width
+                        - u16::from(provider == ProviderId::OpencodeGo);
+                    if mic.is_empty() {
+                        assert_eq!(
+                            app.input_area.width, frame_width,
+                            "{provider:?} h={height} long={long}"
+                        );
+                    } else {
+                        assert!(
+                            mic.x >= app.screen_area.x
+                                && mic.right() <= app.screen_area.right()
+                                && mic.y >= app.screen_area.y
+                                && mic.bottom() <= app.screen_area.bottom(),
+                            "{provider:?} h={height} long={long}: mic {mic:?} outside {:?}",
+                            app.screen_area
+                        );
+                        assert_eq!(
+                            app.input_area.width + MIC_WIDTH, frame_width,
+                            "{provider:?} h={height} long={long}"
+                        );
+                        let buffer = terminal.backend().buffer();
+                        for x in mic.x + 1..mic.right() - 1 {
+                            assert_eq!(
+                                buffer[(x, mic.y)].symbol(),
+                                "▀",
+                                "{provider:?} h={height} long={long}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
