@@ -26,6 +26,7 @@ mod tasks;
 mod theme;
 mod tools;
 mod ui;
+mod usage;
 mod viewer;
 mod voice;
 mod workspace;
@@ -310,6 +311,7 @@ fn run<B: Backend>(
         app.drag_scroll();
         app.poll_llm();
         app.poll_usage();
+        app.poll_usage_popup();
         app.poll_settings();
         app.poll_tool();
         app.poll_shell();

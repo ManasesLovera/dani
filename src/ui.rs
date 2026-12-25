@@ -22,6 +22,7 @@ use crate::sidebar;
 use crate::selection::{self, Region};
 use crate::theme::{self, Theme};
 use crate::tools::ToolCall;
+use crate::usage;
 
 /// Placeholders for glyphs that change with the spinner tick. They share the
 /// display width of the real glyph so cached line wrapping stays valid.
@@ -82,6 +83,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         && app.open_question().is_none()
     {
         draw_compact(frame, app, popup, theme);
+    } else if let Some(popup) = &app.usage {
+        usage::draw(frame, app, popup, theme);
     } else if let Some(theme_picker) = &app.theme_picker {
         draw_theme_picker(frame, app, theme_picker, theme);
     } else if let Some(picker) = &app.picker {
