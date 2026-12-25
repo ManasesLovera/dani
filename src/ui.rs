@@ -46,6 +46,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     app.screen_area = frame.area();
     app.overlay.set(Rect::default());
+    app.mic_area = Rect::default();
     if let Some(settings) = &app.settings {
         settings.save_area.set(Rect::default());
     }
@@ -371,11 +372,11 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     sidebar::draw(frame, app, rows, theme);
     frame.render_widget(Paragraph::new(attached), attach_row);
 
-    app.input_area = input_row;
+    place_input(app, input_row);
     app.prompt_top = top_rule.y;
     let fresh = !app.messages.iter().any(|message| message.role == Role::User);
     let placeholder = if fresh { "Try \"fix typecheck errors\"" } else { "" };
-    draw_input(frame, app, theme, placeholder, input_row);
+    draw_input(frame, app, theme, placeholder, app.input_area);
 
     for area in [top_rule, rule] {
         frame.render_widget(
@@ -463,9 +464,9 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         frame.render_widget(Paragraph::new(attached), inner_chunks[1]);
     }
 
-    app.input_area = inner_chunks[2];
+    place_input(app, inner_chunks[2]);
     app.prompt_top = panel.y;
-    draw_input(frame, app, theme, "\"fix typecheck errors\"", inner_chunks[2]);
+    draw_input(frame, app, theme, "\"fix typecheck errors\"", app.input_area);
 
     let shell_mode = app.shell_mode();
     let status_spans = if shell_mode {
@@ -596,9 +597,9 @@ fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
         frame.render_widget(Paragraph::new(attached), attach_row);
     }
 
-    app.input_area = input_row;
+    place_input(app, input_row);
     app.prompt_top = attach_row.y;
-    draw_input(frame, app, theme, "\"Ask anything\"", input_row);
+    draw_input(frame, app, theme, "\"Ask anything\"", app.input_area);
 
     frame.render_widget(
         Block::default()
@@ -1594,9 +1595,49 @@ fn wrap_input(input: &str, width: u16, prompt: usize) -> Vec<String> {
 
 fn input_height(app: &App, width: u16) -> u16 {
     let (content, _) = input_content(app);
+    let width = width - mic_width(app, width);
     wrap_input(content, width, prompt_width(app))
         .len()
         .clamp(1, MAX_INPUT_LINES) as u16
+}
+
+/// Columns at the right of the prompt kept for the mic: a gap, three cells of
+/// animation and the two-cell icon.
+const MIC_WIDTH: u16 = 6;
+
+fn mic_width(app: &App, width: u16) -> u16 {
+    if app.voice_ready && width >= MIC_WIDTH * 3 { MIC_WIDTH } else { 0 }
+}
+
+/// Splits the prompt's rows between the text and the mic.
+fn place_input(app: &mut App, area: Rect) {
+    let mic = mic_width(app, area.width);
+    app.input_area = Rect { width: area.width - mic, ..area };
+    app.mic_area = Rect {
+        x: area.right() - mic,
+        width: mic,
+        height: area.height.min(1),
+        ..area
+    };
+}
+
+/// The mic, with moving bars while listening and a countdown before a send.
+fn draw_mic(frame: &mut Frame, app: &App, theme: Theme) {
+    const BARS: [&str; 4] = ["▁▃▅", "▃▅▇", "▅▇▃", "▇▃▁"];
+    let (wave, color) = match &app.voice {
+        None => ("   ".to_string(), theme.muted),
+        Some(voice) if !voice.listening() => (" ⋯ ".to_string(), theme.muted),
+        Some(voice) => match voice.sending_in() {
+            Some(seconds) => (format!("⏎{seconds}s"), theme.warn),
+            None => (BARS[(app.tick / 3 % 4) as usize].to_string(), theme.accent),
+        },
+    };
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(wave, Style::default().fg(color)),
+        Span::raw("🎤"),
+    ]);
+    frame.render_widget(Paragraph::new(line), app.mic_area);
 }
 
 /// Draws the prompt and places the terminal cursor where typing continues.
@@ -1609,6 +1650,9 @@ fn draw_input(
 ) {
     let (lines, (cursor_x, cursor_y)) = input_lines(app, theme, placeholder, area.width);
     frame.render_widget(Paragraph::new(lines), area);
+    if !app.mic_area.is_empty() {
+        draw_mic(frame, app, theme);
+    }
     if app.cursor_visible() && area.width > 0 && area.height > 0 {
         frame.set_cursor_position((
             (area.x + cursor_x).min(area.right() - 1),
@@ -3186,6 +3230,46 @@ mod layout_tests {
                 (area.x + 2, area.y + 1).into(),
                 "{provider:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_mic_sits_right_of_the_text_in_every_layout() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            assert!(!screen(&mut app).concat().contains('🎤'), "no key, no mic");
+            let full = app.input_area;
+
+            app.voice_ready = true;
+            app.input = "x".repeat(200).into();
+            let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let (text, mic) = (app.input_area, app.mic_area);
+            assert_eq!((mic.y, mic.x), (text.y, text.right()), "{provider:?}");
+            assert_eq!(text.width + mic.width, full.width, "{provider:?}");
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(mic.right() - 2, mic.y)].symbol(), "🎤", "{provider:?}");
+            // Every typed character is still on screen, none under the mic.
+            let typed = |area: Rect| {
+                area.positions().filter(|&at| buffer[at].symbol() == "x").count()
+            };
+            assert_eq!(typed(text), 200, "{provider:?}");
+            assert_eq!(typed(mic), 0, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_the_mic_stops_listening_and_it_animates_meanwhile() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.voice_ready = true;
+            app.voice = Some(crate::voice::Voice::idle());
+            let first = screen(&mut app).concat();
+            app.tick += 3;
+            assert_ne!(first, screen(&mut app).concat(), "{provider:?}");
+            let at = app.mic_area;
+            mouse(&mut app, MouseKind::Down, at.right() - 1, at.y);
+            assert!(!app.voice.as_ref().is_some_and(crate::voice::Voice::listening), "{provider:?}");
         }
     }
 

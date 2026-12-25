@@ -25,6 +25,7 @@ mod theme;
 mod tools;
 mod ui;
 mod viewer;
+mod voice;
 mod workspace;
 
 use std::io::{self, Write, stdout};
@@ -141,6 +142,7 @@ fn main() -> io::Result<()> {
 
     // Here rather than in `App::new`, which tests also run.
     config::ensure_credentials_file();
+    app.voice_ready = auth::openrouter_key().is_some();
     app.load_agents();
     app.attach_sessions();
 
@@ -267,7 +269,7 @@ fn run<B: Backend>(
                 .map_err(|err| io::Error::other(err.to_string()))?;
         }
 
-        let timeout = event_timeout(app.busy() || app.board.active() > 0);
+        let timeout = event_timeout(app.busy() || app.board.active() > 0 || app.voice.is_some());
 
         let mut closed = false;
         match next_event(events, timeout) {
@@ -309,6 +311,7 @@ fn run<B: Backend>(
         app.poll_settings();
         app.poll_tool();
         app.poll_shell();
+        app.poll_voice();
         app.poll_queue();
         app.poll_tasks();
         app.autosave();

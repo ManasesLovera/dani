@@ -109,8 +109,7 @@ pub enum KeySource {
 }
 
 /// The OpenRouter key: `OPENROUTER_API_KEY`, else the credentials file.
-/// OpenRouter is not a chat provider; live transcripts will use this.
-#[allow(dead_code)]
+/// OpenRouter is not a chat provider; voice input uses this.
 pub fn openrouter_key() -> Option<String> {
     let path = config::credentials_path();
     resolve_openrouter_key(openrouter_env_key(), path.as_deref()).map(|(key, _)| key)

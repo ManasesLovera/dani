@@ -75,7 +75,7 @@ impl App {
     }
 
     /// The task and step on display.
-    fn displayed(&self) -> Option<(&Task, usize)> {
+    pub(crate) fn displayed(&self) -> Option<(&Task, usize)> {
         let task = self.board.task(self.sidebar.open?)?;
         Some((task, self.sidebar.step.unwrap_or(task.current).min(task.steps.len() - 1)))
     }
