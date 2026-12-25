@@ -1058,7 +1058,9 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
         // unchanged line prefix are reused without hashing every line again.
         let counts = {
             let previous = app.transcript_cache.borrow();
-            let old = previous.as_ref();
+            // Row counts depend on the width as well as the line, and a line
+            // that compares equal still wraps differently at another width.
+            let old = previous.as_ref().filter(|old| old.key.width == area.width);
             let shared = old.map_or(0, |old| {
                 old.lines.iter().zip(&lines).take_while(|(a, b)| a == b).count()
             });
@@ -3637,6 +3639,45 @@ mod layout_tests {
             assert_eq!(cache.lines, lines, "{provider:?}");
             assert_eq!(cache.counts, counts, "{provider:?}");
             assert_eq!(cache.rows, rows, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn row_counts_are_recounted_when_the_transcript_width_changes() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "one line\n\nbottom marker line");
+            app.path = "/home/mlovera/very/long/project/path/that/wraps/in/narrow/terminals/dani".into();
+            let render = |app: &mut App, width: u16, height: u16| {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw(frame, app)).unwrap();
+            };
+            let cache_state = |app: &App| {
+                let cache = app.transcript_cache.borrow();
+                let cache = cache.as_ref().unwrap();
+                (cache.counts.clone(), cache.rows)
+            };
+
+            // Warm at a wide width, then narrow the terminal: header lines
+            // compare equal but wrap differently, so their counts must be
+            // recomputed.
+            render(&mut app, 100, 12);
+            let wide = cache_state(&app);
+            render(&mut app, 36, 12);
+            let narrow = cache_state(&app);
+            assert_ne!(wide, narrow, "{provider:?}");
+            app.transcript_cache.replace(None);
+            app.line_rows.borrow_mut().clear();
+            render(&mut app, 36, 12);
+            assert_eq!(narrow, cache_state(&app), "{provider:?}");
+
+            // And back to wide.
+            render(&mut app, 100, 12);
+            let wide_again = cache_state(&app);
+            app.transcript_cache.replace(None);
+            app.line_rows.borrow_mut().clear();
+            render(&mut app, 100, 12);
+            assert_eq!(wide_again, cache_state(&app), "{provider:?}");
+            assert_eq!(wide, wide_again, "{provider:?}");
         }
     }
 
