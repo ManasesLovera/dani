@@ -45,7 +45,8 @@ enum CallState<'a> {
 
 /// The working indicator that sits above the input; empty while idle.
 pub fn spinner_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
-    if !app.busy() {
+    // Compaction has its own line in the transcript.
+    if !app.busy() || app.compacting.is_some() {
         return Vec::new();
     }
     const FRAMES: [&str; 10] = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];

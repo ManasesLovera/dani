@@ -1,9 +1,12 @@
 //! The task board: which agent works on what. dani moves tasks from step to
 //! step itself, so hand-offs are immediate and need no model.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +17,9 @@ use crate::agents::{AgentDef, AgentRole};
 use crate::app::{ChatMessage, ClaudeSession, Role, timestamp};
 use crate::auth;
 use crate::catalog::{self, ModelInfo, ProviderId};
+use crate::config::TaskSettings;
 use crate::conversation::Conversation;
+use crate::process;
 use crate::question::Prompt;
 use crate::tools::{self, TaskSpec, ToolCall};
 use crate::workspace::{self, Changes, Workspace};
@@ -34,6 +39,9 @@ const FALLBACK_MODELS: [(ProviderId, &str); 2] = [
 /// How many times a transient provider error is retried before switching.
 const MAX_RETRIES: u8 = 2;
 const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// How often ended tasks with a PR are rechecked for an automatic cleanup.
+const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A model a step has failed on, with the reason for the notice/error.
 #[derive(Debug, Clone)]
@@ -108,6 +116,8 @@ pub struct Task {
     /// What to tell the agent when the current step starts again.
     outbox: Option<String>,
     asked_verdict: bool,
+    /// True once a reviewer approved it and no later reviewer rejected it.
+    review_approved: bool,
     started: Option<Instant>,
     ended: Option<Instant>,
 }
@@ -315,6 +325,20 @@ impl Task {
 
     pub fn cost_usd(&self) -> f64 {
         self.steps.iter().flat_map(|step| &step.chat).map(|chat| chat.session_cost_usd).sum()
+    }
+
+    /// Puts a (new or remade) worktree in place and points every existing
+    /// step chat at it, so a resumed task never runs in a removed folder.
+    fn adopt_workspace(&mut self, space: Workspace) {
+        let cwd = space.cwd.clone();
+        let path = crate::display_path(&cwd);
+        self.workspace = Some(space);
+        for step in &mut self.steps {
+            if let Some(chat) = &mut step.chat {
+                chat.cwd = cwd.clone();
+                chat.path = path.clone();
+            }
+        }
     }
 
     fn end(&mut self, state: State, note: String) {
@@ -648,6 +672,91 @@ fn resolve_start(steps: &[(&str, &str)], start: &str) -> Result<usize, String> {
         })
 }
 
+/// Runs the GitHub CLI in a folder. Tests replace it so that no network is
+/// needed and no real PR can be touched.
+pub type GhRunner = Arc<dyn Fn(&Path, &[&str]) -> Result<String, String> + Send + Sync>;
+
+fn run_gh(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new("gh");
+    command.current_dir(dir).args(args).env("GH_PROMPT_DISABLED", "1");
+    let done = process::output(&mut command, Duration::from_secs(120), &AtomicBool::new(false))
+        .map_err(|err| format!("could not run gh: {err}"))?;
+    let stdout = String::from_utf8_lossy(&done.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&done.stderr).trim().to_string();
+    if done.code == Some(0) {
+        Ok(stdout)
+    } else if !stderr.is_empty() {
+        Err(stderr)
+    } else if !stdout.is_empty() {
+        Err(stdout)
+    } else {
+        Err(format!(
+            "gh {} exited with {}",
+            args.first().copied().unwrap_or("command"),
+            done.code.map_or_else(|| "a signal".to_string(), |code| code.to_string())
+        ))
+    }
+}
+
+fn gh_state(output: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(state) = value.get("state").and_then(|state| state.as_str())
+    {
+        return Some(state.trim().to_uppercase());
+    }
+    let word = trimmed.trim_matches(|ch: char| !ch.is_ascii_alphanumeric()).to_uppercase();
+    (!word.is_empty() && !word.contains(' ')).then_some(word)
+}
+
+fn gh_merged(gh: &GhRunner, dir: &Path, pr: u32) -> Result<bool, String> {
+    let output = gh(dir, &["pr", "view", &pr.to_string(), "--json", "state"])?;
+    Ok(gh_state(&output).is_some_and(|state| state == "MERGED"))
+}
+
+enum MergeOutcome {
+    Merged,
+    AlreadyMerged,
+    Failed(String),
+}
+
+/// Merges the PR with a squash, or finds out why not. A PR merged in the
+/// meantime counts as merged rather than as an error.
+fn run_merge(gh: &GhRunner, dir: &Path, pr: u32) -> MergeOutcome {
+    match gh(dir, &["pr", "merge", &pr.to_string(), "--squash"]) {
+        Ok(_) => MergeOutcome::Merged,
+        Err(err) => {
+            let already = err.to_lowercase().contains("already merged");
+            if already || gh_merged(gh, dir, pr).unwrap_or(false) {
+                MergeOutcome::AlreadyMerged
+            } else {
+                MergeOutcome::Failed(err)
+            }
+        }
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(text.trim())
+}
+
+enum AutoJob {
+    Merge { task: usize, pr: u32, rx: Receiver<MergeOutcome> },
+    Check { task: usize, pr: u32, rx: Receiver<Result<bool, String>> },
+    Clean { task: usize, rx: Receiver<Result<String, String>> },
+}
+
+enum AutoDone {
+    Merge { task: usize, pr: u32, outcome: MergeOutcome },
+    Check { task: usize, pr: u32, state: Result<bool, String> },
+    Clean { task: usize, result: Result<String, String> },
+}
+
+/// Whether a task has stopped working and can be cleaned up.
+fn is_ended(task: &Task) -> bool {
+    !matches!(task.state, State::Queued | State::Running)
+}
+
 pub struct Board {
     pub tasks: Vec<Task>,
     pub defs: Vec<AgentDef>,
@@ -658,11 +767,71 @@ pub struct Board {
     pub home: PathBuf,
     /// Whether the user is signed in to a provider.
     pub ready: fn(ProviderId) -> bool,
+    /// Defaults saved in `/settings`.
+    pub settings: TaskSettings,
+    /// The GitHub CLI runner; tests replace it with a fake.
+    pub gh: GhRunner,
+    /// Finished tasks whose PRs have to be merged when no one is on the UI.
+    pending_merge: Vec<(usize, u32)>,
+    pending_check: Vec<(usize, u32)>,
+    /// Tasks whose PR is already known to be merged.
+    auto_merged: HashSet<usize>,
+    /// Tasks whose automatic cleanup could not remove the worktree.
+    cleanup_failed: HashSet<usize>,
+    /// Tasks whose merge check error was already reported.
+    check_reported: HashSet<usize>,
+    /// When ended tasks were last checked for a merged PR.
+    last_auto_check: Option<Instant>,
+    /// How often ended tasks are rechecked for a merged PR.
+    pub check_interval: Duration,
+    auto_jobs: Vec<AutoJob>,
 }
 
 impl Board {
     pub fn new(defs: Vec<AgentDef>, home: PathBuf) -> Self {
-        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, home, ready: |provider| auth::check(provider).is_ok() }
+        Self {
+            tasks: Vec::new(),
+            defs,
+            notices: Vec::new(),
+            next_id: 1,
+            home,
+            ready: |provider| auth::check(provider).is_ok(),
+            settings: TaskSettings::default(),
+            gh: Arc::new(run_gh),
+            pending_merge: Vec::new(),
+            pending_check: Vec::new(),
+            auto_merged: HashSet::new(),
+            cleanup_failed: HashSet::new(),
+            check_reported: HashSet::new(),
+            last_auto_check: None,
+            check_interval: AUTO_CHECK_INTERVAL,
+            auto_jobs: Vec::new(),
+        }
+    }
+
+    /// True while an automatic merge or worktree cleanup is still running.
+    pub fn jobs_pending(&self) -> bool {
+        !self.auto_jobs.is_empty()
+            || !self.pending_merge.is_empty()
+            || !self.pending_check.is_empty()
+    }
+
+    fn cleanup_in_progress(&self, id: usize) -> bool {
+        self.auto_jobs.iter().any(|job| matches!(job, AutoJob::Clean { task, .. } if *task == id))
+    }
+
+    /// Replaces the task settings, checking ended tasks at once when automatic
+    /// cleanup is switched on.
+    pub fn set_settings(&mut self, settings: TaskSettings) {
+        if !self.settings.auto_clean_worktree && settings.auto_clean_worktree {
+            self.last_auto_check = None;
+        }
+        self.settings = settings;
+    }
+
+    /// Runs the next periodic merge check as soon as the board is polled.
+    pub fn expedite_auto_checks(&mut self) {
+        self.last_auto_check = None;
     }
 
     pub fn task(&self, id: usize) -> Option<&Task> {
@@ -713,11 +882,13 @@ impl Board {
             format!("{} ({}{model})", def.name, def.description)
         }).collect();
         format!(
-            "Agents: {}. They use a default model for this chat's provider unless they name \
-             one, but any of them can run on any model of any provider, whichever this chat \
-             uses; choose one when the user asks for it, use set_task_model to switch a \
-             task's agent while it works, and edit_task to add, remove or reorder a task's \
-             agents. Models: {}.",
+            "Agents: {}. Use planner instead of general when a task has a planning step or \
+             needs research before implementation: it investigates the repo, docs and \
+             alternatives and writes a concrete implementation plan a coder can follow. They \
+             use a default model for this chat's provider unless they name one, but any of \
+             them can run on any model of any provider, whichever this chat uses; choose one \
+             when the user asks for it, use set_task_model to switch a task's agent while it \
+             works, and edit_task to add, remove or reorder a task's agents. Models: {}.",
             agents.join("; "),
             catalog::list(self.ready)
         )
@@ -780,7 +951,10 @@ impl Board {
             worker = worker_with_model(&worker, model);
         }
         if def.model.is_none() {
-            def.model = catalog::agent_default_model(main.provider)
+            def.model = self
+                .settings
+                .resolve_role_model(&def.name)
+                .or_else(|| catalog::agent_default_model(main.provider))
                 .or_else(|| catalog::find_model(main.provider, main.model));
         }
         let origin = def.model;
@@ -865,6 +1039,7 @@ impl Board {
                 urgent: false,
                 outbox: None,
                 asked_verdict: false,
+                review_approved: false,
                 started: None,
                 ended: None,
             });
@@ -915,6 +1090,11 @@ impl Board {
         interrupt: bool,
     ) -> Result<String, String> {
         let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
+        if is_ended(&self.tasks[index]) && self.cleanup_in_progress(id) {
+            return Err(format!(
+                "task {id} is having its worktree cleaned up; try again in a moment"
+            ));
+        }
         let task = &mut self.tasks[index];
         let live = matches!(task.state, State::Running | State::Queued);
         let named = match agent {
@@ -1257,9 +1437,13 @@ impl Board {
             return Err(format!("task {id} has already ended"));
         }
         task.stop();
+        let pr = self.settings.auto_clean_worktree.then_some(task.pr).flatten();
         let mut text = format!("Stopped task {id}.");
         if let Some(space) = &task.workspace {
             text.push_str(&format!(" Its work so far is in {}.", space.root.display()));
+        }
+        if let Some(pr) = pr {
+            self.pending_check.push((id, pr));
         }
         Ok(text + &self.waiting_on(id))
     }
@@ -1320,7 +1504,12 @@ impl Board {
                 other.id
             ));
         }
-        Ok(self.tasks.remove(index).workspace)
+        let workspace = self.tasks.remove(index).workspace;
+        // A background cleanup already owns the worktree removal.
+        if self.cleanup_in_progress(id) {
+            return Ok(None);
+        }
+        Ok(workspace)
     }
 
     pub fn stop_all(&mut self) {
@@ -1378,6 +1567,12 @@ impl Board {
 
     /// Moves every task along. Called on each turn of the event loop.
     pub fn poll(&mut self, main: &Conversation) {
+        self.poll_checked(main, true);
+    }
+
+    /// Like `poll`, with `watched` false when no interface is connected: the
+    /// periodic PR checks then wait for the next connection.
+    pub fn poll_checked(&mut self, main: &Conversation, watched: bool) {
         for index in 0..self.tasks.len() {
             if self.tasks[index].state == State::Running {
                 self.poll_task(index, main);
@@ -1386,6 +1581,259 @@ impl Board {
         while let Some(index) = self.next_to_start(main) {
             self.start(index, main);
         }
+        self.queue_periodic_checks(main, watched);
+        self.start_auto_jobs(main);
+        self.collect_auto_jobs(&main.cwd);
+    }
+
+    /// Queues PR state checks for ended tasks whose worktree is still there,
+    /// so a PR merged later still cleans up. Runs at most once per interval.
+    fn queue_periodic_checks(&mut self, main: &Conversation, watched: bool) {
+        if !watched || !self.settings.auto_clean_worktree {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_auto_check
+            && now.duration_since(last) < self.check_interval
+        {
+            return;
+        }
+        self.last_auto_check = Some(now);
+        let mut checks = Vec::new();
+        let mut clean = Vec::new();
+        for task in &self.tasks {
+            if !is_ended(task) {
+                continue;
+            }
+            let Some(pr) = task.pr else { continue };
+            let Some(space) = &task.workspace else { continue };
+            if !space.root.exists() {
+                continue;
+            }
+            let id = task.id;
+            if self.cleanup_failed.contains(&id) || self.cleanup_in_progress(id) {
+                continue;
+            }
+            if self.auto_merged.contains(&id) {
+                let busy = self.pending_check.iter().any(|(other, _)| *other == id)
+                    || self.pending_merge.iter().any(|(other, _)| *other == id);
+                if !busy {
+                    clean.push(id);
+                }
+                continue;
+            }
+            let busy = self.pending_check.iter().any(|(other, _)| *other == id)
+                || self.pending_merge.iter().any(|(other, _)| *other == id)
+                || self.auto_jobs.iter().any(|job| match job {
+                    AutoJob::Check { task, .. }
+                    | AutoJob::Merge { task, .. }
+                    | AutoJob::Clean { task, .. } => *task == id,
+                });
+            if !busy {
+                checks.push((id, pr));
+            }
+        }
+        self.pending_check.extend(checks);
+        for id in clean {
+            self.queue_cleanup(id, &main.cwd);
+        }
+    }
+
+    fn gh_dir(&self, task: &Task, main: &Conversation) -> PathBuf {
+        match &task.workspace {
+            Some(space) if space.cwd.exists() => space.cwd.clone(),
+            Some(space) if space.root.exists() => space.root.clone(),
+            _ => main.cwd.clone(),
+        }
+    }
+
+    /// Starts the background `gh` calls queued when a task finished.
+    fn start_auto_jobs(&mut self, main: &Conversation) {
+        for (id, pr) in std::mem::take(&mut self.pending_merge) {
+            if !self.settings.auto_squash_merge {
+                continue;
+            }
+            let Some(task) = self.task(id) else { continue };
+            if task.pr != Some(pr) {
+                continue;
+            }
+            let dir = self.gh_dir(task, main);
+            let gh = self.gh.clone();
+            let (tx, rx) = channel();
+            thread::spawn(move || {
+                let outcome = run_merge(&gh, &dir, pr);
+                let _ = tx.send(outcome);
+                crate::llm::wake();
+            });
+            self.auto_jobs.push(AutoJob::Merge { task: id, pr, rx });
+        }
+        for (id, pr) in std::mem::take(&mut self.pending_check) {
+            if !self.settings.auto_clean_worktree {
+                continue;
+            }
+            let Some(task) = self.task(id) else { continue };
+            if task.pr != Some(pr) || task.workspace.is_none() {
+                continue;
+            }
+            let dir = self.gh_dir(task, main);
+            let gh = self.gh.clone();
+            let (tx, rx) = channel();
+            thread::spawn(move || {
+                let state = gh_merged(&gh, &dir, pr);
+                let _ = tx.send(state);
+                crate::llm::wake();
+            });
+            self.auto_jobs.push(AutoJob::Check { task: id, pr, rx });
+        }
+    }
+
+    /// Collects finished `gh` calls and removes worktrees of merged PRs.
+    fn collect_auto_jobs(&mut self, repo: &Path) {
+        let mut done = Vec::new();
+        let mut running = Vec::new();
+        for job in std::mem::take(&mut self.auto_jobs) {
+            match job {
+                AutoJob::Merge { task, pr, rx } => match rx.try_recv() {
+                    Ok(outcome) => done.push(AutoDone::Merge { task, pr, outcome }),
+                    Err(TryRecvError::Empty) => {
+                        running.push(AutoJob::Merge { task, pr, rx });
+                    }
+                    Err(TryRecvError::Disconnected) => done.push(AutoDone::Merge {
+                        task,
+                        pr,
+                        outcome: MergeOutcome::Failed("the merge job stopped".to_string()),
+                    }),
+                },
+                AutoJob::Check { task, pr, rx } => match rx.try_recv() {
+                    Ok(state) => done.push(AutoDone::Check { task, pr, state }),
+                    Err(TryRecvError::Empty) => {
+                        running.push(AutoJob::Check { task, pr, rx });
+                    }
+                    Err(TryRecvError::Disconnected) => done.push(AutoDone::Check {
+                        task,
+                        pr,
+                        state: Err("the check job stopped".to_string()),
+                    }),
+                },
+                AutoJob::Clean { task, rx } => match rx.try_recv() {
+                    Ok(result) => done.push(AutoDone::Clean { task, result }),
+                    Err(TryRecvError::Empty) => running.push(AutoJob::Clean { task, rx }),
+                    Err(TryRecvError::Disconnected) => {}
+                },
+            }
+        }
+        self.auto_jobs = running;
+
+        for item in done {
+            match item {
+                AutoDone::Merge { task, pr, outcome } => {
+                    let Some(title) = self.task(task).map(|task| task.title.clone()) else {
+                        continue;
+                    };
+                    let merged = match outcome {
+                        MergeOutcome::Merged => {
+                            self.notices.push(format!(
+                                "Task {task} \"{title}\": PR #{pr} merged with squash."
+                            ));
+                            true
+                        }
+                        MergeOutcome::AlreadyMerged => {
+                            self.notices.push(format!(
+                                "Task {task} \"{title}\": PR #{pr} was already merged."
+                            ));
+                            true
+                        }
+                        MergeOutcome::Failed(err) => {
+                            self.notices.push(format!(
+                                "Task {task} \"{title}\": could not squash-merge PR #{pr}: {}",
+                                first_line(&err)
+                            ));
+                            false
+                        }
+                    };
+                    if merged {
+                        self.auto_merged.insert(task);
+                        // Never pull the worktree out from under a resumed task.
+                        if self.task(task).is_some_and(is_ended) {
+                            self.queue_cleanup(task, repo);
+                        }
+                    }
+                }
+                AutoDone::Check { task, pr, state } => {
+                    let Some(ended) = self.task(task).map(is_ended) else {
+                        continue;
+                    };
+                    let Some(title) = self.task(task).map(|task| task.title.clone()) else {
+                        continue;
+                    };
+                    match state {
+                        Ok(true) => {
+                            self.auto_merged.insert(task);
+                            self.check_reported.remove(&task);
+                            if self.settings.auto_clean_worktree && ended {
+                                self.notices.push(format!(
+                                    "Task {task} \"{title}\": PR #{pr} is merged."
+                                ));
+                                self.queue_cleanup(task, repo);
+                            }
+                        }
+                        Ok(false) => {
+                            self.check_reported.remove(&task);
+                        }
+                        Err(err) => {
+                            if self.settings.auto_clean_worktree
+                                && self.check_reported.insert(task)
+                            {
+                                self.notices.push(format!(
+                                    "Task {task} \"{title}\": could not check whether PR #{pr} is \
+                                     merged: {}",
+                                    first_line(&err)
+                                ));
+                            }
+                        }
+                    }
+                }
+                AutoDone::Clean { task, result } => match result {
+                    Ok(notice) => {
+                        self.cleanup_failed.remove(&task);
+                        self.notices.push(notice);
+                    }
+                    Err(notice) => {
+                        self.cleanup_failed.insert(task);
+                        self.notices.push(notice);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Removes a finished task's worktree in the background, keeping its branch.
+    fn queue_cleanup(&mut self, id: usize, repo: &Path) {
+        if !self.settings.auto_clean_worktree || self.cleanup_in_progress(id) {
+            return;
+        }
+        let Some(space) = self.task(id).and_then(|task| task.workspace.clone()) else {
+            return;
+        };
+        let repo = repo.to_path_buf();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let result = match space.remove(&repo) {
+                Ok(()) => Ok(format!(
+                    "Task {id}: worktree in {} removed. Branch {} is kept.",
+                    space.root.display(),
+                    space.branch
+                )),
+                Err(why) => Err(format!(
+                    "Task {id}: worktree in {} kept: {why}. Branch {} is kept.",
+                    space.root.display(),
+                    space.branch
+                )),
+            };
+            let _ = tx.send(result);
+            crate::llm::wake();
+        });
+        self.auto_jobs.push(AutoJob::Clean { task: id, rx });
     }
 
     fn next_to_start(&self, main: &Conversation) -> Option<usize> {
@@ -1425,10 +1873,41 @@ impl Board {
     }
 
     fn start(&mut self, index: usize, main: &Conversation) {
-        let from = self.tasks[index]
-            .after
-            .and_then(|id| self.task(id)?.workspace.as_ref())
+        // An ended task whose worktree was cleaned up gets a new worktree on
+        // its preserved branch instead of running in the removed folder.
+        let stale = self.tasks[index]
+            .workspace
+            .as_ref()
+            .filter(|space| !space.root.exists() || !space.cwd.exists())
             .map(|space| space.branch.clone());
+        let repo = workspace::available(&main.cwd);
+        if stale.is_some() && !repo {
+            let root = self.tasks[index]
+                .workspace
+                .as_ref()
+                .map(|space| space.root.display().to_string())
+                .unwrap_or_default();
+            self.tasks[index].state = State::Running;
+            self.finish(
+                index,
+                State::Failed,
+                format!(
+                    "its worktree in {root} is gone and {} is not a git repository to rebuild it",
+                    main.path
+                ),
+            );
+            return;
+        }
+        let from = match &stale {
+            Some(branch) if workspace::branch_exists(&main.cwd, branch) => {
+                Some(branch.clone())
+            }
+            _ => self.tasks[index]
+                .after
+                .and_then(|id| self.task(id)?.workspace.as_ref())
+                .map(|space| space.branch.clone())
+                .filter(|branch| workspace::branch_exists(&main.cwd, branch)),
+        };
         let home = self.home.clone();
         let (isolated, prepare) = {
             let task = &mut self.tasks[index];
@@ -1441,9 +1920,7 @@ impl Board {
             let current = task.current;
             task.steps[current].slot_provider = Some(provider);
             let isolated = task.steps.iter().any(|step| step.def.worktree);
-            let prepare = !(task.workspace.is_some()
-                || !isolated
-                || !workspace::available(&main.cwd));
+            let prepare = stale.is_some() || !(task.workspace.is_some() || !isolated || !repo);
             (isolated, prepare)
         };
         let _ = isolated;
@@ -1480,7 +1957,7 @@ impl Board {
             Phase::Idle => {}
             Phase::Preparing(rx) => match rx.try_recv() {
                 Ok(Ok(space)) => {
-                    task.workspace = Some(space);
+                    task.adopt_workspace(space);
                     return self.begin_task(index, main);
                 }
                 Ok(Err(err)) => self.finish(index, State::Failed, err),
@@ -1674,6 +2151,7 @@ impl Board {
                     return self.finish(index, State::NeedsYou, note);
                 }
                 Some(false) => {
+                    task.review_approved = false;
                     let earlier = task.steps[..task.current].iter().rposition(|step| !step.def.review);
                     if let Some(earlier) = earlier {
                         if task.rounds >= MAX_ROUNDS {
@@ -1697,7 +2175,7 @@ impl Board {
                         return;
                     }
                 }
-                Some(true) => {}
+                Some(true) => task.review_approved = true,
             }
         }
         if task.current + 1 < task.steps.len() {
@@ -1745,10 +2223,21 @@ impl Board {
             }
         }
         let id = task.id;
+        let pr = task.pr;
+        let approved = task.review_approved;
         if state != State::Done {
             text.push_str(&self.waiting_on(id));
         }
         self.notices.push(text);
+        if state == State::Done
+            && let Some(pr) = pr
+        {
+            if self.settings.auto_squash_merge && approved && !self.auto_merged.contains(&id) {
+                self.pending_merge.push((id, pr));
+            } else if self.settings.auto_clean_worktree {
+                self.pending_check.push((id, pr));
+            }
+        }
     }
 }
 
@@ -1783,6 +2272,8 @@ pub struct TaskState {
     pub outbox: Option<String>,
     #[serde(default)]
     pub asked_verdict: bool,
+    #[serde(default)]
+    pub review_approved: bool,
     #[serde(default)]
     pub elapsed_ms: Option<u64>,
     #[serde(default)]
@@ -2036,6 +2527,7 @@ impl Board {
                     urgent: task.urgent,
                     outbox: task.outbox.clone(),
                     asked_verdict: task.asked_verdict,
+                    review_approved: task.review_approved,
                     elapsed_ms: task.elapsed().map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64),
                     ended: task.ended.is_some(),
                 })
@@ -2157,6 +2649,7 @@ impl Board {
                 urgent: saved.urgent,
                 outbox: saved.outbox,
                 asked_verdict: saved.asked_verdict,
+                review_approved: saved.review_approved,
                 started,
                 ended: ended_at,
             });
@@ -2243,7 +2736,10 @@ pub mod tests {
     }
 
     fn settled(app: &App) -> bool {
-        app.board.active() == 0 && app.board.notices.is_empty() && !app.awaiting()
+        app.board.active() == 0
+            && app.board.notices.is_empty()
+            && !app.awaiting()
+            && !app.board.jobs_pending()
     }
 
     fn create(app: &mut App, tasks: &[(&str, &[&str], Option<&str>)]) -> String {
@@ -3451,6 +3947,61 @@ pub mod tests {
             assert!(refused.starts_with("Error: no task was deleted."), "{refused}");
             assert!(app.board.task(4).is_some());
         }
+    }
+
+    #[test]
+    fn the_catalog_offers_planner_for_planning() {
+        let (app, _) = app(|_, _| Ok("ok".into()));
+        let catalog = app.board.catalog();
+        assert!(catalog.contains("planner ("), "{catalog}");
+        assert!(catalog.contains("general ("), "{catalog}");
+        assert!(catalog.contains("Use planner instead of general when a task has a planning step"), "{catalog}");
+        assert!(catalog.contains("writes a concrete implementation plan a coder can follow"), "{catalog}");
+    }
+
+    #[test]
+    fn planner_steps_are_accepted_like_other_agents() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let result = create(
+            &mut app,
+            &[
+                ("plain", &["planner"], None),
+                ("model", &["planner@antigravity/gemini-helium"], None),
+                ("numbered", &["planner#2"], None),
+            ],
+        );
+        assert!(result.contains("task 1: plain"), "{result}");
+        assert!(result.contains("task 3: numbered"), "{result}");
+        let workers: Vec<&str> =
+            app.board.tasks.iter().flat_map(|task| &task.steps).map(|step| step.worker.as_str()).collect();
+        assert_eq!(workers, ["planner", "planner@gemini-helium", "planner#2"]);
+        let labels: Vec<String> =
+            app.board.tasks.iter().flat_map(|task| &task.steps).map(|step| step.label()).collect();
+        assert_eq!(labels, ["planner", "planner", "planner#2"]);
+        for step in app.board.tasks.iter().flat_map(|task| &task.steps) {
+            assert_eq!(step.def.name, "planner");
+            for read_only in ["read_file", "search_web", "fetch_web", "glob", "grep", "bash", "ask_user"] {
+                assert!(step.def.tools.contains(&read_only), "{} lacks {read_only}", step.worker);
+            }
+            for writes in ["write_file", "edit_file"] {
+                assert!(!step.def.tools.contains(&writes), "{} can {writes}", step.worker);
+            }
+            assert!(!step.def.worktree && !step.def.review, "{}", step.worker);
+            assert!(step.model().is_some(), "{} needs a default model", step.worker);
+        }
+        let spawned = app.board.handle(
+            &ToolCall::SpawnAgent {
+                agent: "planner".into(),
+                title: "plan".into(),
+                prompt: "plan the change".into(),
+                model: None,
+            },
+            &app.chat,
+        );
+        assert!(spawned.starts_with("Started"), "{spawned}");
+        assert!(app.board.message(1, Some("planner"), "extra context").is_ok());
     }
 
     #[test]
@@ -5492,6 +6043,411 @@ pub mod tests {
         assert!(result.contains("gets the message when its current turn ends"), "{result}");
         assert_eq!(app.board.tasks[0].state, State::Running);
         assert_eq!(app.board.tasks[0].steps[0].inbox, ["Message about this task:\nnote"]);
+    }
+
+    fn gh_calls(app: &mut App, state: &str) -> Arc<Mutex<Vec<(PathBuf, Vec<String>)>>> {
+        let calls: Arc<Mutex<Vec<(PathBuf, Vec<String>)>>> = Default::default();
+        let log = calls.clone();
+        let state = state.to_string();
+        app.board.gh = Arc::new(move |dir, args| {
+            log.lock()
+                .unwrap()
+                .push((dir.to_path_buf(), args.iter().map(|arg| arg.to_string()).collect()));
+            if args.contains(&"view") {
+                Ok(format!("{{\"state\":\"{state}\"}}"))
+            } else {
+                Ok(String::new())
+            }
+        });
+        calls
+    }
+
+    fn pr_pipeline(verdict: &'static str) -> impl Fn(&str, &str) -> Result<String, String> {
+        move |who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => gh_pr_create(7),
+                "coder" => "done".to_string(),
+                "reviewer" => verdict.to_string(),
+                _ => "ok".to_string(),
+            })
+        }
+    }
+
+    fn notices_text(app: &App) -> String {
+        app.messages.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn task_models_default_per_role_and_explicit_models_win() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        app.board.settings = TaskSettings {
+            default_general: Some("opencode-go/glm-5.4".into()),
+            default_coder: Some("antigravity/gemini-helium".into()),
+            default_reviewer: Some("claude/claude-haiku-5-5".into()),
+            ..TaskSettings::default()
+        };
+        let started = create(
+            &mut app,
+            &[
+                ("all", &["general", "coder", "reviewer"], None),
+                ("explicit", &["coder@claude/claude-opus-5-6", "reviewer"], None),
+            ],
+        );
+        assert!(started.starts_with("Started"), "{started}");
+        let model = |app: &App, task: usize, step: usize| {
+            app.board.tasks[task].steps[step].model().map(|model| (model.provider, model.id))
+        };
+        assert_eq!(model(&app, 0, 0), Some((ProviderId::OpencodeGo, "glm-5.4")));
+        assert_eq!(model(&app, 0, 1), Some((ProviderId::Antigravity, "gemini-helium")));
+        assert_eq!(model(&app, 0, 2), Some((ProviderId::Claude, "claude-haiku-5-5")));
+        // An explicit @model still wins over the configured default.
+        assert_eq!(model(&app, 1, 0), Some((ProviderId::Claude, "claude-opus-5-6")));
+        assert_eq!(model(&app, 1, 1), Some((ProviderId::Claude, "claude-haiku-5-5")));
+
+        // Unset and invalid entries fall back to the provider default.
+        app.board.settings = TaskSettings {
+            default_coder: Some("nope/none".into()),
+            ..TaskSettings::default()
+        };
+        let started = create(&mut app, &[("fallback", &["general", "coder", "reviewer"], None)]);
+        assert!(started.starts_with("Started"), "{started}");
+        let default = catalog::agent_default_model(ProviderId::Claude).unwrap().id;
+        for step in 0..3 {
+            assert_eq!(app.board.tasks[2].steps[step].model().unwrap().id, default);
+        }
+    }
+
+    #[test]
+    fn reviewer_approval_squash_merges_the_pr_when_enabled() {
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.board.settings = TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(7));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].1, ["pr", "merge", "7", "--squash"], "{calls:?}");
+        drop(calls);
+        assert!(notices_text(&app).contains("PR #7 merged with squash"), "{}", notices_text(&app));
+    }
+
+    #[test]
+    fn auto_merge_stays_off_when_disabled_or_changes_are_requested() {
+        // Off by default: no gh call at all.
+        let (mut off_app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        let calls = gh_calls(&mut off_app, "MERGED");
+        create(&mut off_app, &[("one", PIPELINE, None)]);
+        run_until(&mut off_app, settled);
+        assert_eq!(off_app.board.tasks[0].state, State::Done);
+        assert!(calls.lock().unwrap().is_empty());
+
+        // CHANGES never merges, even with the toggle on.
+        let (mut changes_app, _) = app(pr_pipeline("needs work\nVERDICT: CHANGES"));
+        changes_app.board.settings =
+            TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        let calls = gh_calls(&mut changes_app, "OPEN");
+        create(&mut changes_app, &[("one", PIPELINE, None)]);
+        run_until(&mut changes_app, settled);
+        assert_eq!(changes_app.board.tasks[0].state, State::NeedsYou);
+        assert!(calls.lock().unwrap().is_empty(), "{:?}", calls.lock().unwrap());
+    }
+
+    #[test]
+    fn auto_merge_needs_a_reviewer_approval() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "general" if message.starts_with("Task:") => gh_pr_create(7),
+                "general" => "done".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        app.board.settings = TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", &["general"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(7));
+        assert!(calls.lock().unwrap().is_empty(), "{:?}", calls.lock().unwrap());
+    }
+
+    #[test]
+    fn already_merged_and_unmergeable_prs_are_reported_without_losing_the_task() {
+        // A merge that fails because the PR is already merged is not an error.
+        let (mut already_app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        already_app.board.settings =
+            TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let log = calls.clone();
+        already_app.board.gh = Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            if args.contains(&"merge") {
+                Err("Pull request #7 is already merged".to_string())
+            } else {
+                Ok("{\"state\":\"MERGED\"}".to_string())
+            }
+        });
+        create(&mut already_app, &[("one", PIPELINE, None)]);
+        run_until(&mut already_app, settled);
+        assert_eq!(already_app.board.tasks[0].state, State::Done);
+        assert_eq!(already_app.board.tasks[0].pr, Some(7));
+        assert!(
+            notices_text(&already_app).contains("PR #7 was already merged"),
+            "{}",
+            notices_text(&already_app)
+        );
+
+        // A PR that cannot be merged keeps the task and says why.
+        let (mut failed_app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        failed_app.board.settings =
+            TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        failed_app.board.gh = Arc::new(|_, args| {
+            if args.contains(&"merge") {
+                Err("Pull request is not mergeable: checks failed".to_string())
+            } else {
+                Ok("{\"state\":\"OPEN\"}".to_string())
+            }
+        });
+        create(&mut failed_app, &[("one", PIPELINE, None)]);
+        run_until(&mut failed_app, settled);
+        assert_eq!(failed_app.board.tasks[0].state, State::Done);
+        let text = notices_text(&failed_app);
+        assert!(text.contains("could not squash-merge PR #7"), "{text}");
+        assert!(text.contains("not mergeable"), "{text}");
+    }
+
+    #[test]
+    fn merged_prs_clean_their_worktree_only_when_enabled() {
+        for (merge, clean, merged_state, should_clean) in [
+            (true, true, "MERGED", true),
+            (true, false, "MERGED", false),
+            (false, true, "MERGED", true),
+            (false, true, "OPEN", false),
+            (false, false, "MERGED", false),
+        ] {
+            let name = format!("clean-{merge}-{clean}-{merged_state}");
+            let dir = crate::workspace::tests::repo(&name);
+            let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+            app.cwd = dir.join("project");
+            app.board.home = dir.join("trees");
+            app.board.settings = TaskSettings {
+                auto_squash_merge: merge,
+                auto_clean_worktree: clean,
+                ..TaskSettings::default()
+            };
+            let calls = gh_calls(&mut app, merged_state);
+            create(&mut app, &[("one", PIPELINE, None)]);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{name}");
+            let space = app.board.tasks[0].workspace.clone().expect("worktree");
+            assert_eq!(space.root.exists(), !should_clean, "{name}: {}", space.root.display());
+            let calls = calls.lock().unwrap();
+            let merged = calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "merge"));
+            assert_eq!(merged, merge, "{name}: {calls:?}");
+            if !merge && clean && merged_state == "MERGED" {
+                assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "view")), "{name}: {calls:?}");
+            }
+            drop(calls);
+            // The branch is always kept, worktree or not.
+            assert!(
+                crate::workspace::create(
+                    &app.cwd,
+                    &dir.join("check-trees"),
+                    "again",
+                    Some(&space.branch)
+                )
+                .is_ok(),
+                "{name}: branch {} was lost",
+                space.branch
+            );
+            if should_clean {
+                let text = notices_text(&app);
+                assert!(text.contains("worktree in") && text.contains("removed"), "{name}: {text}");
+                assert!(text.contains(&format!("Branch {} is kept", space.branch)), "{name}: {text}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn stopping_a_task_with_a_merged_pr_also_cleans_its_worktree() {
+        let dir = crate::workspace::tests::repo("clean-stop");
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board.settings = TaskSettings { auto_clean_worktree: true, ..TaskSettings::default() };
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", &["coder"], None)]);
+        run_until(&mut app, |app| app.board.tasks[0].workspace.is_some());
+        app.board.tasks[0].pr = Some(9);
+        app.board.stop(1).unwrap();
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Stopped);
+        let space = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(!space.root.exists(), "{}", space.root.display());
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "view")), "{calls:?}");
+        assert!(!calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "merge")), "{calls:?}");
+        drop(calls);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resuming_a_cleaned_task_rebuilds_its_worktree_and_blocks_while_cleaning() {
+        let dir = crate::workspace::tests::repo("clean-resume");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board.set_settings(TaskSettings {
+            auto_squash_merge: true,
+            auto_clean_worktree: true,
+            ..TaskSettings::default()
+        });
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let old = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(!old.root.exists(), "{}", old.root.display());
+        assert!(crate::workspace::branch_exists(&app.cwd, &old.branch));
+
+        // Resuming while the cleanup job is still in flight is refused.
+        let (tx, rx) = channel();
+        app.board.auto_jobs.push(AutoJob::Clean { task: 1, rx });
+        let refused = app.board.message(1, None, "one more thing").unwrap_err();
+        assert!(refused.contains("worktree cleaned up"), "{refused}");
+        drop(tx);
+        app.board.auto_jobs.clear();
+
+        // Once the worktree is gone, the resume rebuilds it on the kept branch.
+        let started = app.board.message(1, None, "one more thing").unwrap();
+        assert!(started.contains("back with"), "{started}");
+        run_until(&mut app, |app| {
+            app.board.tasks[0]
+                .workspace
+                .as_ref()
+                .is_some_and(|space| space.root.exists() && space.root != old.root)
+        });
+        let space = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(space.root.exists(), "{}", space.root.display());
+        assert!(space.branch != old.branch, "{} == {}", space.branch, old.branch);
+        assert!(crate::workspace::branch_exists(&app.cwd, &space.branch));
+        let chat_cwd = app.board.tasks[0].steps[0].chat.as_ref().unwrap().cwd.clone();
+        assert!(chat_cwd.starts_with(&space.root), "{}", chat_cwd.display());
+
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].changes.problem, None);
+        assert!(!notices_text(&app).contains("not committed"), "{}", notices_text(&app));
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "merge")), "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_pr_merged_later_is_cleaned_up_by_the_periodic_check() {
+        let dir = crate::workspace::tests::repo("clean-later");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board
+            .set_settings(TaskSettings { auto_clean_worktree: true, ..TaskSettings::default() });
+        app.board.check_interval = Duration::from_millis(1);
+        let merged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let (log, flag) = (calls.clone(), merged.clone());
+        app.board.gh = Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            if args.contains(&"view") {
+                let state = if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    "MERGED"
+                } else {
+                    "OPEN"
+                };
+                Ok(format!("{{\"state\":\"{state}\"}}"))
+            } else {
+                Ok(String::new())
+            }
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, |app| {
+            app.board.tasks[0].state == State::Done
+                && calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|args| args.iter().any(|arg| arg == "view"))
+        });
+        let space = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(space.root.exists());
+        assert!(!calls.lock().unwrap().iter().any(|args| args.iter().any(|arg| arg == "merge")));
+
+        merged.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_until(&mut app, |app| {
+            !app.board.tasks[0].workspace.as_ref().unwrap().root.exists()
+                && app.board.notices.is_empty()
+                && !app.board.jobs_pending()
+        });
+        assert!(!space.root.exists(), "{}", space.root.display());
+        assert!(crate::workspace::branch_exists(&app.cwd, &space.branch));
+        let text = notices_text(&app);
+        assert!(text.contains("worktree in") && text.contains("removed"), "{text}");
+        let views = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "view"))
+            .count();
+        assert!(views >= 2, "expected retries, got {views}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_merge_check_is_reported_only_once() {
+        let dir = crate::workspace::tests::repo("clean-error");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board
+            .set_settings(TaskSettings { auto_clean_worktree: true, ..TaskSettings::default() });
+        app.board.check_interval = Duration::from_millis(1);
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let log = calls.clone();
+        app.board.gh = Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            if args.contains(&"view") {
+                Err("gh offline".to_string())
+            } else {
+                Ok(String::new())
+            }
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        let mut turns = 0;
+        while turns < 2000 && (app.board.active() > 0 || calls.lock().unwrap().len() < 3) {
+            turn(&mut app);
+            turns += 1;
+        }
+        for _ in 0..50 {
+            turn(&mut app);
+        }
+        let views = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "view"))
+            .count();
+        assert!(views >= 2, "expected retries, got {views}");
+        let text = notices_text(&app);
+        assert_eq!(
+            text.matches("could not check whether PR #7 is merged").count(),
+            1,
+            "{text}"
+        );
+        assert!(app.board.tasks[0].workspace.as_ref().unwrap().root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

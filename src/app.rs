@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use crate::agents;
 use crate::auth::{self, AuthStatus, KeySource};
 use crate::catalog::{self, ModelInfo, ProviderId};
+use crate::compact::CompactPopup;
 use crate::config::{self, Config};
 use crate::conversation::Conversation;
 use crate::images::{self, ClipboardContent, ImageAttachment};
@@ -132,8 +133,192 @@ pub struct ThemePicker {
     pub selected: usize,
 }
 
+/// A group of settings in the `/settings` popup, listed in its sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    Tasks,
+    OpenRouter,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 2] = [SettingsSection::Tasks, SettingsSection::OpenRouter];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsSection::Tasks => "Task settings",
+            SettingsSection::OpenRouter => "OpenRouter API key",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            SettingsSection::Tasks => "Defaults for background tasks",
+            SettingsSection::OpenRouter => "Key used for voice and OpenRouter",
+        }
+    }
+}
+
+/// Which part of the settings popup takes the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsFocus {
+    Sidebar,
+    Pane,
+}
+
+/// A control of the Task settings section, in screen order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskControl {
+    GeneralModel,
+    CoderModel,
+    ReviewerModel,
+    AutoSquashMerge,
+    AutoCleanWorktree,
+    Save,
+}
+
+impl TaskControl {
+    pub const ALL: [TaskControl; 6] = [
+        TaskControl::GeneralModel,
+        TaskControl::CoderModel,
+        TaskControl::ReviewerModel,
+        TaskControl::AutoSquashMerge,
+        TaskControl::AutoCleanWorktree,
+        TaskControl::Save,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskControl::GeneralModel => "Default model for general",
+            TaskControl::CoderModel => "Default model for coder",
+            TaskControl::ReviewerModel => "Default model for reviewer",
+            TaskControl::AutoSquashMerge => "Auto squash merge after reviewer approval",
+            TaskControl::AutoCleanWorktree => "Auto clean worktree after PR is merged",
+            TaskControl::Save => "Save",
+        }
+    }
+
+    pub fn role(self) -> Option<&'static str> {
+        match self {
+            TaskControl::GeneralModel => Some("general"),
+            TaskControl::CoderModel => Some("coder"),
+            TaskControl::ReviewerModel => Some("reviewer"),
+            _ => None,
+        }
+    }
+}
+
+/// Task settings being edited before they are saved to `config.toml`.
+#[derive(Clone, Default)]
+pub struct TaskSettingsDraft {
+    pub general: Option<&'static ModelInfo>,
+    pub coder: Option<&'static ModelInfo>,
+    pub reviewer: Option<&'static ModelInfo>,
+    pub auto_squash_merge: bool,
+    pub auto_clean_worktree: bool,
+}
+
+impl TaskSettingsDraft {
+    pub fn from_settings(settings: &config::TaskSettings) -> Self {
+        Self {
+            general: settings.resolve_role_model("general"),
+            coder: settings.resolve_role_model("coder"),
+            reviewer: settings.resolve_role_model("reviewer"),
+            auto_squash_merge: settings.auto_squash_merge,
+            auto_clean_worktree: settings.auto_clean_worktree,
+        }
+    }
+
+    pub fn to_settings(&self) -> config::TaskSettings {
+        let key = |model: Option<&'static ModelInfo>| model.map(config::TaskSettings::model_key);
+        config::TaskSettings {
+            default_general: key(self.general),
+            default_coder: key(self.coder),
+            default_reviewer: key(self.reviewer),
+            auto_squash_merge: self.auto_squash_merge,
+            auto_clean_worktree: self.auto_clean_worktree,
+        }
+    }
+
+    pub fn model(&self, control: TaskControl) -> Option<&'static ModelInfo> {
+        match control {
+            TaskControl::GeneralModel => self.general,
+            TaskControl::CoderModel => self.coder,
+            TaskControl::ReviewerModel => self.reviewer,
+            _ => None,
+        }
+    }
+
+    pub fn set_model(&mut self, control: TaskControl, model: Option<&'static ModelInfo>) {
+        match control {
+            TaskControl::GeneralModel => self.general = model,
+            TaskControl::CoderModel => self.coder = model,
+            TaskControl::ReviewerModel => self.reviewer = model,
+            _ => {}
+        }
+    }
+
+    pub fn toggle(&mut self, control: TaskControl) {
+        match control {
+            TaskControl::AutoSquashMerge => self.auto_squash_merge = !self.auto_squash_merge,
+            TaskControl::AutoCleanWorktree => {
+                self.auto_clean_worktree = !self.auto_clean_worktree;
+            }
+            _ => {}
+        }
+    }
+
+    /// How a control's current value reads in the popup.
+    pub fn value(&self, control: TaskControl) -> String {
+        match control {
+            TaskControl::GeneralModel | TaskControl::CoderModel | TaskControl::ReviewerModel => {
+                self.model(control).map_or_else(
+                    || "default (provider default)".to_string(),
+                    config::TaskSettings::model_key,
+                )
+            }
+            TaskControl::AutoSquashMerge => (if self.auto_squash_merge { "On" } else { "Off" }).to_string(),
+            TaskControl::AutoCleanWorktree => {
+                (if self.auto_clean_worktree { "On" } else { "Off" }).to_string()
+            }
+            TaskControl::Save => String::new(),
+        }
+    }
+}
+
+/// The cross-provider model picker of a Task settings model control.
+pub struct TaskModelPicker {
+    pub control: TaskControl,
+    pub query: String,
+    pub selected: usize,
+}
+
+impl TaskModelPicker {
+    /// The `default` entry (`None`) when it matches, then every matching model.
+    pub fn entries(&self) -> Vec<Option<&'static ModelInfo>> {
+        let query = self.query.trim().to_lowercase();
+        let mut entries = Vec::new();
+        if query.is_empty() || "default (provider default)".contains(&query) {
+            entries.push(None);
+        }
+        entries.extend(catalog::search_all_models(&query).into_iter().map(Some));
+        entries
+    }
+}
+
 /// The `/settings` popup. No `Debug`: it holds raw keys.
 pub struct Settings {
+    /// The sidebar group on display.
+    pub section: SettingsSection,
+    /// Whether keys go to the sidebar or to the controls on the right.
+    pub focus: SettingsFocus,
+    /// Index into `TaskControl::ALL`.
+    pub task_control: usize,
+    pub tasks: TaskSettingsDraft,
+    pub task_picker: Option<TaskModelPicker>,
+    /// Where task settings are saved; `None` without a config directory.
+    pub config_path: Option<PathBuf>,
+    /// Screen cells of the sidebar rows drawn by the popup.
+    pub section_areas: [Cell<Rect>; 2],
     /// The draft of the key saved in the credentials file.
     pub input: Input,
     /// True until the draft is edited; a paste then replaces the saved key.
@@ -151,6 +336,16 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(path: Option<PathBuf>, env_key: Option<String>) -> Self {
+        let saved = config::load();
+        Self::with_config(path, env_key, config::config_path(), saved.tasks)
+    }
+
+    pub fn with_config(
+        path: Option<PathBuf>,
+        env_key: Option<String>,
+        config_path: Option<PathBuf>,
+        tasks: config::TaskSettings,
+    ) -> Self {
         let saved = path.as_deref().and_then(config::load_openrouter_key);
         let source = match auth::resolve_openrouter_key(env_key.clone(), path.as_deref()) {
             Some((key, KeySource::Env)) => format!("env ({})", auth::mask_key(&key)),
@@ -158,6 +353,13 @@ impl Settings {
             None => "not set".to_string(),
         };
         Self {
+            section: SettingsSection::Tasks,
+            focus: SettingsFocus::Sidebar,
+            task_control: 0,
+            tasks: TaskSettingsDraft::from_settings(&tasks),
+            task_picker: None,
+            config_path,
+            section_areas: std::array::from_fn(|_| Cell::new(Rect::default())),
             input: saved.unwrap_or_default().into(),
             untouched: true,
             path,
@@ -169,6 +371,88 @@ impl Settings {
         }
     }
 
+    pub fn select_section(&mut self, section: SettingsSection) {
+        if self.section != section {
+            self.section = section;
+            self.result = None;
+        }
+        // A sidebar click always leaves any open model picker.
+        self.task_picker = None;
+    }
+
+    fn move_section(&mut self, delta: isize) {
+        let len = SettingsSection::ALL.len() as isize;
+        let at = SettingsSection::ALL
+            .iter()
+            .position(|section| *section == self.section)
+            .unwrap_or(0) as isize;
+        let next = (at + delta).rem_euclid(len) as usize;
+        self.select_section(SettingsSection::ALL[next]);
+    }
+
+    fn move_task_control(&mut self, delta: isize) {
+        let len = TaskControl::ALL.len() as isize;
+        self.task_control =
+            (self.task_control as isize + delta).rem_euclid(len) as usize;
+    }
+
+    pub fn current_task_control(&self) -> TaskControl {
+        TaskControl::ALL
+            .get(self.task_control)
+            .copied()
+            .unwrap_or(TaskControl::GeneralModel)
+    }
+
+    /// Opens the cross-provider picker on a model control.
+    pub fn open_task_picker(&mut self, control: TaskControl) {
+        let picker = TaskModelPicker { control, query: String::new(), selected: 0 };
+        let entries = picker.entries();
+        let current = self.tasks.model(control);
+        let selected = entries
+            .iter()
+            .position(|entry| match (entry, current) {
+                (None, None) => true,
+                (Some(model), Some(current)) => {
+                    model.provider == current.provider && model.id == current.id
+                }
+                _ => false,
+            })
+            .unwrap_or(0);
+        self.task_picker = Some(TaskModelPicker { selected, ..picker });
+    }
+
+    fn move_task_picker(&mut self, delta: isize) {
+        let Some(picker) = &mut self.task_picker else { return };
+        let len = picker.entries().len();
+        if len == 0 {
+            return;
+        }
+        picker.selected = (picker.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    fn task_picker_push(&mut self, c: char) {
+        if let Some(picker) = &mut self.task_picker {
+            picker.query.push(c);
+            picker.selected = 0;
+        }
+    }
+
+    fn task_picker_backspace(&mut self) {
+        if let Some(picker) = &mut self.task_picker {
+            picker.query.pop();
+            picker.selected = 0;
+        }
+    }
+
+    fn accept_task_picker(&mut self) {
+        let Some(picker) = self.task_picker.take() else { return };
+        let entries = picker.entries();
+        match entries.get(picker.selected).copied() {
+            Some(entry) => self.tasks.set_model(picker.control, entry),
+            None => self.task_picker = Some(picker),
+        }
+    }
+
     /// Forgets what was said about the previous draft.
     fn edited(&mut self) {
         self.untouched = false;
@@ -176,8 +460,21 @@ impl Settings {
         self.test = None;
     }
 
-    /// Inserts a key, leaving out the whitespace that copying may add.
+    /// Inserts text: a key for the OpenRouter section, or a search term for an
+    /// open model picker. It leaves out whitespace that copying may add.
     fn paste(&mut self, raw: &str) {
+        if let Some(picker) = &mut self.task_picker {
+            let text: String = raw.chars().filter(|c| !c.is_control()).collect();
+            let text = text.trim();
+            if !text.is_empty() {
+                picker.query.push_str(text);
+                picker.selected = 0;
+            }
+            return;
+        }
+        if self.section != SettingsSection::OpenRouter {
+            return;
+        }
         let key: String = raw.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
         if key.is_empty() {
             return;
@@ -190,7 +487,7 @@ impl Settings {
     }
 }
 
-pub const COMMANDS: [(&str, &str); 8] = [
+pub const COMMANDS: [(&str, &str); 9] = [
     ("Model picker", "Choose a model for the current provider"),
     (
         "Switch provider",
@@ -200,6 +497,7 @@ pub const COMMANDS: [(&str, &str); 8] = [
     ("Cycle effort", "low, medium, high, xhigh"),
     ("Theme", "Choose the text style that looks best with your terminal"),
     ("Tasks", "Show what agents are working on"),
+    ("Compact", "Summarize the conversation to free up context"),
     ("Help", "Show commands and shortcuts"),
     ("Quit", "Exit dani"),
 ];
@@ -210,14 +508,15 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 12] = [
+pub const SLASH_COMMANDS: [SlashCommand; 13] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
     SlashCommand { name: "/sessions", arg: None, description: "Switch to or delete a session" },
     SlashCommand { name: "/agents", arg: None, description: "Show agents and their tasks" },
     SlashCommand { name: "/theme", arg: None, description: "Choose the text style" },
-    SlashCommand { name: "/settings", arg: None, description: "Set the OpenRouter API key" },
+    SlashCommand { name: "/settings", arg: None, description: "Task settings and the OpenRouter API key" },
+    SlashCommand { name: "/compact", arg: Some("[@model] [instructions]"), description: "Summarize the conversation to free up context" },
     SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
     SlashCommand { name: "/help", arg: None, description: "Show commands and shortcuts" },
@@ -257,7 +556,7 @@ pub struct ClaudeSession {
 /// Opening messages; the Claude view shows its own header instead.
 pub const INTRO_STATUS: &str =
     "Chat is live. Streaming responses come from the selected provider.";
-pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands, Ctrl+Enter jumps to bottom.";
+pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach, /model chooses a model, Ctrl+O switches provider, Shift+Tab changes mode, Ctrl+P opens commands, Alt+G or clicking Jump to bottom jumps to bottom.";
 
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
@@ -294,6 +593,8 @@ pub struct App {
     pub voice_ready: bool,
     /// The mic beside the prompt; empty when it is not on screen.
     pub mic_area: Rect,
+    /// The jump-to-bottom pill; empty when it is not on screen.
+    pub jump_area: Cell<Rect>,
     /// Set while listening.
     pub voice: Option<Voice>,
     /// First row of the prompt with its rule or panel; the slash list ends above it.
@@ -319,6 +620,8 @@ pub struct App {
     pub theme_picker: Option<ThemePicker>,
     pub settings: Option<Settings>,
     pub sessions: Option<SessionsPicker>,
+    /// The `/compact` popup.
+    pub compact: Option<CompactPopup>,
     /// Where the chat and tasks are saved.
     pub session: Option<ActiveSession>,
     pub theme_choice: usize,
@@ -450,11 +753,16 @@ impl App {
             input_area: Rect::default(),
             voice_ready: false,
             mic_area: Rect::default(),
+            jump_area: Cell::new(Rect::default()),
             voice: None,
             prompt_top: 0,
             slash_selected: 0,
             last_models,
-            board: Board::new(Vec::new(), saved.worktree_home()),
+            board: {
+                let mut board = Board::new(Vec::new(), saved.worktree_home());
+                board.settings = saved.tasks.clone();
+                board
+            },
             sidebar: Sidebar::default(),
             agent_prompt: None,
             runner: None,
@@ -468,6 +776,7 @@ impl App {
             theme_picker: None,
             settings: None,
             sessions: None,
+            compact: None,
             session: None,
             theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
@@ -535,6 +844,7 @@ impl App {
             mode_index: self.chat.mode_index,
             cwd: self.chat.cwd.clone(),
             path: self.chat.path.clone(),
+            tasks: self.board.settings.clone(),
         }
     }
 
@@ -657,7 +967,8 @@ impl App {
             && self.commands.is_none()
             && self.theme_picker.is_none()
             && self.settings.is_none()
-            && self.sessions.is_none();
+            && self.sessions.is_none()
+            && self.compact.is_none();
         if self.agent_prompt.is_none() && quiet {
             self.agent_prompt = self.board.needs_user();
         }
@@ -740,8 +1051,8 @@ impl App {
     fn show_tasks(&mut self) {
         if self.board.tasks.is_empty() {
             let text = format!(
-                "No tasks yet. Ask for one, such as \"use a coder and a reviewer for these \
-                 fixes\". Agents: {}. Any of them can use any model.",
+                "No tasks yet. Ask for one, such as \"use a planner, a coder and a \
+                 reviewer for these fixes\". Agents: {}. Any of them can use any model.",
                 self.board.defs.iter().map(|def| def.name.as_str()).collect::<Vec<_>>().join(", ")
             );
             // Pressing the key again should not repeat it.
@@ -921,19 +1232,55 @@ impl App {
         }
         let at = (mouse.x, mouse.y);
         match mouse.kind {
+            MouseKind::WheelUp => self.handle_wheel(1, at),
+            MouseKind::WheelDown => self.handle_wheel(-1, at),
             MouseKind::Down => {
+                if !self.overlay.get().contains(at.into())
+                    && self.jump_area.get().contains(at.into())
+                {
+                    self.scroll = 0;
+                    self.selection = None;
+                    self.last_click = None;
+                    return;
+                }
                 if !self.overlay.get().contains(at.into()) && self.mic_area.contains(at.into()) {
                     self.selection = None;
                     self.toggle_voice();
                     return;
                 }
-                if self.open_question().is_none()
-                    && self.approval().is_none()
-                    && let Some(settings) = &self.settings
-                    && settings.save_area.get().contains(at.into())
+                let settings_hidden = self.open_question().is_some() || self.approval().is_some();
+                if !settings_hidden
+                    && self.settings.as_ref().is_some_and(|settings| {
+                        settings.save_area.get().contains(at.into())
+                    })
                 {
                     self.selection = None;
-                    self.save_settings();
+                    self.save_current_settings();
+                    return;
+                }
+                let section = if settings_hidden {
+                    None
+                } else {
+                    self.settings.as_ref().and_then(|settings| {
+                        settings
+                            .section_areas
+                            .iter()
+                            .position(|area| area.get().contains(at.into()))
+                    })
+                };
+                if let Some(index) = section {
+                    self.selection = None;
+                    if let Some(settings) = &mut self.settings {
+                        settings.select_section(SettingsSection::ALL[index]);
+                        settings.focus = SettingsFocus::Sidebar;
+                    }
+                    return;
+                }
+                if self.open_question().is_none()
+                    && self.approval().is_none()
+                    && self.click_compact(at)
+                {
+                    self.selection = None;
                     return;
                 }
                 if !self.overlay.get().contains(at.into()) && self.click_sidebar(at) {
@@ -980,6 +1327,51 @@ impl App {
                     }
                 }
                 self.selection = self.selection.take().filter(|held| held.dragging || held.copy);
+            }
+        }
+    }
+
+    /// Routes the wheel to what is under the pointer: `direction` is +1 for
+    /// up and -1 for down. Popups and sheets take it instead of what they
+    /// cover, and the keyboard focus never changes.
+    fn handle_wheel(&mut self, direction: i32, at: (u16, u16)) {
+        let overlay = self.overlay.get();
+        let on_overlay = !overlay.is_empty() && overlay.contains(at.into());
+        // The `/compact` model list keeps its wheel behaviour while the
+        // pointer is on it.
+        if self.compact.is_some()
+            && self.open_question().is_none()
+            && self.approval().is_none()
+            && self.settings.is_none()
+            && self.sessions.is_none()
+            && self.theme_picker.is_none()
+            && self.commands.is_none()
+            && self.picker.is_none()
+            && on_overlay
+        {
+            let code = if direction > 0 { 'w' } else { 's' };
+            self.handle_compact_key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::ALT));
+            return;
+        }
+        // Never scroll what a popup or sheet covers.
+        let modal = self.open_question().is_some()
+            || self.approval().is_some()
+            || self.settings.is_some()
+            || self.theme_picker.is_some()
+            || self.sessions.is_some()
+            || self.compact.is_some()
+            || self.commands.is_some()
+            || self.picker.is_some();
+        if modal || on_overlay {
+            return;
+        }
+        if self.sidebar.area.contains(at.into()) {
+            self.wheel_sidebar(direction);
+        } else if self.transcript_area.contains(at.into()) {
+            if direction > 0 {
+                self.scroll_up(3);
+            } else {
+                self.scroll_down(3);
             }
         }
     }
@@ -1091,6 +1483,11 @@ impl App {
             return;
         }
 
+        if self.compact.is_some() {
+            self.paste_into_compact(&raw);
+            return;
+        }
+
         if self.theme_picker.is_some()
             || self.sessions.is_some()
             || self.commands.is_some()
@@ -1192,10 +1589,10 @@ impl App {
             return;
         }
 
-        // Global shortcut: jump to the bottom from the chat and its popups.
+        // Global shortcuts: jump to the bottom from the chat and its popups.
         if self.screen == Screen::Chat
-            && key.code == KeyCode::Enter
-            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && ((key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
+                || (key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::ALT)))
         {
             self.scroll = 0;
             return;
@@ -1223,6 +1620,11 @@ impl App {
 
         if self.sessions.is_some() {
             self.handle_sessions_key(key);
+            return;
+        }
+
+        if self.compact.is_some() {
+            self.handle_compact_key(key);
             return;
         }
 
@@ -1454,8 +1856,9 @@ impl App {
             3 => self.cycle_effort(1),
             4 => self.open_theme_picker(),
             5 => self.show_tasks(),
-            6 => self.show_help(),
-            7 => self.quit(),
+            6 => self.command_compact(""),
+            7 => self.show_help(),
+            8 => self.quit(),
             _ => {}
         }
     }
@@ -1599,52 +2002,164 @@ impl App {
     }
 
     fn handle_settings_key(&mut self, key: KeyEvent) {
+        let mut save = false;
+        let mut test = false;
+        let mut close = false;
+        {
+            let Some(settings) = &mut self.settings else {
+                return;
+            };
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+            // The model picker takes every key while it is open.
+            if settings.task_picker.is_some() {
+                match key.code {
+                    KeyCode::Esc => settings.task_picker = None,
+                    KeyCode::Up => settings.move_task_picker(-1),
+                    KeyCode::Down => settings.move_task_picker(1),
+                    KeyCode::Enter => settings.accept_task_picker(),
+                    KeyCode::Backspace => settings.task_picker_backspace(),
+                    KeyCode::Char('u') if control => {
+                        if let Some(picker) = &mut settings.task_picker {
+                            picker.query.clear();
+                            picker.selected = 0;
+                        }
+                    }
+                    KeyCode::Char(c) if !control && !alt && !c.is_control() => {
+                        settings.task_picker_push(c);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
+            if control && key.code == KeyCode::Char('s') {
+                save = true;
+            } else {
+                match key.code {
+                    KeyCode::Esc => close = true,
+                    KeyCode::Tab => {
+                        settings.focus = match settings.focus {
+                            SettingsFocus::Sidebar => SettingsFocus::Pane,
+                            SettingsFocus::Pane => SettingsFocus::Sidebar,
+                        };
+                    }
+                    _ => match settings.focus {
+                        SettingsFocus::Sidebar => match key.code {
+                            KeyCode::Up => settings.move_section(-1),
+                            KeyCode::Down => settings.move_section(1),
+                            KeyCode::Right | KeyCode::Enter => {
+                                settings.focus = SettingsFocus::Pane;
+                            }
+                            _ => {}
+                        },
+                        SettingsFocus::Pane => match settings.section {
+                            SettingsSection::Tasks => match key.code {
+                                KeyCode::Left => settings.focus = SettingsFocus::Sidebar,
+                                KeyCode::Up => settings.move_task_control(-1),
+                                KeyCode::Down => settings.move_task_control(1),
+                                KeyCode::Enter | KeyCode::Char(' ') => {
+                                    let current = settings.current_task_control();
+                                    if current.role().is_some() {
+                                        settings.open_task_picker(current);
+                                    } else if current == TaskControl::Save {
+                                        save = true;
+                                    } else {
+                                        settings.tasks.toggle(current);
+                                    }
+                                }
+                                _ => {}
+                            },
+                            SettingsSection::OpenRouter => match key.code {
+                                KeyCode::Enter => save = true,
+                                KeyCode::Char('t') if control => test = true,
+                                KeyCode::Char('u') if control => {
+                                    settings.input.clear();
+                                    settings.edited();
+                                }
+                                KeyCode::Char(c)
+                                    if !key
+                                        .modifiers
+                                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                                        && !c.is_whitespace() =>
+                                {
+                                    settings.input.insert_char(c);
+                                    settings.edited();
+                                }
+                                KeyCode::Backspace => {
+                                    settings.input.backspace();
+                                    settings.edited();
+                                }
+                                KeyCode::Delete => {
+                                    settings.input.delete();
+                                    settings.edited();
+                                }
+                                KeyCode::Left if settings.input.cursor() == 0 => {
+                                    settings.focus = SettingsFocus::Sidebar;
+                                }
+                                KeyCode::Left => {
+                                    settings.input.left();
+                                    settings.untouched = false;
+                                }
+                                KeyCode::Right => {
+                                    settings.input.right();
+                                    settings.untouched = false;
+                                }
+                                KeyCode::Home => {
+                                    settings.input.home();
+                                    settings.untouched = false;
+                                }
+                                KeyCode::End => {
+                                    settings.input.end();
+                                    settings.untouched = false;
+                                }
+                                _ => {}
+                            },
+                        },
+                    },
+                }
+            }
+        }
+        if close {
+            self.settings = None;
+        } else if save {
+            self.save_current_settings();
+        } else if test {
+            self.test_settings_key();
+        }
+    }
+
+    fn save_current_settings(&mut self) {
+        match self.settings.as_ref().map(|settings| settings.section) {
+            Some(SettingsSection::Tasks) => self.save_task_settings(),
+            Some(SettingsSection::OpenRouter) => self.save_settings(),
+            None => {}
+        }
+    }
+
+    /// Writes the task defaults and closes the popup; a failure keeps it open.
+    fn save_task_settings(&mut self) {
         let Some(settings) = &mut self.settings else {
             return;
         };
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-
-        match key.code {
-            KeyCode::Esc => self.settings = None,
-            KeyCode::Enter => self.save_settings(),
-            KeyCode::Char('t') if control => self.test_settings_key(),
-            KeyCode::Char('u') if control => {
-                settings.input.clear();
-                settings.edited();
-            }
-            KeyCode::Char(c)
-                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && !c.is_whitespace() =>
-            {
-                settings.input.insert_char(c);
-                settings.edited();
-            }
-            KeyCode::Backspace => {
-                settings.input.backspace();
-                settings.edited();
-            }
-            KeyCode::Delete => {
-                settings.input.delete();
-                settings.edited();
-            }
-            KeyCode::Left => {
-                settings.input.left();
-                settings.untouched = false;
-            }
-            KeyCode::Right => {
-                settings.input.right();
-                settings.untouched = false;
-            }
-            KeyCode::Home => {
-                settings.input.home();
-                settings.untouched = false;
-            }
-            KeyCode::End => {
-                settings.input.end();
-                settings.untouched = false;
-            }
-            _ => {}
+        let tasks = settings.tasks.to_settings();
+        let saved = match &settings.config_path {
+            Some(path) => config::save_tasks(path, &tasks).map_err(|err| err.to_string()),
+            None => Err("no config directory".to_string()),
+        };
+        if let Err(err) = saved {
+            let message = format!("Could not save task settings: {err}");
+            settings.result = Some(message.clone());
+            self.set_notice(message);
+            return;
         }
+
+        self.board.set_settings(tasks);
+        // Send the new defaults to the task runner on the next poll.
+        self.next_snapshot = 0;
+        self.settings = None;
+        self.set_notice("Task settings saved".to_string());
     }
 
     /// Writes the draft and closes the popup; a failure keeps it open.
@@ -2045,6 +2560,7 @@ impl App {
             "/theme" | "/themes" => self.open_theme_picker(),
             "/settings" => self.open_settings(),
             "/sessions" => self.open_sessions(),
+            "/compact" => self.command_compact(rest),
             "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
@@ -2139,7 +2655,7 @@ impl App {
             self.system(format!("Session: {label}"));
         }
         self.system(
-            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /clear, /commands, /help, /quit, /exit. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Ctrl+Enter/Ctrl+End jump to bottom, Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /compact [@model] [instructions], /clear, /commands, /help, /quit, /exit. /settings holds task defaults and the OpenRouter API key. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Alt+G or clicking Jump to bottom jumps to bottom (Ctrl+Enter/Ctrl+End also jump to bottom), Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
                 .to_string(),
         );
     }
@@ -2152,8 +2668,8 @@ impl Drop for App {
     }
 }
 
-/// Keys that move the view and leave the text as it is. The wheel arrives as
-/// Alt+W and Alt+S.
+/// Keys that move the view and leave the text as it is. The mouse wheel has
+/// its own event; keyboard Alt+W and Alt+S still scroll.
 fn is_scroll(key: &KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -2188,7 +2704,8 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 12);
+        assert_eq!(names("/").len(), 13);
+        assert_eq!(names("/comp"), vec!["/compact"]);
         assert_eq!(names("/set"), vec!["/settings"]);
         assert_eq!(names("/sess"), vec!["/sessions"]);
         assert_eq!(names("/se"), vec!["/sessions", "/settings"]);
@@ -2690,6 +3207,7 @@ mod input_cursor_tests {
         assert!(is_scroll(&KeyEvent::from(KeyCode::PageDown)));
         assert!(is_scroll(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT)));
         assert!(is_scroll(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)));
+        assert!(!is_scroll(&KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT)));
     }
 }
 
@@ -3004,6 +3522,7 @@ mod runner_client_tests {
                     urgent: false,
                     outbox: None,
                     asked_verdict: false,
+                    review_approved: false,
                     elapsed_ms: None,
                     ended: true,
                 }],
@@ -3106,6 +3625,7 @@ mod runner_client_tests {
                 urgent: false,
                 outbox: None,
                 asked_verdict: false,
+                    review_approved: false,
                 elapsed_ms: None,
                 ended: true,
             }],
@@ -3173,6 +3693,10 @@ mod jump_to_bottom_tests {
         KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
+    fn alt_g() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT)
+    }
+
     fn scrolled_app() -> App {
         let mut app = App::new();
         app.screen = Screen::Chat;
@@ -3233,6 +3757,86 @@ mod jump_to_bottom_tests {
     }
 
     #[test]
+    fn alt_g_jumps_to_bottom_without_submitting_or_editing() {
+        for provider in ProviderId::ALL {
+            let mut app = scrolled_app();
+            app.provider = provider;
+            let messages = app.messages.len();
+            let cursor = app.input.cursor();
+
+            app.handle_key(alt_g());
+
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert_eq!(app.input, "still typing", "{provider:?}");
+            assert_eq!(app.input.cursor(), cursor, "{provider:?}");
+            assert_eq!(app.messages.len(), messages, "{provider:?}");
+            assert!(app.queue.is_empty(), "{provider:?}");
+            assert!(!app.streaming, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn alt_g_leaves_a_streaming_reply_alone() {
+        for provider in ProviderId::ALL {
+            let mut app = scrolled_app();
+            app.provider = provider;
+            app.streaming = true;
+
+            app.handle_key(alt_g());
+
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert!(app.streaming, "{provider:?}");
+            assert_eq!(app.input, "still typing", "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn alt_g_with_open_slash_popup_jumps_without_running_it() {
+        let mut app = scrolled_app();
+        app.input = "/mod".into();
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.input, "/mod");
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn alt_g_jumps_from_open_popups_without_triggering_them() {
+        let mut app = scrolled_app();
+        app.picker = Some(Picker { selected: 0, query: "mode".into() });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.picker.as_ref().map(|picker| picker.query.as_str()), Some("mode"));
+
+        let mut app = scrolled_app();
+        app.commands = Some(CommandPalette { selected: 0 });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.commands.is_some());
+
+        let mut app = scrolled_app();
+        app.theme_picker = Some(ThemePicker { selected: 0 });
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.theme_picker.is_some());
+
+        let mut app = scrolled_app();
+        app.compact = Some(crate::compact::CompactPopup::default());
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        assert!(app.compact.is_some());
+
+        let mut app = scrolled_app();
+        app.settings = Some(Settings::new(None, None));
+        app.handle_key(alt_g());
+        assert_eq!(app.scroll, 0);
+        let settings = app.settings.as_ref().unwrap();
+        assert!(settings.input.is_empty());
+        assert!(settings.result.is_none());
+        assert_eq!(app.input, "still typing");
+    }
+
+    #[test]
     fn ctrl_enter_with_open_slash_popup_jumps_without_running_it() {
         let mut app = scrolled_app();
         app.input = "/mod".into();
@@ -3277,6 +3881,9 @@ mod settings_tests {
         let mut app = App::new();
         app.screen = Screen::Chat;
         app.settings = Some(Settings::new(Some(path.clone()), None));
+        // The popup opens on Task settings; move to the OpenRouter key.
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
         (app, path)
     }
 
@@ -3286,6 +3893,27 @@ mod settings_tests {
 
     fn draft(app: &App) -> &str {
         app.settings.as_ref().unwrap().input.as_str()
+    }
+
+    #[test]
+    fn opened_settings_save_to_the_test_directory() {
+        let path = config::credentials_path().unwrap();
+        // Checked before writing, so a broken isolation cannot cost a real key.
+        assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
+        assert!(config::user_config_dir().is_none_or(|real| !path.starts_with(real)));
+        config::save_openrouter_key(&path, "sk-or-v1-testold").unwrap();
+
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.open_settings();
+        // The popup opens on Task settings; move to the OpenRouter key.
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        app.handle_input(InputEvent::Paste("sk-or-v1-testnew".into()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert!(app.settings.is_none());
+        assert_eq!(config::load_openrouter_key(&path).as_deref(), Some("sk-or-v1-testnew"));
     }
 
     #[test]
@@ -3424,12 +4052,19 @@ mod settings_tests {
         for provider in ProviderId::ALL {
             let (mut app, path) = app(&format!("mic-{}", provider.slug()), "");
             app.provider = provider;
+            // The larger popup covers the mic, so close it before looking at the icon.
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert!(slashed(&mut app), "{provider:?}");
+            app.settings = Some(Settings::new(Some(path.clone()), None));
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Right, KeyModifiers::NONE);
             app.handle_input(InputEvent::Paste("sk-or-v1-testnew000000wxyz".into()));
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(!slashed(&mut app), "{provider:?}");
             // Not `open_settings`, which would edit the user's own credentials.
             app.settings = Some(Settings::new(Some(path.clone()), None));
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Right, KeyModifiers::NONE);
             app.settings.as_mut().unwrap().input = String::new().into();
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(slashed(&mut app), "{provider:?}");
@@ -3563,4 +4198,291 @@ mod settings_tests {
         }
         assert!(seen > 0);
     }
+    /// An app with the settings popup open on a temporary config and
+    /// credentials file.
+    fn tasks_app(name: &str, config_text: &str) -> (App, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir()
+            .join(format!("dani-settings-tasks-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, config_text).unwrap();
+        let credentials = dir.join("credentials.toml");
+        config::save_openrouter_key(&credentials, "sk-or-v1-testold").unwrap();
+        let saved: Config = toml::from_str(config_text).unwrap_or_default();
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.provider = ProviderId::Claude;
+        app.settings = Some(Settings::with_config(
+            Some(credentials.clone()),
+            None,
+            Some(config_path.clone()),
+            saved.tasks,
+        ));
+        (app, config_path, credentials)
+    }
+
+    #[test]
+    fn settings_open_on_task_settings_and_navigation_moves_between_sidebar_and_pane() {
+        let (mut app, _, _) = tasks_app("nav", "provider = \"claude\"\n");
+        let settings = app.settings.as_ref().unwrap();
+        assert_eq!(settings.section, SettingsSection::Tasks);
+        assert_eq!(settings.focus, SettingsFocus::Sidebar);
+        assert!(settings.config_path.is_some());
+
+        let rows = render(&mut app).join("\n");
+        assert!(rows.contains("Task settings"), "{rows}");
+        assert!(rows.contains("OpenRouter API key"), "{rows}");
+        assert!(rows.contains("Default model for general"), "{rows}");
+        assert!(rows.contains("Default model for coder"), "{rows}");
+        assert!(rows.contains("Default model for reviewer"), "{rows}");
+        assert!(rows.contains("default (provider default)"), "{rows}");
+        assert!(rows.contains("Auto squash merge after reviewer approval"), "{rows}");
+        assert!(rows.contains("Off"), "{rows}");
+        assert!(rows.contains("[ Save ]"), "{rows}");
+        assert!(!rows.contains("On"));
+
+        // Up/Down wrap between the sidebar sections.
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::OpenRouter);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::Tasks);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::OpenRouter);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::Tasks);
+
+        // Right/Enter enter the pane; Left/Tab go back to the sidebar.
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().focus, SettingsFocus::Pane);
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().focus, SettingsFocus::Sidebar);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().focus, SettingsFocus::Pane);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().focus, SettingsFocus::Sidebar);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().focus, SettingsFocus::Pane);
+
+        // Clicking a sidebar section selects it.
+        render(&mut app);
+        let openrouter = app.settings.as_ref().unwrap().section_areas[1].get();
+        assert!(openrouter.width > 0 && openrouter.height > 0);
+        click(&mut app, openrouter.x + 1, openrouter.y);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::OpenRouter);
+        assert_eq!(app.settings.as_ref().unwrap().focus, SettingsFocus::Sidebar);
+        let rows = render(&mut app).join("\n");
+        assert!(rows.contains("In use: file ("), "{rows}");
+        assert!(rows.contains("[ Save ]"), "{rows}");
+
+        let tasks = app.settings.as_ref().unwrap().section_areas[0].get();
+        click(&mut app, tasks.x + 1, tasks.y);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::Tasks);
+        // Esc closes without saving anything.
+        click(&mut app, openrouter.x + 1, openrouter.y);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.settings.is_none());
+    }
+
+    #[test]
+    fn task_settings_toggles_and_models_save_and_preserve_other_config() {
+        let config_text = "provider = \"claude\"\nmodel = \"claude-sonnet-5-6\"\ntheme = \"midnight\"\nworktrees = \"~/trees\"\n\n[hand]\nvalue = 3\n";
+        let (mut app, config_path, credentials) = tasks_app("task-save", config_text);
+        let credentials_before = std::fs::read_to_string(&credentials).unwrap();
+
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(app.settings.as_ref().unwrap().current_task_control(), TaskControl::AutoSquashMerge);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().tasks.auto_squash_merge);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().tasks.auto_clean_worktree);
+
+        // General model: cross-provider picker with search.
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        }
+        assert_eq!(app.settings.as_ref().unwrap().current_task_control(), TaskControl::GeneralModel);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().task_picker.is_some());
+        for ch in "gemini-helium".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let picker = app.settings.as_ref().unwrap().task_picker.as_ref();
+        assert!(picker.is_none());
+        let general = app.settings.as_ref().unwrap().tasks.general.unwrap();
+        assert_eq!((general.provider, general.id), (ProviderId::Antigravity, "gemini-helium"));
+
+        // Coder model, from another provider than the main chat.
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        for ch in "deepseek-v4.1-flash".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        // Backspace edits the search query before Enter picks.
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let coder = app.settings.as_ref().unwrap().tasks.coder.unwrap();
+        assert_eq!((coder.provider, coder.id), (ProviderId::OpencodeGo, "deepseek-v4.1-flash"));
+
+        // Esc closes the picker without touching the popup.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().task_picker.is_some());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().task_picker.is_none());
+        assert!(app.settings.is_some());
+
+        // Reviewer stays at the explicit default.
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(app.settings.as_ref().unwrap().current_task_control(), TaskControl::Save);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.is_none());
+        assert_eq!(app.active_notice(), Some("Task settings saved"));
+
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        let table: toml::Table = text.parse().unwrap();
+        assert_eq!(table["provider"].as_str(), Some("claude"), "{text}");
+        assert_eq!(table["model"].as_str(), Some("claude-sonnet-5-6"), "{text}");
+        assert_eq!(table["theme"].as_str(), Some("midnight"), "{text}");
+        assert_eq!(table["worktrees"].as_str(), Some("~/trees"), "{text}");
+        assert_eq!(table["hand"]["value"].as_integer(), Some(3), "{text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            parsed.tasks.default_general.as_deref(),
+            Some("antigravity/gemini-helium")
+        );
+        assert_eq!(
+            parsed.tasks.default_coder.as_deref(),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
+        assert_eq!(parsed.tasks.default_reviewer, None);
+        assert!(parsed.tasks.auto_squash_merge && parsed.tasks.auto_clean_worktree);
+        assert_eq!(app.board.settings, parsed.tasks);
+        assert_eq!(app.main_context().tasks, parsed.tasks);
+        assert_eq!(app.next_snapshot, 0);
+        assert_eq!(std::fs::read_to_string(&credentials).unwrap(), credentials_before);
+
+        // Reopening and pressing Esc discards unsaved edits.
+        app.settings = Some(Settings::with_config(
+            Some(credentials.clone()),
+            None,
+            Some(config_path.clone()),
+            parsed.tasks.clone(),
+        ));
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.settings.as_ref().unwrap().tasks.auto_squash_merge);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.settings.is_none());
+        assert_eq!(app.board.settings, parsed.tasks);
+        let after: Config = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(after.tasks, parsed.tasks);
+    }
+
+    #[test]
+    fn model_can_be_set_back_to_provider_default_and_ctrl_s_saves() {
+        let config_text = "provider = \"claude\"\n[tasks]\ndefault_general = \"claude/claude-opus-5-6\"\nauto_squash_merge = true\n";
+        let (mut app, config_path, _) = tasks_app("default-model", config_text);
+        assert_eq!(
+            app.settings.as_ref().unwrap().tasks.general.map(|model| model.id),
+            Some("claude-opus-5-6")
+        );
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let picker = app.settings.as_ref().unwrap().task_picker.as_ref().unwrap();
+        let entries = picker.entries();
+        // The picker starts on the currently set model.
+        assert_eq!(entries[picker.selected].map(|model| model.id), Some("claude-opus-5-6"));
+        for ch in "default".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().tasks.general.is_none());
+        assert_eq!(
+            app.settings.as_ref().unwrap().tasks.value(TaskControl::GeneralModel),
+            "default (provider default)"
+        );
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(app.settings.is_none());
+        let parsed: Config = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(parsed.tasks.default_general, None);
+        assert!(parsed.tasks.auto_squash_merge);
+    }
+
+    #[test]
+    fn clicking_save_in_task_settings_persists_toggles() {
+        let (mut app, config_path, _) = tasks_app("click-task-save", "provider = \"claude\"\n");
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().tasks.auto_clean_worktree);
+        render(&mut app);
+        let save = app.settings.as_ref().unwrap().save_area.get();
+        assert!(save.width > 0 && save.height > 0);
+        click(&mut app, save.x + 1, save.y);
+        assert!(app.settings.is_none());
+        assert_eq!(app.active_notice(), Some("Task settings saved"));
+        let parsed: Config = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(parsed.tasks.auto_clean_worktree);
+        assert!(!parsed.tasks.auto_squash_merge);
+    }
+
+    #[test]
+    fn a_failed_task_settings_save_keeps_the_popup_open() {
+        let dir = std::env::temp_dir()
+            .join(format!("dani-settings-tasks-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, "[broken").unwrap();
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.settings = Some(Settings::with_config(
+            None,
+            None,
+            Some(config_path.clone()),
+            config::TaskSettings::default(),
+        ));
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(app.settings.is_some());
+        let result = app.settings.as_ref().unwrap().result.clone().unwrap();
+        assert!(result.starts_with("Could not save task settings"), "{result}");
+        assert!(app.active_notice().is_some_and(|notice| notice.starts_with("Could not save task settings")));
+        assert_eq!(app.board.settings, config::TaskSettings::default());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "[broken");
+    }
+
+    #[test]
+    fn clicking_the_selected_sidebar_section_closes_the_model_picker() {
+        let (mut app, _, _) = tasks_app("picker-click", "provider = \"claude\"\n");
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().task_picker.is_some());
+        render(&mut app);
+        let tasks = app.settings.as_ref().unwrap().section_areas[0].get();
+        click(&mut app, tasks.x + 1, tasks.y);
+        let settings = app.settings.as_ref().unwrap();
+        assert!(settings.task_picker.is_none());
+        assert_eq!(settings.focus, SettingsFocus::Sidebar);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::OpenRouter);
+    }
+
 }

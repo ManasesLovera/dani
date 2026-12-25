@@ -1,17 +1,20 @@
+use unicode_width::UnicodeWidthStr;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
 
 use crate::app::{
-    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Screen, Settings, SlashCommand,
-    ThemePicker,
+    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Screen, Settings, SettingsFocus,
+    SettingsSection, SlashCommand, TaskControl, TaskModelPicker, ThemePicker,
 };
 use crate::catalog::{self, ProviderId};
 use crate::claude_view;
+use crate::compact::CompactPopup;
+use crate::input_box::Input;
 use crate::logo;
 use crate::markdown::{self, LinkRegion};
 use crate::question_view;
@@ -47,8 +50,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.screen_area = frame.area();
     app.overlay.set(Rect::default());
     app.mic_area = Rect::default();
+    app.jump_area.set(Rect::default());
     if let Some(settings) = &app.settings {
         settings.save_area.set(Rect::default());
+        for area in &settings.section_areas {
+            area.set(Rect::default());
+        }
     }
 
     match app.screen {
@@ -78,6 +85,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_settings(frame, app, settings, theme);
     } else if let Some(sessions) = &app.sessions {
         crate::session_picker::draw(frame, app, sessions, theme);
+    } else if let Some(popup) = &app.compact
+        && app.open_question().is_none()
+    {
+        draw_compact(frame, app, popup, theme);
     } else if let Some(theme_picker) = &app.theme_picker {
         draw_theme_picker(frame, app, theme_picker, theme);
     } else if let Some(picker) = &app.picker {
@@ -724,9 +735,13 @@ fn chat_header(app: &App, theme: Theme) -> Vec<Line<'static>> {
 
 pub fn provider_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
     if app.provider == ProviderId::Claude {
-        claude_view::transcript_lines(app, theme, width)
+        let (mut lines, links) = claude_view::transcript_lines(app, theme, width);
+        let from = lines.len();
+        compacting_line(app, theme, &mut lines);
+        patch_dynamic_lines(&mut lines[from..], app.spinner(), blink_glyph(app.tick));
+        (lines, links)
     } else {
-        let (mut lines, links) = transcript_lines(app, theme, width);
+        let (mut lines, links) = provider_lines_marked(app, theme, width);
         patch_dynamic_lines(&mut lines, app.spinner(), blink_glyph(app.tick));
         (lines, links)
     }
@@ -737,11 +752,30 @@ fn provider_lines_marked(
     theme: Theme,
     width: u16,
 ) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
-    if app.provider == ProviderId::Claude {
+    let (mut lines, links) = if app.provider == ProviderId::Claude {
         claude_view::transcript_lines_marked(app, theme, width)
     } else {
         transcript_lines(app, theme, width)
-    }
+    };
+    compacting_line(app, theme, &mut lines);
+    (lines, links)
+}
+
+fn compacting_line(app: &App, theme: Theme, lines: &mut Vec<Line<'static>>) {
+    let Some(job) = &app.compacting else {
+        return;
+    };
+    lines.push(Line::from(vec![
+        Span::styled(SPINNER_MARKER, Style::default().fg(theme.quota)),
+        Span::styled(
+            format!(
+                " Compacting with {} ({})… (esc to cancel)",
+                job.model.short,
+                job.model.provider.label()
+            ),
+            Style::default().fg(theme.muted),
+        ),
+    ]));
 }
 
 pub(crate) fn blink_glyph(tick: u64) -> &'static str {
@@ -1006,6 +1040,7 @@ fn messages_fingerprint(app: &App) -> u64 {
             app.running_tool.is_some() as u8,
             app.pending_tool.is_some() as u8,
             app.question.is_some() as u8,
+            app.compacting.is_some() as u8,
         ],
     );
     for message in &app.messages {
@@ -1214,10 +1249,12 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
     draw_jump_to_bottom(frame, app, area, theme);
 }
 
-const JUMP_TO_BOTTOM: &str = " Jump to bottom (ctrl+enter) ↓ ";
+const JUMP_TO_BOTTOM: &str = " Jump to bottom (alt+g) ↓ ";
 
-/// A Claude Code style pill over the bottom of the transcript while scrolled up.
+/// A clickable Claude Code style pill over the bottom of the transcript while
+/// scrolled up. `alt+g` and clicking it jump to the bottom.
 fn draw_jump_to_bottom(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
+    app.jump_area.set(Rect::default());
     if app.scroll == 0 || area.height == 0 {
         return;
     }
@@ -1227,7 +1264,11 @@ fn draw_jump_to_bottom(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
     }
     let x = area.x + (area.width - width) / 2;
     let pill = Rect::new(x, area.bottom() - 1, width, 1);
-    let style = Style::default().fg(theme.muted).bg(theme.panel);
+    app.jump_area.set(pill);
+    let style = Style::default()
+        .fg(theme.highlight_fg())
+        .bg(theme.accent)
+        .add_modifier(Modifier::BOLD);
     frame.render_widget(Clear, pill);
     frame.render_widget(Paragraph::new(Span::styled(JUMP_TO_BOTTOM, style)), pill);
 }
@@ -2614,10 +2655,178 @@ fn draw_antigravity_picker(frame: &mut Frame, app: &App, picker: &Picker, theme:
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// The `/compact` popup, framed as each harness frames its model picker.
+fn draw_compact(frame: &mut Frame, app: &App, popup: &CompactPopup, theme: Theme) {
+    let screen = frame.area();
+    let inner = match app.provider {
+        ProviderId::Claude => {
+            let height = screen.height.min(20);
+            let sheet = Rect::new(screen.x, screen.bottom() - height, screen.width, height);
+            frame.render_widget(Clear, sheet);
+            app.overlay.set(sheet);
+            let block = Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(theme.border))
+                .padding(Padding::horizontal(2));
+            let inner = block.inner(sheet);
+            frame.render_widget(block, sheet);
+            inner
+        }
+        ProviderId::OpencodeGo => {
+            let width = screen.width.min(80);
+            let height = screen.height.min(22);
+            let area = Rect::new(
+                screen.x + (screen.width - width) / 2,
+                screen.y + (screen.height - height) / 2,
+                width,
+                height,
+            );
+            frame.render_widget(Clear, area);
+            app.overlay.set(area);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(" OpenCode Go · Compact ")
+                .border_style(Style::default().fg(theme.border))
+                .style(Style::default().bg(theme.panel));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            inner
+        }
+        ProviderId::Antigravity => {
+            frame.render_widget(Clear, screen);
+            app.overlay.set(screen);
+            frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), screen);
+            Block::default().padding(Padding::new(2, 2, 1, 1)).inner(screen)
+        }
+    };
+
+    let [title, search, list, label, field, error, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let muted = Style::default().fg(theme.muted);
+    let fg = Style::default().fg(theme.fg);
+    let accent = Style::default().fg(theme.accent);
+
+    frame.render_widget(
+        Paragraph::new(Span::styled("Compact conversation with", fg.add_modifier(Modifier::BOLD))),
+        title,
+    );
+    frame.render_widget(
+        Paragraph::new(field_line(
+            "Search: ",
+            &popup.query,
+            search.width,
+            !popup.editing_instructions,
+            "type to filter",
+            theme,
+        )),
+        search,
+    );
+
+    let models = popup.models();
+    let selected = popup.selected.min(models.len().saturating_sub(1));
+    let rows = list.height.max(1) as usize;
+    let offset = popup.offset.get().clamp((selected + 1).saturating_sub(rows), selected);
+    popup.offset.set(offset);
+    popup.list_area.set(list);
+    let mut lines: Vec<Line> = models
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(rows)
+        .map(|(index, model)| {
+            let style = if index == selected { accent.add_modifier(Modifier::BOLD) } else { fg };
+            let mut spans = vec![
+                Span::styled(if index == selected { "> " } else { "  " }, accent),
+                Span::styled(format!("{:<13}{}", model.provider.label(), model.short), style),
+            ];
+            if model.provider == app.provider && model.id == app.model {
+                spans.push(Span::styled("  ✓", Style::default().fg(theme.ok)));
+            }
+            if !app.auth_status[model.provider.index()].is_ready() {
+                spans.push(Span::styled("  missing auth", Style::default().fg(theme.warn)));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("  No matching models", muted)));
+    }
+    frame.render_widget(Paragraph::new(lines), list);
+
+    frame.render_widget(
+        Paragraph::new(Span::styled("Additional instructions (optional)", muted)),
+        label,
+    );
+    popup.input_area.set(field);
+    frame.render_widget(
+        Paragraph::new(field_line(
+            "› ",
+            &popup.instructions,
+            field.width,
+            popup.editing_instructions,
+            "what the summary should keep or focus on",
+            theme,
+        )),
+        field,
+    );
+    if let Some(message) = &popup.error {
+        frame.render_widget(
+            Paragraph::new(Span::styled(message.clone(), Style::default().fg(theme.warn))),
+            error,
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Span::styled("↑↓ model · tab field · enter compact · esc cancel", muted)),
+        hint,
+    );
+}
+
+/// A one-line text field, scrolled so that its cursor stays in view.
+fn field_line(
+    prefix: &'static str,
+    input: &Input,
+    width: u16,
+    focused: bool,
+    placeholder: &'static str,
+    theme: Theme,
+) -> Line<'static> {
+    let text = input.as_str();
+    let cursor = input.cursor();
+    let room = (width as usize).saturating_sub(prefix.width() + 1);
+    let mut start = 0;
+    while text[start..cursor].width() > room {
+        start += text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    let style = Style::default().fg(theme.fg);
+    let mut spans = vec![
+        Span::styled(prefix, Style::default().fg(theme.accent)),
+        Span::styled(text[start..cursor].to_string(), style),
+    ];
+    let mut rest = text[cursor..].chars();
+    if focused {
+        let under = rest.next().unwrap_or(' ').to_string();
+        spans.push(Span::styled(under, style.add_modifier(Modifier::REVERSED)));
+    }
+    spans.push(Span::styled(rest.as_str().to_string(), style));
+    if text.is_empty() {
+        spans.push(Span::styled(placeholder, Style::default().fg(theme.muted)));
+    }
+    Line::from(spans)
+}
+
 fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme) {
     let screen = frame.area();
-    let width = screen.width.min(72);
-    let height = screen.height.min(15);
+    let width = screen.width.min(88);
+    let height = screen.height.min(20);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
@@ -2635,11 +2844,59 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
         .style(Style::default().bg(theme.panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
+    // Left sidebar with the sections, right pane with the selected one.
+    let sidebar_width = (inner.width / 3).clamp(10, 26).min(inner.width);
+    let columns =
+        Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)]).split(inner);
+    let sidebar_block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(theme.border));
+    let sidebar = sidebar_block.inner(columns[0]);
+    frame.render_widget(sidebar_block, columns[0]);
+    let pane = columns[1];
+
+    for (index, section) in SettingsSection::ALL.iter().enumerate() {
+        if index as u16 >= sidebar.height {
+            break;
+        }
+        let row = Rect::new(sidebar.x, sidebar.y + index as u16, sidebar.width, 1);
+        settings.section_areas[index].set(row);
+        let selected = *section == settings.section;
+        let marker = if selected { "› " } else { "  " };
+        let style = if selected && settings.focus == SettingsFocus::Sidebar {
+            Style::default()
+                .fg(theme.highlight_fg())
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if selected {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(format!("{marker}{}", section.title()), style))),
+            row,
+        );
+    }
+
+    match settings.section {
+        SettingsSection::Tasks => draw_task_settings(frame, settings, pane, theme),
+        SettingsSection::OpenRouter => draw_openrouter_settings(frame, settings, pane, theme),
+    }
+}
+
+fn draw_openrouter_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme: Theme) {
+    if pane.width == 0 || pane.height == 0 {
+        return;
+    }
     // One bullet per character, scrolled so that the cursor stays in view.
     let count = settings.input.chars().count();
     let cursor = settings.input[..settings.input.cursor()].chars().count();
-    let room = (inner.width as usize).saturating_sub(3).max(1);
+    let room = (pane.width as usize).saturating_sub(3).max(1);
     let start = (cursor + 1).saturating_sub(room);
     let bullets = |from: usize, to: usize| "•".repeat(to.saturating_sub(from));
     let end = count.min(start + room);
@@ -2663,7 +2920,7 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
         Constraint::Length(1),
         Constraint::Length(2),
     ])
-    .split(inner);
+    .split(pane);
     let lines = vec![
         Line::from(Span::styled(
             "OpenRouter API key",
@@ -2701,10 +2958,221 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
         button,
     );
     let hints = vec![
-        Line::from(Span::styled("enter save · esc cancel", muted)),
+        Line::from(Span::styled("enter save · tab sidebar · esc cancel", muted)),
         Line::from(Span::styled("ctrl+u clear · ctrl+t test", muted)),
     ];
     frame.render_widget(Paragraph::new(hints), chunks[2]);
+}
+
+fn draw_task_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme: Theme) {
+    if pane.width == 0 || pane.height == 0 {
+        return;
+    }
+    if let Some(picker) = &settings.task_picker {
+        draw_task_model_picker(frame, settings, picker, pane, theme);
+        return;
+    }
+    if pane.width < 2 {
+        return;
+    }
+    let inner = Rect {
+        x: pane.x + 1,
+        width: pane.width - 1,
+        ..pane
+    };
+    let muted = Style::default().fg(theme.muted);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .split(inner);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            settings.section.title(),
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(settings.section.description(), muted)),
+        Line::from(""),
+    ];
+    // Line ranges of every control, so the selected one can be scrolled into
+    // view on short terminals.
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(TaskControl::ALL.len());
+    for (index, control) in TaskControl::ALL.iter().enumerate() {
+        if *control == TaskControl::Save {
+            ranges.push((0, 0));
+            continue;
+        }
+        let start = lines.len();
+        let selected = index == settings.task_control;
+        let marker = if selected { "› " } else { "  " };
+        let label_style = if selected && settings.focus == SettingsFocus::Pane {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::default().fg(theme.accent)),
+            Span::styled(control.label(), label_style),
+        ]));
+        let value_style = if selected { Style::default().fg(theme.accent2) } else { muted };
+        lines.push(Line::from(vec![
+            Span::styled("    ", muted),
+            Span::styled(settings.tasks.value(*control), value_style),
+        ]));
+        ranges.push((start, lines.len()));
+    }
+    if let Some(result) = &settings.result {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(result.clone(), Style::default().fg(theme.accent2))));
+    }
+
+    let viewport = chunks[0].height as usize;
+    let measure = |count: usize| -> usize {
+        Paragraph::new(lines[..count].to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(chunks[0].width)
+    };
+    let total = measure(lines.len());
+    let selected = settings.task_control.min(TaskControl::ALL.len().saturating_sub(1));
+    let scroll = if TaskControl::ALL.get(selected) == Some(&TaskControl::Save) {
+        total.saturating_sub(viewport)
+    } else {
+        let (start, end) = ranges.get(selected).copied().unwrap_or((0, 0));
+        let start_row = measure(start);
+        let end_row = measure(end);
+        let mut scroll = end_row.saturating_sub(viewport);
+        if start_row < scroll {
+            scroll = start_row;
+        }
+        scroll
+    }
+    .min(total.saturating_sub(viewport));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        chunks[0],
+    );
+
+    let label = "[ Save ]";
+    let button = Rect {
+        width: (label.chars().count() as u16).min(chunks[1].width),
+        ..chunks[1]
+    };
+    settings.save_area.set(button);
+    let save_selected =
+        settings.focus == SettingsFocus::Pane && settings.current_task_control() == TaskControl::Save;
+    let save_style = if save_selected {
+        Style::default()
+            .fg(theme.highlight_fg())
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default()
+            .fg(theme.highlight_fg())
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(label, save_style))),
+        button,
+    );
+    let hints = if settings.focus == SettingsFocus::Sidebar {
+        vec![
+            Line::from(Span::styled("↑/↓ section · → pane", muted)),
+            Line::from(Span::styled("ctrl+s save · esc cancel", muted)),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled("↑/↓ select · enter change", muted)),
+            Line::from(Span::styled("ctrl+s save · esc cancel", muted)),
+        ]
+    };
+    frame.render_widget(Paragraph::new(hints), chunks[2]);
+}
+
+fn draw_task_model_picker(
+    frame: &mut Frame,
+    settings: &Settings,
+    picker: &TaskModelPicker,
+    pane: Rect,
+    theme: Theme,
+) {
+    if pane.width < 3 || pane.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, pane);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(format!(" {} ", picker.control.label()))
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.panel));
+    let inner = block.inner(pane);
+    frame.render_widget(block, pane);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let muted = Style::default().fg(theme.muted);
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let search = Line::from(vec![
+        Span::styled("Search: ", muted),
+        Span::styled(picker.query.clone(), Style::default().fg(theme.fg)),
+        Span::styled("▌", Style::default().fg(theme.accent)),
+    ]);
+    frame.render_widget(Paragraph::new(search), chunks[0]);
+
+    let entries = picker.entries();
+    let current = settings.tasks.model(picker.control);
+    let items: Vec<ListItem> = entries
+        .iter()
+        .map(|entry| match entry {
+            None => ListItem::new(Line::from(Span::styled(
+                "default (provider default)",
+                Style::default().fg(theme.fg),
+            ))),
+            Some(model) => {
+                let is_current = current.is_some_and(|current| {
+                    current.provider == model.provider && current.id == model.id
+                });
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{}/{}", model.provider.slug(), model.id),
+                        Style::default().fg(theme.fg),
+                    ),
+                    Span::styled(format!("  {}", model.blurb), muted),
+                ];
+                if is_current {
+                    spans.push(Span::styled("  ✓", Style::default().fg(theme.ok)));
+                }
+                ListItem::new(Line::from(spans))
+            }
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .bg(theme.accent)
+                .fg(theme.highlight_fg())
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default();
+    if !entries.is_empty() {
+        state.select(Some(picker.selected.min(entries.len() - 1)));
+    }
+    frame.render_stateful_widget(list, chunks[1], &mut state);
+
+    let hint = Line::from(Span::styled("type to filter · enter pick · esc back", muted));
+    frame.render_widget(Paragraph::new(hint), chunks[2]);
 }
 
 fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette, theme: Theme) {
@@ -2909,6 +3377,7 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
         || app.theme_picker.is_some()
         || app.settings.is_some()
         || app.sessions.is_some()
+        || app.compact.is_some()
     {
         return;
     }
@@ -3009,11 +3478,15 @@ mod layout_tests {
     use ratatui::backend::TestBackend;
 
     fn screen(app: &mut App) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        screen_at(app, 40, 20)
+    }
+
+    fn screen_at(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, app)).unwrap();
         let buffer = terminal.backend().buffer();
-        (0..20)
-            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
     }
 
@@ -3371,9 +3844,11 @@ mod layout_tests {
             let mut app = chat(provider, "hi");
             let env = Some("sk-or-v1-testsecret0000wxyz".to_string());
             let mut settings = Settings::new(None, env);
+            settings.section = SettingsSection::OpenRouter;
+            settings.focus = SettingsFocus::Pane;
             settings.input = "sk-or-v1-testdraft".into();
             app.settings = Some(settings);
-            let rows = screen(&mut app).join("\n");
+            let rows = screen_at(&mut app, 80, 24).join("\n");
             assert!(rows.contains("env (sk-or-v1-…wxyz)"), "{rows}");
             assert!(rows.contains(&"•".repeat(18)), "{rows}");
             assert!(rows.contains("[ Save ]"), "{rows}");
@@ -3391,14 +3866,56 @@ mod layout_tests {
                 )),
                 None,
             );
+            settings.section = SettingsSection::OpenRouter;
+            settings.focus = SettingsFocus::Pane;
             settings.input = "sk-or-v1-testdraft".into();
             settings.result =
                 Some("Could not save the OpenRouter key: invalid TOML file".to_string());
             app.settings = Some(settings);
-            let rows = screen(&mut app).join("\n");
+            let rows = screen_at(&mut app, 80, 24).join("\n");
             assert!(rows.contains("[ Save ]"), "{provider:?}: {rows}");
             assert!(rows.contains("Could not save"), "{provider:?}: {rows}");
             assert!(rows.contains("invalid TOML"), "{provider:?}: {rows}");
+        }
+    }
+
+    #[test]
+    fn settings_task_section_lists_options_and_survives_tiny_terminals() {
+        let mut app = chat(ProviderId::Claude, "hi");
+        let settings =
+            Settings::with_config(None, None, None, crate::config::TaskSettings::default());
+        app.settings = Some(settings);
+        let rows = screen_at(&mut app, 90, 24).join("\n");
+        for text in [
+            "Task settings",
+            "OpenRouter API key",
+            "Default model for general",
+            "Default model for coder",
+            "Default model for reviewer",
+            "default (provider default)",
+            "Auto squash merge after reviewer approval",
+            "Auto clean worktree after PR is merged",
+            "Off",
+            "[ Save ]",
+        ] {
+            assert!(rows.contains(text), "missing {text:?}:\n{rows}");
+        }
+        assert!(app.overlay.get().width > 0 && app.overlay.get().height > 0);
+
+        // On a short terminal the selected control scrolls into view.
+        {
+            let settings = app.settings.as_mut().unwrap();
+            settings.task_control = 4;
+            settings.focus = SettingsFocus::Pane;
+            settings.tasks.auto_clean_worktree = true;
+            let rows = screen_at(&mut app, 60, 12).join("\n");
+            assert!(rows.contains("Auto clean worktree"), "{rows}");
+            assert!(rows.contains("On"), "{rows}");
+            assert!(!rows.contains("[ Save ]") || rows.contains("ctrl+s save"), "{rows}");
+        }
+        app.settings.as_mut().unwrap().open_task_picker(TaskControl::CoderModel);
+        for (width, height) in [(1, 1), (8, 4), (20, 6), (40, 12), (40, 20), (90, 24)] {
+            let _ = screen_at(&mut app, width, height);
         }
     }
 
@@ -3412,15 +3929,19 @@ mod layout_tests {
                 !rows.iter().any(|row| row.contains("Jump to bottom")),
                 "{provider:?}: {rows:#?}"
             );
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
 
             app.scroll = 10;
             let rows = screen(&mut app);
             let pill = rows
                 .iter()
-                .position(|row| row.contains("Jump to bottom (ctrl+enter) ↓"))
+                .position(|row| row.contains("Jump to bottom (alt+g) ↓"))
                 .unwrap_or_else(|| panic!("{provider:?}: {rows:#?}"));
             // Near the bottom of the transcript, not over the input or footer.
             assert!(pill >= 10 && pill < 20, "{provider:?}: {pill}\n{rows:#?}");
+            let area = app.jump_area.get();
+            assert_eq!(area.y as usize, pill, "{provider:?}");
+            assert!(area.width > 0 && area.height == 1, "{provider:?}: {area:?}");
 
             app.scroll = 0;
             let rows = screen(&mut app);
@@ -3428,6 +3949,123 @@ mod layout_tests {
                 !rows.iter().any(|row| row.contains("Jump to bottom")),
                 "{provider:?}: {rows:#?}"
             );
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_the_jump_to_bottom_pill_jumps_and_clears_selection() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            for streaming in [false, true] {
+                let mut app = chat(provider, &text.join("\n"));
+                app.input = "draft".into();
+                app.scroll = 10;
+                app.streaming = streaming;
+                let rows = screen(&mut app);
+                let pill = app.jump_area.get();
+                assert!(!pill.is_empty(), "{provider:?}: {rows:#?}");
+
+                // Clicking transcript text starts a selection as before.
+                let (x, y) = find(&rows, "item");
+                assert!(!pill.contains((x, y).into()), "{provider:?}");
+                mouse(&mut app, MouseKind::Down, x, y);
+                assert!(app.selection.is_some(), "{provider:?}");
+                assert_eq!(app.scroll, 10, "{provider:?}");
+
+                // Clicking the pill jumps, clears that selection and starts
+                // no new one.
+                let (px, py) = (pill.x + 1, pill.y);
+                mouse(&mut app, MouseKind::Down, px, py);
+                assert_eq!(app.scroll, 0, "{provider:?} streaming={streaming}");
+                assert!(app.selection.is_none(), "{provider:?} streaming={streaming}");
+                assert_eq!(app.input, "draft", "{provider:?}");
+                assert_eq!(app.streaming, streaming, "{provider:?}");
+                assert!(app.queue.is_empty(), "{provider:?}");
+                mouse(&mut app, MouseKind::Up, px, py);
+                assert!(app.selection.is_none(), "{provider:?}");
+
+                let rows = screen(&mut app);
+                assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+                assert!(
+                    !rows.iter().any(|row| row.contains("Jump to bottom")),
+                    "{provider:?}: {rows:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_the_pill_under_an_overlay_does_not_jump() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            screen(&mut app);
+            app.settings = Some(Settings::new(None, None));
+            slash_screen(&mut app, 40, 20);
+            let pill = app.jump_area.get();
+            let overlay = app.overlay.get();
+            let (px, py) = (pill.x + pill.width / 2, pill.y);
+            assert!(!pill.is_empty(), "{provider:?}");
+            assert!(
+                overlay.contains((px, py).into()),
+                "{provider:?}: overlay {overlay:?} pill {pill:?}"
+            );
+
+            mouse(&mut app, MouseKind::Down, px, py);
+            assert_eq!(app.scroll, 10, "{provider:?}");
+            assert!(app.settings.is_some(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn jump_area_is_cleared_when_the_pill_is_not_drawn() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            screen(&mut app);
+            assert!(!app.jump_area.get().is_empty(), "{provider:?}");
+
+            // Back at the bottom the pill is gone.
+            app.scroll = 0;
+            screen(&mut app);
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+
+            // Too narrow for the label.
+            app.scroll = 10;
+            let mut terminal = Terminal::new(TestBackend::new(20, 20)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert!(app.scroll > 0, "{provider:?}");
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+
+            // Short transcripts clamp scroll to zero and hide the pill too.
+            let mut app = chat(provider, "hi");
+            app.scroll = 10;
+            screen(&mut app);
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn jump_to_bottom_pill_looks_like_a_button() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            let theme = theme::active(provider, app.active_theme_choice());
+            let (_, buffer) = slash_screen(&mut app, 40, 20);
+            let pill = app.jump_area.get();
+            assert!(!pill.is_empty(), "{provider:?}");
+            let cell = &buffer[(pill.x + 1, pill.y)];
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (theme.highlight_fg(), theme.accent),
+                "{provider:?}"
+            );
+            assert!(cell.modifier.contains(Modifier::BOLD), "{provider:?}");
         }
     }
 

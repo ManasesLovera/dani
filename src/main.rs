@@ -3,6 +3,7 @@ mod app;
 mod auth;
 mod catalog;
 mod claude_view;
+mod compact;
 mod config;
 mod conversation;
 mod guard;
@@ -311,6 +312,7 @@ fn run<B: Backend>(
         app.poll_settings();
         app.poll_tool();
         app.poll_shell();
+        app.poll_compaction();
         app.poll_voice();
         app.poll_queue();
         app.poll_tasks();

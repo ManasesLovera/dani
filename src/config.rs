@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+use crate::catalog::{self, ModelInfo, ProviderId};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub provider: Option<String>,
@@ -13,6 +15,67 @@ pub struct Config {
     pub theme: Option<String>,
     /// Folder for the git worktrees of agents; `~/dev/worktrees` by default.
     pub worktrees: Option<String>,
+    /// Defaults for background tasks, edited in `/settings`.
+    #[serde(skip_serializing_if = "TaskSettings::is_empty")]
+    pub tasks: TaskSettings,
+}
+
+/// The settings of the tasks board. Models are stored as `<provider>/<id>` so
+/// that they mean the same whichever provider the main chat uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskSettings {
+    pub default_general: Option<String>,
+    pub default_coder: Option<String>,
+    pub default_reviewer: Option<String>,
+    pub auto_squash_merge: bool,
+    pub auto_clean_worktree: bool,
+}
+
+impl TaskSettings {
+    pub fn is_empty(&self) -> bool {
+        self.default_general.is_none()
+            && self.default_coder.is_none()
+            && self.default_reviewer.is_none()
+            && !self.auto_squash_merge
+            && !self.auto_clean_worktree
+    }
+
+    /// The model configured for an agent role, as it was written.
+    pub fn role_default(&self, role: &str) -> Option<&str> {
+        let value = match role {
+            "general" => self.default_general.as_deref(),
+            "coder" => self.default_coder.as_deref(),
+            "reviewer" => self.default_reviewer.as_deref(),
+            _ => None,
+        }?;
+        let value = value.trim();
+        (!value.is_empty()).then_some(value)
+    }
+
+    /// How a model is stored in `config.toml`.
+    pub fn model_key(model: &ModelInfo) -> String {
+        format!("{}/{}", model.provider.slug(), model.id)
+    }
+
+    /// The model a stored value names, or None when it is missing or unknown.
+    pub fn parse_model(stored: &str) -> Option<&'static ModelInfo> {
+        let stored = stored.trim();
+        if let Some((provider, id)) = stored.split_once('/') {
+            let provider = ProviderId::from_slug(provider.trim())?;
+            return catalog::find_model(provider, id.trim());
+        }
+        // Hand-edited bare ids are accepted when they name exactly one model.
+        let mut matching = catalog::models_matching(stored);
+        let first = matching.next()?;
+        matching.next().is_none().then_some(first)
+    }
+
+    /// The model a role should use, falling back to None for a missing or
+    /// invalid entry so callers keep their own default.
+    pub fn resolve_role_model(&self, role: &str) -> Option<&'static ModelInfo> {
+        Self::parse_model(self.role_default(role)?)
+    }
 }
 
 impl Config {
@@ -33,7 +96,32 @@ pub fn credentials_path() -> Option<PathBuf> {
     Some(config_dir()?.join("credentials.toml"))
 }
 
+#[cfg(not(test))]
 pub fn config_dir() -> Option<PathBuf> {
+    user_config_dir()
+}
+
+/// Tests never see the user's files: each test thread gets an empty directory
+/// of its own, so tests do not see each other's either.
+#[cfg(test)]
+pub fn config_dir() -> Option<PathBuf> {
+    thread_local! {
+        static DIR: PathBuf = {
+            let name = format!(
+                "dani-test-config-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            );
+            let dir = std::env::temp_dir().join(name);
+            // Left over from an earlier process with the same id.
+            let _ = fs::remove_dir_all(&dir);
+            dir
+        };
+    }
+    Some(DIR.with(PathBuf::clone))
+}
+
+pub(crate) fn user_config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
@@ -66,6 +154,43 @@ pub fn save(config: &Config) -> io::Result<()> {
 
     let text = toml::to_string_pretty(config)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    fs::write(path, text)
+}
+
+/// Writes the `[tasks]` table of a config file, keeping every other field and
+/// table, including ones edited by hand. An invalid file is left alone.
+pub fn save_tasks(path: &Path, tasks: &TaskSettings) -> io::Result<()> {
+    let invalid =
+        || io::Error::new(io::ErrorKind::InvalidData, "config.toml is not valid TOML");
+    let mut table: toml::Table = match fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => text.parse().map_err(|_| invalid())?,
+        Ok(_) => toml::Table::new(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+        Err(err) => return Err(err),
+    };
+
+    if tasks.is_empty() {
+        table.remove("tasks");
+    } else {
+        let mut section = toml::Table::new();
+        for (key, value) in [
+            ("default_general", &tasks.default_general),
+            ("default_coder", &tasks.default_coder),
+            ("default_reviewer", &tasks.default_reviewer),
+        ] {
+            if let Some(value) = value {
+                section.insert(key.into(), value.clone().into());
+            }
+        }
+        section.insert("auto_squash_merge".into(), tasks.auto_squash_merge.into());
+        section.insert("auto_clean_worktree".into(), tasks.auto_clean_worktree.into());
+        table.insert("tasks".into(), toml::Value::Table(section));
+    }
+
+    let text = toml::to_string_pretty(&table).map_err(|_| invalid())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     fs::write(path, text)
 }
 
@@ -151,6 +276,19 @@ mod tests {
     }
 
     #[test]
+    fn tests_never_resolve_the_users_config_directory() {
+        let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/dani"));
+        let real: Vec<PathBuf> = user_config_dir().into_iter().chain(home).collect();
+        for path in [config_dir(), config_path(), credentials_path()] {
+            let path = path.unwrap();
+            assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
+            assert!(real.iter().all(|real| !path.starts_with(real)), "{path:?}");
+        }
+        let other = std::thread::spawn(config_dir).join().unwrap();
+        assert_ne!(other, config_dir());
+    }
+
+    #[test]
     fn ensure_creates_an_empty_private_file_and_never_overwrites_it() {
         let path = temp("ensure");
         create_credentials(&path).unwrap();
@@ -191,5 +329,116 @@ mod tests {
         assert!(text.contains("[other]\ntoken = \"keep\""));
         assert_eq!(load_openrouter_key(&path).as_deref(), Some("sk-or-v1-test"));
         assert_eq!(mode(&path), 0o600);
+    }
+
+    fn config_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dani-config-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn task_settings_round_trip_and_old_files_still_load() {
+        let tasks = TaskSettings {
+            default_general: Some("claude/claude-opus-5-6".into()),
+            default_coder: Some("antigravity/gemini-helium".into()),
+            default_reviewer: None,
+            auto_squash_merge: true,
+            auto_clean_worktree: false,
+        };
+        let config = Config {
+            provider: Some("claude".into()),
+            model: Some("claude-sonnet-5-6".into()),
+            theme: Some("midnight".into()),
+            worktrees: Some("~/trees".into()),
+            tasks: tasks.clone(),
+        };
+        let text = toml::to_string_pretty(&config).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.provider.as_deref(), Some("claude"));
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(parsed.theme.as_deref(), Some("midnight"));
+        assert_eq!(parsed.worktrees.as_deref(), Some("~/trees"));
+        assert_eq!(parsed.tasks, tasks);
+
+        let old: Config = toml::from_str("provider = \"claude\"\nmodel = \"claude-sonnet-5-6\"\n").unwrap();
+        assert_eq!(old.tasks, TaskSettings::default());
+        assert!(old.tasks.is_empty());
+        // An empty TaskSettings does not add a table to old-looking configs.
+        assert!(!toml::to_string_pretty(&Config::default()).unwrap().contains("[tasks]"));
+    }
+
+    #[test]
+    fn stored_models_resolve_or_fall_back_gracefully() {
+        let tasks = TaskSettings {
+            default_general: Some("claude/claude-opus-5-6".into()),
+            default_coder: Some("antigravity/gemini-helium".into()),
+            default_reviewer: Some("nope/not-a-model".into()),
+            ..TaskSettings::default()
+        };
+        assert_eq!(
+            tasks.resolve_role_model("general").map(|m| (m.provider, m.id)),
+            Some((ProviderId::Claude, "claude-opus-5-6"))
+        );
+        assert_eq!(
+            tasks.resolve_role_model("coder").map(|m| (m.provider, m.id)),
+            Some((ProviderId::Antigravity, "gemini-helium"))
+        );
+        // Missing or invalid entries fall back to the caller's default.
+        assert!(tasks.resolve_role_model("reviewer").is_none());
+        assert!(TaskSettings::default().resolve_role_model("general").is_none());
+        assert!(TaskSettings::parse_model("claude/nope").is_none());
+        assert!(TaskSettings::parse_model("claude").is_none());
+        assert_eq!(
+            TaskSettings::parse_model("claude-opus-5-6").map(|m| m.id),
+            Some("claude-opus-5-6")
+        );
+        // Unknown bare ids are refused.
+        assert!(TaskSettings::parse_model("not-a-model").is_none());
+    }
+
+    #[test]
+    fn save_tasks_preserves_every_other_field_and_touches_no_credentials() {
+        let path = config_file("save-tasks");
+        let credentials = path.with_file_name("credentials.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "provider = \"claude\"\nmodel = \"claude-sonnet-5-6\"\ntheme = \"midnight\"\nworktrees = \"~/trees\"\n\n[hand]\nvalue = 3\n",
+        )
+        .unwrap();
+        save_openrouter_key(&credentials, "sk-or-v1-secret").unwrap();
+
+        let tasks = TaskSettings {
+            default_general: Some("claude/claude-opus-5-6".into()),
+            default_coder: Some("opencode-go/deepseek-v4.1-flash".into()),
+            default_reviewer: None,
+            auto_squash_merge: true,
+            auto_clean_worktree: true,
+        };
+        save_tasks(&path, &tasks).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("provider = \"claude\""), "{text}");
+        assert!(text.contains("model = \"claude-sonnet-5-6\""), "{text}");
+        assert!(text.contains("theme = \"midnight\""), "{text}");
+        assert!(text.contains("worktrees = \"~/trees\""), "{text}");
+        assert!(text.contains("[hand]"), "{text}");
+        assert!(text.contains("value = 3"), "{text}");
+        let loaded: Config = toml::from_str(&text).unwrap();
+        assert_eq!(loaded.tasks, tasks);
+        assert_eq!(load_openrouter_key(&credentials).as_deref(), Some("sk-or-v1-secret"));
+
+        // Clearing every task setting removes the table but keeps the rest.
+        save_tasks(&path, &TaskSettings::default()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[tasks]"), "{text}");
+        assert!(text.contains("value = 3"), "{text}");
+        assert_eq!(toml::from_str::<Config>(&text).unwrap().tasks, TaskSettings::default());
+
+        // An invalid config file is not overwritten.
+        fs::write(&path, "[broken").unwrap();
+        let err = save_tasks(&path, &tasks).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[broken");
     }
 }

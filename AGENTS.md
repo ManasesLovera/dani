@@ -39,7 +39,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/main.rs` | terminal lifecycle, event loop, CLI flags, terminal capability setup |
 | `src/app.rs` | `App` state, `handle_key` key handling, commands, provider/mode switching |
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
-| `src/agents.rs` | built-in agents (`general`, `coder`, `reviewer`, `cyber`) and `.dani/agents/*.md` files |
+| `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`) and `.dani/agents/*.md` files |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |
 | `src/workspace.rs` | git worktree and branch per coding task |
 | `src/sidebar.rs` | task panel: list and detail views |
@@ -69,11 +69,29 @@ Do not reformat unrelated files; keep diffs minimal.
 - **Keybindings** are handled in `App::handle_key` (`src/app.rs`) and in the
   per-popup handlers (`handle_slash_key`, `handle_picker_key`, ...). Raw bytes
   are parsed into `KeyEvent`s in `src/input.rs`. Ctrl+Enter only arrives
-  distinctly because `main.rs` enables the kitty keyboard protocol.
+  distinctly because `main.rs` enables the kitty keyboard protocol; Alt+G
+  (ESC + `g`) and clicking the Jump to bottom pill need no extended keys.
 - **Tests**: `cargo test`. Add tests in the `#[cfg(test)]` module next to the
   code you change. `cargo build` must stay clean.
 - Prefer minimal, idiomatic changes; match the style of the surrounding code.
 - Don't mention internal message `[tags]` unless asked.
+
+### Language
+
+- **The user may talk to the main chat in English or Spanish.** Spanish input
+  is addressed to the main chat only; the main chat may answer the user in the
+  language they used. This is the only layer allowed to use the user's
+  language.
+- **Every prompt or instruction sent to a sub-agent must be written in
+  English**, even when the user's message was in Spanish. This applies to
+  `planner`, `coder`, `reviewer`, `general`, `cyber`, any task spawned with
+  `spawn_agent` or `create_tasks`, and any follow-up sent with
+  `message_agent`. Sub-agents understand Spanish input, but they must never be
+  addressed in Spanish.
+- **Everything underneath happens in English**: sub-agent reports, task
+  titles, branch names, commit messages, PR titles and bodies, code comments,
+  docs and notices that sub-agents produce. Sub-agents always write all of
+  their output in English.
 
 ### Git workflow
 

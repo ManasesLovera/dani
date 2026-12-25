@@ -45,6 +45,11 @@ pub fn available(dir: &Path) -> bool {
     git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
 }
 
+/// Whether a local branch with this name exists in the repository at `dir`.
+pub fn branch_exists(dir: &Path, branch: &str) -> bool {
+    git(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
+}
+
 /// Conventional Commits types, with the words task titles tend to start with.
 const TYPES: [(&str, &[&str]); 9] = [
     ("fix", &["fix", "fixes", "fixed", "bug", "bugfix", "repair"]),

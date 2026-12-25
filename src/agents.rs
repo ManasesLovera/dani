@@ -45,6 +45,26 @@ Confirm each finding before reporting it. Use ask_user when intent decides the v
 severity, file:line, how it fails, evidence and fix; most serious first, no matters of taste. \
 State what you could not verify.";
 
+const PLANNER: &str = "\
+Plan how to implement the task; do not implement it. Do not modify project files or git state; \
+read-only commands and temp files are fine.
+1. Analyze: read the relevant code, its callers, tests, config, build setup, dependencies and \
+the project's patterns and conventions. Note the exact versions in use.
+2. Research: check current official docs and release notes for those versions, and look for \
+other implementation alternatives with search_web and fetch_web; do not rely on memory for \
+APIs or best practice.
+3. Choose: compare the viable alternatives on fit, upkeep, security, performance and \
+consistency with the project. Prefer the standard library and existing dependencies; add a \
+library only if it is maintained (recent releases, active issues), has a compatible licence \
+and no open advisories. Settle clear winners yourself; use ask_user for real trade-offs that \
+are the user's to make, with the evidence and a recommendation.
+4. Risks: identify risks, edge cases, failure modes, compatibility concerns and a test \
+strategy that proves the change works.
+5. Plan: end with a complete, concrete implementation plan, file by file or step by step, \
+with the exact changes, decisions (with sources) and every piece of context, command and \
+constraint a coder needs to implement the task without redoing this investigation. State \
+open questions and anything you could not verify.";
+
 const CYBER: &str = "\
 Protect the users of this app and their data. Audit defensively, and only systems the user owns \
 or has authorised.
@@ -105,6 +125,12 @@ fn built_in() -> Vec<AgentDef> {
             "research and other work in the current folder",
             "Do the task and report what you found or changed.",
             &TOOLS,
+        ),
+        agent(
+            "planner",
+            "plans how to implement a task by researching the repo, docs and alternatives",
+            PLANNER,
+            &READ_ONLY,
         ),
         AgentDef {
             worktree: true,
@@ -274,6 +300,56 @@ mod tests {
         let agent = read("docs", "---\ntools: read_file, edit_file\nworktree: true\n---\nWrite docs.").unwrap();
         assert_eq!(agent.tools, ["read_file", "edit_file"]);
         assert!(agent.worktree && !agent.review && agent.model.is_none());
+    }
+
+    #[test]
+    fn built_in_planner_is_read_only_and_not_a_coder_or_reviewer() {
+        let agents = built_in();
+        let planner = agents.iter().find(|agent| agent.name == "planner").expect("planner agent");
+        assert_eq!(planner.tools, READ_ONLY);
+        assert!(!planner.worktree && !planner.review);
+        assert!(planner.model.is_none() && planner.effort.is_none());
+        assert!(!planner.description.is_empty());
+        for needle in [
+            "search_web",
+            "fetch_web",
+            "ask_user",
+            "Do not modify project files or git state",
+            "file by file or step by step",
+        ] {
+            assert!(planner.prompt.contains(needle), "planner prompt lacks {needle:?}: {}", planner.prompt);
+        }
+        assert_eq!(agents[0].name, "general", "general stays first so unknown names fall back to it");
+        for name in ["general", "coder", "reviewer", "cyber"] {
+            assert!(agents.iter().any(|agent| agent.name == name), "{name} is still built in");
+        }
+    }
+
+    #[test]
+    fn planner_file_overrides_only_what_it_sets() {
+        let agent = read("planner", "---\nprovider: opencode-go\neffort: high\n---\n\nResearch first.\n").unwrap();
+        assert_eq!(agent.name, "planner");
+        assert_eq!(agent.tools, READ_ONLY);
+        assert!(!agent.worktree && !agent.review);
+        assert_eq!(agent.model.unwrap().provider, ProviderId::OpencodeGo);
+        assert_eq!(agent.effort, Some("high"));
+        assert_eq!(agent.prompt, "Research first.");
+
+        let dir = std::env::temp_dir().join(format!("dani-planner-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".dani").join("agents")).unwrap();
+        std::fs::write(
+            dir.join(".dani").join("agents").join("planner.md"),
+            "---\ndescription: my planner\ntools: read_file, glob\n---\nPlan it.\n",
+        )
+        .unwrap();
+        let (agents, problems) = load(&dir, ProviderId::Claude);
+        assert!(problems.is_empty(), "{problems:?}");
+        let planner = agents.iter().find(|agent| agent.name == "planner").expect("planner loaded");
+        assert_eq!(planner.description, "my planner");
+        assert_eq!(planner.tools, ["read_file", "glob"]);
+        assert_eq!(planner.prompt, "Plan it.");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
