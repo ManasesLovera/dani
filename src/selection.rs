@@ -128,6 +128,8 @@ struct Row {
     cells: Vec<Cell>,
     start: u16,
     end: u16,
+    /// A header row that held only its logo, so it has nothing to copy.
+    logo_only: bool,
 }
 
 impl Row {
@@ -140,7 +142,7 @@ impl Row {
             cells.push(Cell { x, width, symbol });
             x += width;
         }
-        let mut row = Self { cells, start: 0, end: 0 };
+        let mut row = Self { cells, start: 0, end: 0, logo_only: false };
         row.end = row.text_end(blank);
         row
     }
@@ -161,6 +163,7 @@ impl Row {
                 .map_or(" ", |cell| cell.symbol.as_str())
         };
         self.start = if let Some(width) = header_width {
+            self.logo_only = self.end <= width;
             width
         } else if blank(at(0)) && blank(at(1)) && at(2) == "⎿" {
             if blank(at(4)) { 5 } else { 4 }
@@ -378,11 +381,23 @@ pub fn draw_screen(
 }
 
 fn join(rows: &[Row], top: usize, wide: &[String], first: Pos, last: Pos) -> String {
-    let full: Vec<String> = rows.iter().map(|row| row.text(0, u16::MAX)).collect();
-    let wraps = soft_wraps(&full, wide);
+    let visible: Vec<usize> = (0..rows.len())
+        .filter(|&index| !rows[index].logo_only)
+        .collect();
+    let full: Vec<String> = visible
+        .iter()
+        .map(|&index| rows[index].text(0, u16::MAX))
+        .collect();
+    let mut wraps = vec![None; rows.len()];
+    for (index, wrap) in visible.into_iter().zip(soft_wraps(&full, wide)) {
+        wraps[index] = wrap;
+    }
     let mut out = String::new();
     let mut soft = false;
     for (index, row) in rows.iter().enumerate() {
+        if row.logo_only {
+            continue;
+        }
         let at = top + index;
         if at < first.row || at > last.row {
             continue;
