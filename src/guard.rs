@@ -1047,16 +1047,13 @@ mod tests {
         // The protected set is rescanned per check, so a runner that appears
         // after an earlier guarded command is still protected.
         assert!(check("ls").is_ok());
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 30; true")
-            .arg("--task-runner")
-            .spawn()
-            .unwrap();
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg("sleep 30; true").arg("--task-runner");
+        let mut child = crate::process::spawn(&mut command).unwrap();
         let pid = child.id();
         let error = check(&format!("kill -9 {pid}")).unwrap_err();
         assert!(error.contains("Refused"), "{error}");
-        let _ = child.kill();
+        child.kill();
         let _ = child.wait();
     }
 
