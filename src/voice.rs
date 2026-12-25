@@ -523,6 +523,7 @@ impl App {
             || self.theme_picker.is_some()
             || self.picker.is_some()
             || self.commands.is_some()
+            || self.compact.is_some()
     }
 
     /// Calls off a pending send. True if there was one.
@@ -1059,5 +1060,18 @@ mod tests {
         drop(Voice::new(Some(recorder), Arc::default(), events));
         // The pipe closes only once every process in the group is gone.
         assert!(audio.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+    }
+
+    #[test]
+    fn the_compact_popup_stops_listening_before_dictation_can_start_it() {
+        let (mut app, tx) = listening("");
+        let now = Instant::now();
+        hear(&mut app, &tx, done("hello"), now);
+        app.compact = Some(Default::default());
+        app.poll_voice_at(now + SEND_DELAY);
+        assert!(!app.voice.as_ref().is_some_and(Voice::listening));
+        assert!(app.compact.is_some() && app.compacting.is_none());
+        app.toggle_voice();
+        assert!(app.voice.is_none());
     }
 }

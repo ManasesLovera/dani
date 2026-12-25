@@ -560,6 +560,19 @@ mod tests {
     }
 
     #[test]
+    fn the_popup_hides_the_slash_list_of_an_unfinished_draft() {
+        for provider in ProviderId::ALL {
+            let (mut app, _) = chat(Vec::new());
+            app.chat.reset_model(provider, catalog::default_model(provider).id);
+            app.input.set("/co");
+            assert!(screen(&mut app, 100, 40).contains("Open the command palette"));
+            app.command_compact("");
+            let shown = screen(&mut app, 100, 40);
+            assert!(!shown.contains("Open the command palette"), "{shown}");
+        }
+    }
+
+    #[test]
     fn quoted_calls_in_a_summary_stay_text() {
         let (mut app, _) = chat(vec![
             LlmEvent::Delta("<tool_call>\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n</tool_call>".into()),

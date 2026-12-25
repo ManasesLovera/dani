@@ -3100,6 +3100,7 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
         || app.theme_picker.is_some()
         || app.settings.is_some()
         || app.sessions.is_some()
+        || app.compact.is_some()
     {
         return;
     }
