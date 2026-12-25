@@ -80,7 +80,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `/effort` | Cycle effort through low, medium, high and xhigh |
 | `/theme` | Open the Claude theme picker |
 | `/sessions` | Switch to another session or a new one; `Ctrl+D` twice deletes one |
-| `/settings` | Set and test the OpenRouter API key, saved in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
+| `/settings` | Task settings (default models per agent, auto squash merge, worktree cleanup) and the OpenRouter API key, saved in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
 | Click the mic | Start or stop [voice input](#voice-input) |
 | `/commands` | Open the command palette |
 | `/help` | Show commands |
@@ -246,7 +246,9 @@ own start on the one the main chat uses.
   Conventional Commits (`type(scope): summary`) without pushing, merging or
   switching branches. They start from the last commit, so uncommitted edits are
   not included. A project's `AGENTS.md` overrides these defaults. dani never
-  merges them: use `git merge`, then `git worktree remove` when you are done.
+  merges them by default: use `git merge`, then `git worktree remove` when you
+  are done. `/settings` can enable automatic squash merge after the reviewer
+  approves and worktree cleanup once the PR is merged.
   Outside a git repository, agents work directly in the folder.
 - Agents follow the permission mode of the main chat. Their approvals show up in
   the usual prompt, with the agent's name, once you stop typing. Leaving out the
@@ -362,6 +364,12 @@ provider = "claude"
 model = "claude-sonnet-5-6"
 theme = "dark"
 worktrees = "~/dev/worktrees" # where agents get their git worktrees
+
+[tasks] # edited in /settings
+default_general = "claude/claude-opus-5-6" # unset uses the provider default
+default_coder = "opencode-go/deepseek-v4.1-flash"
+auto_squash_merge = false # merge with squash after the reviewer approves
+auto_clean_worktree = false # remove the worktree once the PR is merged
 ```
 
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,

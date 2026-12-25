@@ -601,6 +601,26 @@ pub fn search_models(provider: ProviderId, query: &str) -> Vec<&'static ModelInf
         .collect()
 }
 
+/// Every model of every provider that matches `query` in its id, name, blurb
+/// or provider; an empty query lists the whole catalog.
+pub fn search_all_models(query: &str) -> Vec<&'static ModelInfo> {
+    let query = query.trim().to_lowercase();
+
+    MODELS
+        .iter()
+        .filter(|model| {
+            query.is_empty()
+                || model.id.to_lowercase().contains(&query)
+                || model.name.to_lowercase().contains(&query)
+                || model.short.to_lowercase().contains(&query)
+                || model.blurb.to_lowercase().contains(&query)
+                || model.provider.slug().contains(&query)
+                || model.provider.label().to_lowercase().contains(&query)
+                || format!("{}/{}", model.provider.slug(), model.id).contains(&query)
+        })
+        .collect()
+}
+
 pub fn print_catalog() {
     for provider in ProviderId::ALL {
         println!(
