@@ -60,7 +60,15 @@ pub enum ToolCall {
         model: Option<String>,
     },
     CreateTasks { tasks: Vec<TaskSpec> },
-    MessageAgent { task: usize, agent: Option<String>, message: String },
+    MessageAgent {
+        task: usize,
+        agent: Option<String>,
+        message: String,
+        /// Stop the working agent's current stream or tool call and give it
+        /// the message now. False waits for its current turn to end.
+        #[serde(default)]
+        interrupt: bool,
+    },
     SetTaskModel { task: usize, agent: Option<String>, model: String },
     ListTasks,
     StopTask { task: usize },
@@ -182,8 +190,9 @@ impl ToolCall {
                 let titles: Vec<&str> = tasks.iter().map(|task| task.title.as_str()).collect();
                 format!("create_tasks: {}", titles.join(", "))
             }
-            ToolCall::MessageAgent { task, message, .. } => {
-                format!("message_agent: task {task}: {}", brief(message))
+            ToolCall::MessageAgent { task, message, interrupt, .. } => {
+                let interrupt = if *interrupt { " (interrupt)" } else { "" };
+                format!("message_agent: task {task}{interrupt}: {}", brief(message))
             }
             ToolCall::SetTaskModel { task, agent, model } => {
                 let agent = agent.as_ref().map(|agent| format!(" {agent}")).unwrap_or_default();
@@ -593,6 +602,7 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             task: opt_usize(args, "task")?,
             agent: opt_str(args, "agent"),
             message: opt_str(args, "message")?,
+            interrupt: args.get("interrupt").and_then(Value::as_bool).unwrap_or(false),
         },
         "set_task_model" => ToolCall::SetTaskModel {
             task: opt_usize(args, "task")?,
@@ -756,12 +766,17 @@ fn all_schemas() -> Value {
             &["tasks"]),
         tool("message_agent",
             "Send a message to any agent of a task, at any time. The one working gets it when its \
-             current turn ends, a later one when it starts, and one that already had its turn only \
-             if the task returns to it. A task that has ended starts again with it.",
+             current turn ends; with interrupt true it is stopped right away (its model stream or \
+             tool call, including child processes) and continues the same task on the same history \
+             with the message, keeping its work so far. Use interrupt when the agent's current work \
+             must stop or its direction changes, such as a wrong approach or new instructions. A \
+             later one gets it when it starts, and one that already had its turn only if the task \
+             returns to it. A task that has ended starts again with it.",
             json!({
                 "task": {"type": "integer"},
                 "agent": {"type": "string", "description": "Which of its agents, such as `coder` or `coder#2`; by default the one whose turn it is."},
                 "message": {"type": "string"},
+                "interrupt": {"type": "boolean", "description": "Stop the working agent's current stream or tool call and give it the message now. Leave out or false to wait for the end of its current turn."},
             }),
             &["task", "message"]),
         tool("set_task_model",
@@ -1512,7 +1527,7 @@ mod tests {
                     decision("plan", &call),
                     decision(
                         "plan",
-                        &ToolCall::MessageAgent { task: 1, agent: None, message: "hi".into() }
+                        &ToolCall::MessageAgent { task: 1, agent: None, message: "hi".into(), interrupt: false }
                     )
                 );
                 assert_eq!(decision("ask", &call), ToolDecision::Allow);
@@ -1535,6 +1550,61 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(required, ["task", "model"]);
+    }
+
+    #[test]
+    fn message_agent_interrupt_is_optional_and_documented() {
+        let call = first(parse(&canonical_block(
+            "message_agent",
+            &json!({"task": 1, "message": "hi"}),
+        ))
+        .unwrap());
+        let summary = call.summary();
+        match call {
+            ToolCall::MessageAgent { task: 1, agent: None, message, interrupt } => {
+                assert_eq!(message, "hi");
+                assert!(!interrupt);
+                assert_eq!(summary, "message_agent: task 1: hi");
+            }
+            other => panic!("expected message_agent, got {other:?}"),
+        }
+
+        let call = first(parse(&canonical_block(
+            "message_agent",
+            &json!({"task": 2, "agent": "coder", "message": "stop now", "interrupt": true}),
+        ))
+        .unwrap());
+        let summary = call.summary();
+        match call {
+            ToolCall::MessageAgent { task: 2, agent: Some(agent), message, interrupt } => {
+                assert_eq!((agent.as_str(), message.as_str()), ("coder", "stop now"));
+                assert!(interrupt);
+                assert_eq!(summary, "message_agent: task 2 (interrupt): stop now");
+            }
+            other => panic!("expected message_agent, got {other:?}"),
+        }
+
+        let schema = schemas(None);
+        let tool = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("message_agent"))
+            .expect("schema entry");
+        let description = tool.pointer("/function/description").and_then(Value::as_str).unwrap();
+        assert!(description.contains("interrupt"), "{description}");
+        let interrupt = tool
+            .pointer("/function/parameters/properties/interrupt")
+            .expect("interrupt property");
+        assert_eq!(interrupt.get("type").and_then(Value::as_str), Some("boolean"));
+        let required: Vec<&str> = tool
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["task", "message"]);
     }
 
     #[test]
