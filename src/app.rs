@@ -26,6 +26,7 @@ use crate::sidebar::Sidebar;
 use crate::runner::{BoardCall, MainContext, ReplyKind, Request, RunnerClient};
 use crate::tasks::{Board, Task};
 use crate::theme;
+use crate::voice::Voice;
 use crate::tools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +287,12 @@ pub struct App {
     /// Prompts waiting for the current turn to finish, oldest first.
     pub queue: VecDeque<QueuedPrompt>,
     pub input_area: Rect,
+    /// Whether an OpenRouter key is configured, which shows the mic.
+    pub voice_ready: bool,
+    /// The mic beside the prompt; empty when it is not on screen.
+    pub mic_area: Rect,
+    /// Set while listening.
+    pub voice: Option<Voice>,
     /// First row of the prompt with its rule or panel; the slash list ends above it.
     pub prompt_top: u16,
     pub slash_selected: usize,
@@ -438,6 +445,9 @@ impl App {
             overlay: Cell::default(),
             queue: VecDeque::new(),
             input_area: Rect::default(),
+            voice_ready: false,
+            mic_area: Rect::default(),
+            voice: None,
             prompt_top: 0,
             slash_selected: 0,
             last_models,
@@ -909,6 +919,11 @@ impl App {
         let at = (mouse.x, mouse.y);
         match mouse.kind {
             MouseKind::Down => {
+                if !self.overlay.get().contains(at.into()) && self.mic_area.contains(at.into()) {
+                    self.selection = None;
+                    self.toggle_voice();
+                    return;
+                }
                 if !self.overlay.get().contains(at.into()) && self.click_sidebar(at) {
                     return;
                 }
@@ -1047,6 +1062,7 @@ impl App {
 
     pub fn handle_paste(&mut self, raw: String) {
         self.last_key_tick = self.tick;
+        self.cancel_voice_send();
 
         let provider = self.provider;
         if let Some(prompt) = self.open_question_mut() {
@@ -1150,6 +1166,10 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.last_key_tick = self.tick;
+        // Any key calls off a spoken send; Esc does nothing more then.
+        if self.cancel_voice_send() && key.code == KeyCode::Esc {
+            return;
+        }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.busy() {
@@ -1634,6 +1654,8 @@ impl App {
         if settings.source.starts_with("env") {
             notice.push_str(" (env still overrides)");
         }
+        self.voice_ready = !settings.input.is_empty()
+            || settings.env_key.as_deref().is_some_and(|key| !key.trim().is_empty());
         self.settings = None;
         self.set_notice(notice);
     }

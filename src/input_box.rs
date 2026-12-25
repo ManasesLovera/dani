@@ -45,6 +45,17 @@ impl Input {
         self.cursor += text.len();
     }
 
+    /// Replaces `range`, keeping the cursor on the text it was on; a cursor at
+    /// or inside the range ends up after the new text.
+    pub fn replace(&mut self, range: std::ops::Range<usize>, text: &str) {
+        if self.cursor >= range.end {
+            self.cursor = self.cursor - range.len() + text.len();
+        } else if self.cursor > range.start {
+            self.cursor = range.start + text.len();
+        }
+        self.text.replace_range(range, text);
+    }
+
     /// Deletes the character before the cursor. False when already at the start.
     pub fn backspace(&mut self) -> bool {
         if self.cursor == 0 {

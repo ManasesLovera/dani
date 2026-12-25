@@ -81,6 +81,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `/theme` | Open the Claude theme picker |
 | `/sessions` | Switch to another session or a new one; `Ctrl+D` twice deletes one |
 | `/settings` | Set and test the OpenRouter API key, saved in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
+| Click 🎤 | Start or stop [voice input](#voice-input) |
 | `/commands` | Open the command palette |
 | `/help` | Show commands |
 | `Esc` / `Ctrl-C` | Interrupt the current response (clears input when idle) |
@@ -125,6 +126,30 @@ diffs, and keeps a spinner with the elapsed time and tokens above the input.
 Provider errors are shown in the transcript. A Claude `429` means the
 subscription quota is currently exhausted. If `agy` reports an auth error,
 re-authenticate the Antigravity CLI.
+
+## Voice input
+
+With an OpenRouter key set (`/settings` or `OPENROUTER_API_KEY`), a 🎤 sits at
+the right of the prompt in every provider view. Click it to listen and click
+again to stop. Moving bars show that dani is listening, and the transcript
+appears in the prompt as you speak, after anything already typed.
+
+To send by voice, pause, say "enter" and stop talking. The message goes out
+about two seconds later, without the word. Speaking again, typing, any other
+key (`Esc` only cancels) or a click on the mic calls it off. "Enter" inside a
+sentence is ordinary text. While dani is working the message is queued, as with
+the `Enter` key.
+
+Listening also stops when a picker, popup, approval or question takes over the
+prompt.
+
+- **Needs:** `arecord` (`alsa-utils`) or, failing that, `pw-record`
+  (`pipewire`), and a key with access to OpenRouter's
+  [Realtime alpha](https://openrouter.ai/docs/guides/overview/multimodal/realtime).
+- **Privacy and cost:** the microphone is recorded only while listening, and the
+  audio goes through OpenRouter to ElevenLabs (`elevenlabs/scribe-v3-live`),
+  billed by session time, silence included.
+- **Proxies:** the realtime connection does not use `HTTPS_PROXY`.
 
 ## Tools
 
