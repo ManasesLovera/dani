@@ -30,12 +30,6 @@ use crate::theme;
 use crate::voice::Voice;
 use crate::tools;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Screen {
-    Splash,
-    Chat,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Role {
     User,
@@ -563,7 +557,6 @@ const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 pub struct App {
     /// The chat the user talks to. `App` dereferences to it.
     pub chat: Conversation,
-    pub screen: Screen,
     pub should_quit: bool,
     pub input: Input,
     /// Images staged on the current draft prompt.
@@ -734,7 +727,6 @@ impl App {
 
         Self {
             chat,
-            screen: Screen::Splash,
             should_quit: false,
             input: Input::new(),
             attachments: Vec::new(),
@@ -958,8 +950,7 @@ impl App {
         }
         // An approval or question that pops up mid-sentence would take the next
         // key as its answer, so it waits until the user is not typing.
-        let quiet = self.screen == Screen::Chat
-            && self.input.is_empty()
+        let quiet = self.input.is_empty()
             && self.tick.saturating_sub(self.last_key_tick) >= 10
             && self.pending_tool.is_none()
             && self.question.is_none()
@@ -1235,9 +1226,6 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseInput) {
-        if self.screen == Screen::Splash {
-            return;
-        }
         let at = (mouse.x, mouse.y);
         match mouse.kind {
             MouseKind::WheelUp => self.handle_wheel(1, at),
@@ -1512,10 +1500,6 @@ impl App {
             return;
         }
 
-        if self.screen == Screen::Splash {
-            self.screen = Screen::Chat;
-        }
-
         if raw.is_empty() {
             // Some terminals emit an empty bracketed paste when the clipboard
             // holds only an image; fall back to reading the system clipboard.
@@ -1598,9 +1582,8 @@ impl App {
         }
 
         // Global shortcuts: jump to the bottom from the chat and its popups.
-        if self.screen == Screen::Chat
-            && ((key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
-                || (key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::ALT)))
+        if (key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
+            || (key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::ALT))
         {
             self.scroll = 0;
             return;
@@ -1656,152 +1639,138 @@ impl App {
             return;
         }
 
-        if self.screen == Screen::Chat
-            && key.code == KeyCode::Char('p')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
+        if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.commands = Some(CommandPalette { selected: 0 });
             return;
         }
 
-        if self.screen == Screen::Chat
-            && key.code == KeyCode::Char('t')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
+        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.show_tasks();
             return;
         }
 
-        if self.screen == Screen::Chat && is_mode_switch(&key) {
+        if is_mode_switch(&key) {
             self.cycle_mode();
             return;
         }
 
-        if self.screen == Screen::Chat && self.handle_sidebar_key(&key) {
+        if self.handle_sidebar_key(&key) {
             return;
         }
 
-        if self.screen == Screen::Chat && self.handle_slash_key(&key) {
+        if self.handle_slash_key(&key) {
             return;
         }
 
-        match self.screen {
-            Screen::Splash => {
-                self.screen = Screen::Chat;
+        match key.code {
+            KeyCode::Esc => {
+                if self.shell_mode() {
+                    self.input.clear();
+                    self.notice = None;
+                } else if self.busy() {
+                    self.interrupt();
+                } else {
+                    self.input.clear();
+                    for img in self.attachments.drain(..) {
+                        img.cleanup();
+                    }
+                    self.notice = None;
+                }
             }
-            Screen::Chat => match key.code {
-                KeyCode::Esc => {
-                    if self.shell_mode() {
-                        self.input.clear();
-                        self.notice = None;
-                    } else if self.busy() {
-                        self.interrupt();
-                    } else {
-                        self.input.clear();
-                        for img in self.attachments.drain(..) {
-                            img.cleanup();
-                        }
-                        self.notice = None;
-                    }
-                }
-                KeyCode::Char('v' | 'V')
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            KeyCode::Char('v' | 'V')
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.paste_from_clipboard();
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.input.insert_char('\n');
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.input.insert_char('\n');
+            }
+            KeyCode::Enter => self.submit(),
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.delete_word();
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.scroll_up(3)
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.scroll_down(3)
+            }
+            KeyCode::PageUp => self.scroll_up(10),
+            KeyCode::PageDown => self.scroll_down(10),
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_up(1)
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_down(1)
+            }
+            KeyCode::Up => {
+                self.input.up();
+                self.keep_cursor_after_shell_marker();
+            }
+            KeyCode::Down => {
+                self.input.down();
+                self.keep_cursor_after_shell_marker();
+            }
+            KeyCode::Left => {
+                self.input.left();
+                self.keep_cursor_after_shell_marker();
+            }
+            KeyCode::Right => self.input.right(),
+            KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll = u16::MAX;
+            }
+            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll = 0;
+            }
+            KeyCode::Home => {
+                self.input.home();
+                self.keep_cursor_after_shell_marker();
+            }
+            KeyCode::End => self.input.end(),
+            KeyCode::Delete => {
+                self.keep_cursor_after_shell_marker();
+                self.input.delete();
+                self.slash_selected = 0;
+            }
+            KeyCode::Backspace
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.delete_word();
+            }
+            KeyCode::Backspace => {
+                self.keep_cursor_after_shell_marker();
+                if !self.input.backspace()
+                    && self.input.is_empty()
+                    && let Some(removed) = self.attachments.pop()
                 {
-                    self.paste_from_clipboard();
+                    let badge = removed.badge();
+                    removed.cleanup();
+                    self.set_notice(format!("Removed {badge}"));
                 }
-                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    self.input.insert_char('\n');
-                }
-                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.input.insert_char('\n');
-                }
-                KeyCode::Enter => self.submit(),
-                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.delete_word();
-                }
-                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    self.scroll_up(3)
-                }
-                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    self.scroll_down(3)
-                }
-                KeyCode::PageUp => self.scroll_up(10),
-                KeyCode::PageDown => self.scroll_down(10),
-                KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.scroll_up(1)
-                }
-                KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.scroll_down(1)
-                }
-                KeyCode::Up => {
-                    self.input.up();
-                    self.keep_cursor_after_shell_marker();
-                }
-                KeyCode::Down => {
-                    self.input.down();
-                    self.keep_cursor_after_shell_marker();
-                }
-                KeyCode::Left => {
-                    self.input.left();
-                    self.keep_cursor_after_shell_marker();
-                }
-                KeyCode::Right => self.input.right(),
-                KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.scroll = u16::MAX;
-                }
-                KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.scroll = 0;
-                }
-                KeyCode::Home => {
-                    self.input.home();
-                    self.keep_cursor_after_shell_marker();
-                }
-                KeyCode::End => self.input.end(),
-                KeyCode::Delete => {
-                    self.keep_cursor_after_shell_marker();
-                    self.input.delete();
-                    self.slash_selected = 0;
-                }
-                KeyCode::Backspace
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.delete_word();
-                }
-                KeyCode::Backspace => {
-                    self.keep_cursor_after_shell_marker();
-                    if !self.input.backspace()
-                        && self.input.is_empty()
-                        && let Some(removed) = self.attachments.pop()
-                    {
-                        let badge = removed.badge();
-                        removed.cleanup();
-                        self.set_notice(format!("Removed {badge}"));
-                    }
-                    self.slash_selected = 0;
-                }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.keep_cursor_after_shell_marker();
-                    self.input.insert_char(c);
-                    self.slash_selected = 0;
-                }
-                _ => {}
-            },
+                self.slash_selected = 0;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.keep_cursor_after_shell_marker();
+                self.input.insert_char(c);
+                self.slash_selected = 0;
+            }
+            _ => {}
         }
     }
 
     /// Slash commands currently suggested for the input, if the popup is open.
     pub fn slash_matches(&self) -> Vec<&'static SlashCommand> {
-        if self.screen != Screen::Chat {
-            return Vec::new();
-        }
         filter_slash(&self.input)
     }
 
@@ -3065,7 +3034,6 @@ mod image_attachment_tests {
     #[test]
     fn drag_and_drop_paste_attaches_image_and_backspace_removes_it() {
         let mut app = App::new();
-        app.screen = Screen::Chat;
 
         app.handle_paste("'assets/logo-pixel.png'\n".to_string());
         assert!(app.input.is_empty());
@@ -3081,7 +3049,6 @@ mod image_attachment_tests {
     #[test]
     fn plain_multiline_paste_inserts_text_without_submitting() {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         let initial_messages = app.messages.len();
 
         app.handle_paste("line one\r\nline two".to_string());
@@ -3093,7 +3060,6 @@ mod image_attachment_tests {
     #[test]
     fn slash_attach_is_an_unknown_command_and_does_not_attach_or_run_shell() {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.streaming = true;
         let initial_messages = app.messages.len();
 
@@ -3112,7 +3078,6 @@ mod image_attachment_tests {
     #[test]
     fn help_text_does_not_list_attach() {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.run_command("/help");
         let help = &app.messages.last().unwrap().text;
         assert!(!help.contains("/attach"));
@@ -3127,7 +3092,6 @@ mod input_cursor_tests {
 
     fn chat() -> App {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app
     }
 
@@ -3296,7 +3260,6 @@ mod shell_tests {
     fn chat() -> (App, Arc<Mutex<Vec<Vec<ChatTurn>>>>) {
         let mut app = App::new();
         app.messages.clear();
-        app.screen = Screen::Chat;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
         app.chat.backend = Arc::new(move |request, tx, _| {
@@ -3616,7 +3579,6 @@ mod runner_client_tests {
         });
 
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.messages.clear();
         app.runner_enabled = true;
         app.chat.backend = std::sync::Arc::new(|_request, _tx, _cancel| {});
@@ -3665,7 +3627,6 @@ mod runner_client_tests {
         });
 
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.messages.clear();
         app.runner_enabled = true;
         app.chat.backend = std::sync::Arc::new(|_request, _tx, _cancel| {});
@@ -3774,7 +3735,6 @@ mod jump_to_bottom_tests {
 
     fn scrolled_app() -> App {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.input = "still typing".into();
         app.scroll = 5;
         app
@@ -3954,7 +3914,6 @@ mod settings_tests {
         let path = dir.join("credentials.toml");
         config::save_openrouter_key(&path, saved).unwrap();
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.settings = Some(Settings::new(Some(path.clone()), None));
         // The popup opens on Task settings; move to the OpenRouter key.
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -3979,7 +3938,6 @@ mod settings_tests {
         config::save_openrouter_key(&path, "sk-or-v1-testold").unwrap();
 
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.open_settings();
         // The popup opens on Task settings; move to the OpenRouter key.
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -4298,7 +4256,6 @@ mod settings_tests {
         config::save_openrouter_key(&credentials, "sk-or-v1-testold").unwrap();
         let saved: Config = toml::from_str(config_text).unwrap_or_default();
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.provider = ProviderId::Claude;
         app.settings = Some(Settings::with_config(
             Some(credentials.clone()),
@@ -4535,7 +4492,6 @@ mod settings_tests {
         let config_path = dir.join("config.toml");
         std::fs::write(&config_path, "[broken").unwrap();
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.settings = Some(Settings::with_config(
             None,
             None,

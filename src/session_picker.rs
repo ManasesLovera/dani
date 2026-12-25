@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use crate::app::{App, Role, Screen, intro_messages};
+use crate::app::{App, Role, intro_messages};
 use crate::catalog::{self, ProviderId};
 use crate::runner::{self, RunnerClient};
 use crate::sessions::{self, Session};
@@ -270,7 +270,6 @@ impl App {
         self.board.apply_state(board);
         self.connect_session();
         self.auth_status = ProviderId::ALL.map(auth::status);
-        self.screen = Screen::Chat;
         Ok(())
     }
 
@@ -426,7 +425,6 @@ mod tests {
     fn app(name: &str) -> (App, PathBuf) {
         let dir = temp(name);
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.cwd = dir.clone();
         app.start_session(dir.join("sessions"), dir.join("run"));
         (app, dir)

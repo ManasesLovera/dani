@@ -2,13 +2,13 @@ use unicode_width::UnicodeWidthStr;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
 
 use crate::app::{
-    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Screen, Settings, SettingsFocus,
+    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Settings, SettingsFocus,
     SettingsSection, SlashCommand, TaskControl, TaskModelPicker, ThemePicker,
 };
 use crate::catalog::{self, ProviderId};
@@ -23,7 +23,6 @@ use crate::selection::{self, Region};
 use crate::theme::{self, Theme};
 use crate::tools::ToolCall;
 
-const LOGO_BG: Color = logo::BG;
 /// Placeholders for glyphs that change with the spinner tick. They share the
 /// display width of the real glyph so cached line wrapping stays valid.
 pub(crate) const SPINNER_MARKER: &str = "\u{e0b0}";
@@ -36,14 +35,8 @@ const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let theme = theme::active(app.provider, app.active_theme_choice());
-    let background = if app.screen == Screen::Splash {
-        LOGO_BG
-    } else {
-        theme.bg
-    };
-
     frame.render_widget(
-        Block::default().style(Style::default().bg(background)),
+        Block::default().style(Style::default().bg(theme.bg)),
         frame.area(),
     );
 
@@ -58,15 +51,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
 
-    match app.screen {
-        Screen::Splash => draw_splash(frame, app, theme),
+    if app.open_question().is_some() {
         // The question takes the place of the input, as in each harness.
-        Screen::Chat if app.open_question().is_some() => question_view::draw(frame, app, theme),
-        Screen::Chat => match app.provider {
+        question_view::draw(frame, app, theme);
+    } else {
+        match app.provider {
             ProviderId::Claude => draw_claude_chat(frame, app, theme),
             ProviderId::OpencodeGo => draw_opencode_chat(frame, app, theme),
             ProviderId::Antigravity => draw_antigravity_chat(frame, app, theme),
-        },
+        }
     }
 
     draw_slash_popup(frame, app, theme);
@@ -168,187 +161,6 @@ fn draw_copy_notice(frame: &mut Frame, app: &App, theme: Theme) {
         Paragraph::new(Span::styled(notice, Style::default().fg(color).bg(theme.bg))),
         area,
     );
-}
-
-fn draw_splash(frame: &mut Frame, app: &App, theme: Theme) {
-    if app.provider == ProviderId::Antigravity {
-        draw_antigravity_splash(frame, app);
-        return;
-    }
-
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(6)]).split(frame.area());
-
-    match app.provider {
-        ProviderId::OpencodeGo => frame.render_widget(logo::OpencodeWordmark, chunks[0]),
-        _ => frame.render_widget(logo::Logo, chunks[0]),
-    }
-
-    let model = model_short(app);
-    let text = Text::from(vec![
-        Line::from(vec![
-            Span::styled(
-                "dani",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(theme.muted),
-            ),
-        ]),
-        Line::from(Span::styled(
-            "rust coding-agent harness",
-            Style::default().fg(theme.muted),
-        )),
-        Line::from(Span::styled(
-            format!("{} / {model}", app.provider.label()),
-            Style::default().fg(theme.accent2),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "any key  ·  /model  ·  ctrl+o provider",
-            Style::default().fg(theme.muted),
-        )),
-    ]);
-
-    frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), chunks[1]);
-}
-
-/// Antigravity's splash: the rainbow peak on the left of a cyan header block,
-/// with dani's identity and hints kept on the dark splash background.
-fn draw_antigravity_splash(frame: &mut Frame, app: &App) {
-    const CYAN: Color = Color::Rgb(110, 200, 255);
-    const MUTED: Color = Color::Rgb(135, 160, 168);
-    const MAX_LOGO_H: u16 = 16;
-    const PATH_BUDGET: usize = 40;
-    let area = frame.area();
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-
-    let hint = Line::from(Span::styled(
-        "any key  ·  /model  ·  ctrl+o provider",
-        Style::default().fg(MUTED),
-    ));
-    let hint_area = Rect::new(
-        area.x,
-        area.y + area.height.saturating_sub(2),
-        area.width,
-        1,
-    );
-    frame.render_widget(Paragraph::new(hint).alignment(Alignment::Center), hint_area);
-
-    let body = Rect::new(
-        area.x,
-        area.y,
-        area.width,
-        area.height.saturating_sub(2),
-    );
-    if body.width == 0 || body.height == 0 {
-        return;
-    }
-
-    let effort = capitalize(app.effort);
-    let path = shorten_path(&app.path, PATH_BUDGET);
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(
-                "dani",
-                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(MUTED),
-            ),
-        ]),
-        Line::from(Span::styled(
-            "Antigravity · rust coding-agent harness",
-            Style::default().fg(MUTED),
-        )),
-        Line::from(Span::styled(
-            format!("{} ({effort})", model_short(app)),
-            Style::default().fg(CYAN),
-        )),
-        Line::from(Span::styled(path, Style::default().fg(MUTED))),
-    ];
-    let text_h = lines.len() as u16;
-    let text_w = lines
-        .iter()
-        .map(|line| line.width() as u16)
-        .max()
-        .unwrap_or(0);
-    let gap = 2u16;
-
-    // Put the peak to the left of the header when there is room; otherwise
-    // stack them and finally keep the text alone on very small terminals.
-    let available_w = body.width.saturating_sub(text_w).saturating_sub(gap);
-    let logo_h = body
-        .height
-        .min(MAX_LOGO_H)
-        .min(available_w / 2);
-    if logo_h >= 4 {
-        let logo_w = logo_h * 2;
-        let group_h = logo_h.max(text_h);
-        let y = body.y + (body.height - group_h) / 2;
-        let total_w = logo_w + gap + text_w;
-        let x = body.x + body.width.saturating_sub(total_w) / 2;
-        frame.render_widget(
-            logo::AntigravityLogo,
-            Rect::new(x, y + (group_h - logo_h) / 2, logo_w, logo_h),
-        );
-        let text_area = Rect::new(
-            x + logo_w + gap,
-            y + (group_h - text_h) / 2,
-            text_w,
-            text_h,
-        );
-        frame.render_widget(Paragraph::new(Text::from(lines)), text_area);
-        return;
-    }
-
-    let stacked_h = body
-        .height
-        .saturating_sub(text_h + 1)
-        .min(MAX_LOGO_H)
-        .min(body.width / 2);
-    if stacked_h >= 2 {
-        let logo_w = stacked_h * 2;
-        let group_h = stacked_h + 1 + text_h;
-        let y = body.y + body.height.saturating_sub(group_h) / 2;
-        let x = body.x + body.width.saturating_sub(logo_w) / 2;
-        frame.render_widget(
-            logo::AntigravityLogo,
-            Rect::new(x, y, logo_w, stacked_h),
-        );
-        let text_area = Rect::new(body.x, y + stacked_h + 1, body.width, text_h);
-        frame.render_widget(
-            Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
-            text_area,
-        );
-        return;
-    }
-
-    let text_area = Rect::new(
-        body.x,
-        body.y + body.height.saturating_sub(text_h) / 2,
-        body.width,
-        text_h.min(body.height),
-    );
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
-        text_area,
-    );
-}
-
-/// Shortens a long path from the left, keeping its final directory names.
-fn shorten_path(path: &str, max: usize) -> String {
-    let chars = path.chars().count();
-    if chars <= max || max < 2 {
-        return path.to_string();
-    }
-    let tail: String = path.chars().skip(chars - (max - 2)).collect();
-    format!("…/{tail}")
 }
 
 fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
@@ -3494,7 +3306,6 @@ mod layout_tests {
 
     fn chat(provider: ProviderId, text: &str) -> App {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.provider = provider;
         app.messages = vec![ChatMessage {
             role: Role::Assistant,
@@ -3508,6 +3319,25 @@ mod layout_tests {
             by: None,
         }];
         app
+    }
+
+    #[test]
+    fn startup_opens_the_chat_view_for_every_provider() {
+        for provider in ProviderId::ALL {
+            let mut app = App::new();
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            let rows = screen_at(&mut app, 80, 24);
+            let shown = rows.join("\n");
+            assert!(!shown.contains("any key"), "{provider:?}: {shown}");
+            assert!(!app.input_area.is_empty(), "{provider:?}");
+            let placeholder = match provider {
+                ProviderId::Claude => "Try \"fix typecheck errors\"",
+                ProviderId::OpencodeGo => "\"fix typecheck errors\"",
+                ProviderId::Antigravity => "\"Ask anything\"",
+            };
+            assert!(shown.contains(placeholder), "{provider:?}: {shown}");
+        }
     }
 
     fn mouse(app: &mut App, kind: MouseKind, x: u16, y: u16) {
@@ -3585,7 +3415,6 @@ mod layout_tests {
     fn opencode_and_antigravity_chats_open_with_their_header() {
         for provider in [ProviderId::OpencodeGo, ProviderId::Antigravity] {
             let mut app = App::new();
-            app.screen = Screen::Chat;
             app.provider = provider;
             app.model = catalog::default_model(provider).id;
             app.path = "~/dev/dani".into();
@@ -4073,7 +3902,6 @@ mod layout_tests {
     fn newest_prompt_and_queue_are_visible_in_every_layout() {
         for provider in ProviderId::ALL {
             let mut app = App::new();
-            app.screen = Screen::Chat;
             app.provider = provider;
             app.model = catalog::default_model(provider).id;
             app.messages = vec![
@@ -4561,7 +4389,6 @@ mod layout_tests {
             &serde_json::json!({"path": "a.rs", "old_string": "x\ny", "new_string": "x\nz"}),
         );
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.provider = ProviderId::Claude;
         app.model = catalog::default_model(ProviderId::Claude).id;
         app.messages = vec![
@@ -4611,7 +4438,6 @@ mod layout_tests {
     fn shell_commands_and_their_output_are_visible_in_every_layout() {
         for provider in ProviderId::ALL {
             let mut app = App::new();
-            app.screen = Screen::Chat;
             app.provider = provider;
             app.model = catalog::default_model(provider).id;
             app.messages.clear();
@@ -4639,7 +4465,6 @@ mod layout_tests {
             .unwrap();
         for provider in ProviderId::ALL {
             let mut app = App::new();
-            app.screen = Screen::Chat;
             app.provider = provider;
             app.model = catalog::default_model(provider).id;
             app.messages = vec![ChatMessage {
@@ -4673,7 +4498,6 @@ mod layout_tests {
     fn spinner_ticks_reuse_the_transcript_cache_and_animate_in_place() {
         for provider in ProviderId::ALL {
             let mut app = App::new();
-            app.screen = Screen::Chat;
             app.provider = provider;
             app.model = catalog::default_model(provider).id;
             app.messages = vec![ChatMessage {
@@ -4698,7 +4522,6 @@ mod layout_tests {
         }
 
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.provider = ProviderId::OpencodeGo;
         app.model = catalog::default_model(ProviderId::OpencodeGo).id;
         app.messages = vec![ChatMessage {
@@ -4993,179 +4816,5 @@ mod layout_tests {
                 );
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod splash_tests {
-    use super::*;
-    use crate::app::{App, Screen};
-    use crate::catalog;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use ratatui::buffer::Buffer;
-
-    fn splash(provider: ProviderId, width: u16, height: u16) -> Buffer {
-        splash_path(provider, width, height, "~/dev/dani")
-    }
-
-    fn splash_path(provider: ProviderId, width: u16, height: u16, path: &str) -> Buffer {
-        let mut app = App::new();
-        app.screen = Screen::Splash;
-        app.provider = provider;
-        app.model = catalog::default_model(provider).id;
-        app.path = path.into();
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        terminal.backend().buffer().clone()
-    }
-
-    fn shown(buffer: &Buffer) -> String {
-        buffer
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect()
-    }
-
-    fn rgb(color: Color) -> Option<(u8, u8, u8)> {
-        match color {
-            Color::Rgb(r, g, b) => Some((r, g, b)),
-            _ => None,
-        }
-    }
-
-    fn marks(buffer: &Buffer, mut pred: impl FnMut((u8, u8, u8)) -> bool) -> usize {
-        buffer
-            .content()
-            .iter()
-            .filter(|cell| matches!(cell.symbol(), "▀" | "▄"))
-            .filter(|cell| rgb(cell.fg).is_some_and(&mut pred))
-            .count()
-    }
-
-    type Pred = fn((u8, u8, u8)) -> bool;
-
-    fn light_gray((r, g, b): (u8, u8, u8)) -> bool {
-        r >= 150 && g >= 150 && b >= 150 && b >= g && g >= r && b - r <= 25
-    }
-
-    fn green((r, g, b): (u8, u8, u8)) -> bool {
-        g > r.saturating_add(30) && g > b.saturating_add(40)
-    }
-
-    fn red((r, g, b): (u8, u8, u8)) -> bool {
-        r > 180 && g < 150 && b < 120
-    }
-
-    fn blue((r, _g, b): (u8, u8, u8)) -> bool {
-        b > r.saturating_add(40) && b > 120
-    }
-
-    fn purple((r, g, b): (u8, u8, u8)) -> bool {
-        r > 100 && b > 140 && b > g.saturating_add(40) && r > g.saturating_add(20)
-    }
-
-    #[test]
-    fn splash_renders_at_many_sizes_for_every_provider() {
-        for provider in ProviderId::ALL {
-            for (width, height) in [(1, 1), (10, 4), (20, 10), (40, 20), (60, 20), (100, 40)] {
-                let _ = splash(provider, width, height);
-            }
-        }
-    }
-
-    #[test]
-    fn splash_shows_the_right_mark_and_header_for_each_provider() {
-        let [opencode, claude, antigravity] =
-            ProviderId::ALL.map(|provider| splash(provider, 80, 24));
-
-        let opencode_text = shown(&opencode);
-        assert!(opencode_text.contains("dani"), "{opencode_text}");
-        assert!(opencode_text.contains("OpenCode Go"), "{opencode_text}");
-        assert!(opencode_text.contains("any key"), "{opencode_text}");
-        assert!(!opencode_text.contains("Antigravity"), "{opencode_text}");
-        assert!(marks(&opencode, light_gray) > 50, "opencode wordmark missing");
-        for pred in [green as Pred, blue, purple] {
-            assert_eq!(marks(&opencode, pred), 0, "opencode should not have rainbow cells");
-        }
-
-        let claude_text = shown(&claude);
-        assert!(claude_text.contains("dani"), "{claude_text}");
-        assert!(claude_text.contains("Claude"), "{claude_text}");
-        assert!(!claude_text.contains("OpenCode Go"), "{claude_text}");
-        assert!(!claude_text.contains("Antigravity"), "{claude_text}");
-        assert_eq!(marks(&claude, light_gray), 0, "claude should not show the wordmark");
-        for pred in [green as Pred, blue, purple] {
-            assert_eq!(marks(&claude, pred), 0, "claude should not have rainbow cells");
-        }
-
-        let antigravity_text = shown(&antigravity);
-        assert!(antigravity_text.contains("dani"), "{antigravity_text}");
-        assert!(antigravity_text.contains("Antigravity"), "{antigravity_text}");
-        assert!(antigravity_text.contains("rust coding-agent harness"), "{antigravity_text}");
-        assert!(antigravity_text.contains("(Medium)"), "{antigravity_text}");
-        assert!(antigravity_text.contains("~/dev/dani"), "{antigravity_text}");
-        assert!(antigravity_text.contains("any key"), "{antigravity_text}");
-        assert!(!antigravity_text.contains("OpenCode Go"), "{antigravity_text}");
-        for (name, pred) in [
-            ("green", green as Pred),
-            ("red", red),
-            ("blue", blue),
-            ("purple", purple),
-        ] {
-            assert!(marks(&antigravity, pred) > 0, "antigravity peak missing {name}");
-        }
-        assert_eq!(
-            marks(&antigravity, light_gray),
-            0,
-            "antigravity should not show the wordmark"
-        );
-    }
-    #[test]
-    fn opencode_splash_falls_back_to_a_text_wordmark_when_small() {
-        for (width, height) in [(40, 20), (60, 9)] {
-            let buffer = splash(ProviderId::OpencodeGo, width, height);
-            let text = shown(&buffer);
-            assert!(text.contains("opencode"), "{width}x{height}: {text}");
-            assert_eq!(
-                marks(&buffer, light_gray),
-                0,
-                "{width}x{height}: pixel wordmark should not be drawn"
-            );
-        }
-        let wide = splash(ProviderId::OpencodeGo, 80, 24);
-        assert!(!shown(&wide).contains("opencode"), "wordmark should be pixels when it fits");
-    }
-
-    #[test]
-    fn antigravity_long_path_is_shortened_and_centred() {
-        let path = "/home/mlovera/dev/worktrees/dani/feat/opencode-and-antigravity-startup-logos";
-        let expected = "…/opencode-and-antigravity-startup-logos";
-        assert_eq!(expected.chars().count(), 40);
-        for (width, height) in [(80, 24), (60, 20), (46, 24)] {
-            let buffer = splash_path(ProviderId::Antigravity, width, height, path);
-            let text = shown(&buffer);
-            assert!(text.contains(expected), "{width}x{height}: {text}");
-            assert!(!text.contains("/home/mlovera"), "{width}x{height}: {text}");
-        }
-
-        let wide = splash_path(ProviderId::Antigravity, 80, 24, path);
-        assert!(marks(&wide, green) > 0, "peak missing at 80x24");
-
-        let stacked = splash_path(ProviderId::Antigravity, 46, 24, path);
-        let rows: Vec<String> = (0..24)
-            .map(|y| (0..46).map(|x| stacked[(x, y)].symbol()).collect())
-            .collect();
-        let row = rows
-            .iter()
-            .find(|row| row.contains("Antigravity ·"))
-            .expect("provider line");
-        // ratatui centres at half-width minus half the line width (ceil).
-        assert_eq!(
-            row.chars().take_while(|ch| *ch == ' ').count(),
-            (46 / 2 - 39 / 2) as usize,
-            "{rows:#?}"
-        );
     }
 }
