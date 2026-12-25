@@ -60,6 +60,8 @@ enum Event {
     Partial(String),
     /// The segment is over, which takes a pause.
     Final(String),
+    /// A commit was refused or found too little speech; stays in the session.
+    Warning,
     Failed(String),
 }
 
@@ -274,8 +276,9 @@ fn session(
     let mut socket = connect(url, key)?;
     let (mut heard, mut pinged, mut recorded) = (Instant::now(), Instant::now(), Instant::now());
     let mut sent = 0;
-    // Set after an empty segment, while the follow-up commit is unanswered.
-    let mut retried: Option<Instant> = None;
+    // The unanswered follow-up commit of an empty segment: when it went, and
+    // whether nothing has been said since, so its answer may end the segment.
+    let mut retried: Option<(Instant, bool)> = None;
     // Set once stopped: when the last commit went, and its latest answer.
     let mut stopped: Option<(Instant, Option<Instant>)> = None;
     let forward = |event| {
@@ -318,9 +321,11 @@ fn session(
                 socket.send(Message::Ping(Default::default())).map_err(lost)?;
             }
         }
-        if retried.is_some_and(|at| at.elapsed() > COMMIT_TIMEOUT) {
+        if let Some((at, quiet)) = retried
+            && at.elapsed() > COMMIT_TIMEOUT
+        {
             retried = None;
-            if !forward(Event::Final(String::new())) {
+            if quiet && !forward(Event::Final(String::new())) {
                 break;
             }
         }
@@ -329,17 +334,34 @@ fn session(
                 heard = Instant::now();
                 match message {
                     Message::Text(text) => {
-                        let Some(event) = parse(&text)? else { continue };
-                        if let Event::Final(said) = &event {
-                            if let Some((_, answered)) = &mut stopped {
-                                *answered = Some(Instant::now());
-                            } else if said.trim().is_empty() && retried.is_none() {
-                                // A short word may be held back: ask once more.
-                                commit(&mut socket, &mut sent)?;
-                                retried = Some(Instant::now());
-                                continue;
+                        let Some(mut event) = parse(&text)? else { continue };
+                        match &event {
+                            Event::Partial(said) if !said.trim().is_empty() => {
+                                if let Some((_, quiet)) = &mut retried {
+                                    *quiet = false;
+                                }
                             }
-                            retried = None;
+                            Event::Final(said) => {
+                                let empty = said.trim().is_empty();
+                                if let Some((_, answered)) = &mut stopped {
+                                    *answered = Some(Instant::now());
+                                } else if empty && retried.is_none() {
+                                    // A short word may be held back: ask once more.
+                                    commit(&mut socket, &mut sent)?;
+                                    retried = Some((Instant::now(), true));
+                                    continue;
+                                }
+                                // An empty answer must not end newer speech.
+                                if retried.take().is_some_and(|(_, quiet)| empty && !quiet) {
+                                    continue;
+                                }
+                            }
+                            // The warning is the answer: no need to wait.
+                            Event::Warning => match retried.take() {
+                                Some((_, true)) => event = Event::Final(String::new()),
+                                _ => continue,
+                            },
+                            _ => {}
                         }
                         if !forward(event) {
                             break;
@@ -376,7 +398,7 @@ fn parse(message: &str) -> Result<Option<Event>, String> {
         value["message_type"].as_str(),
         Some("commit_throttled" | "insufficient_audio_activity")
     ) {
-        return Ok(None);
+        return Ok(Some(Event::Warning));
     }
     // Scribe sends `"error": "…"`, OpenRouter `"error": {"message": "…"}`.
     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
@@ -550,6 +572,7 @@ impl App {
                         voice.send_at = None;
                     }
                 }
+                Event::Warning => {}
                 Event::Failed(err) => {
                     self.set_notice(format!("Could not transcribe: {err}"));
                     // Dropping `voice` stops the recorder.
@@ -883,6 +906,83 @@ mod tests {
         run_session(&url, "sk-test", &audio, &tx, &AtomicBool::new(false));
         assert_eq!(events.try_recv().unwrap(), done("Enter."));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn an_unanswered_retry_never_repeats_newer_speech() {
+        let warnings = [Some("commit_throttled"), Some("insufficient_audio_activity"), None];
+        for warning in warnings {
+            let (listener, url) = local_server();
+            let server = thread::spawn(move || {
+                let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+                received(&mut socket);
+                committed(&mut socket, "");
+                assert!(received(&mut socket).1);
+                let say = |socket: &mut WebSocket<TcpStream>, kind: &str, text: &str| {
+                    let reply = json!({ "message_type": kind, "text": text });
+                    socket.send(Message::text(reply.to_string())).unwrap();
+                };
+                if let Some(warning) = warning {
+                    let reply = json!({ "message_type": warning, "error": "no" });
+                    socket.send(Message::text(reply.to_string())).unwrap();
+                }
+                say(&mut socket, "partial_transcript", "fix the");
+                if warning.is_none() {
+                    thread::sleep(COMMIT_TIMEOUT + Duration::from_millis(300));
+                }
+                say(&mut socket, "partial_transcript", "fix the login");
+                committed(&mut socket, "Fix the login tests.");
+                socket.close(None).unwrap();
+                while socket.read().is_ok() {}
+            });
+            let (audio_tx, audio) = channel();
+            audio_tx.send(Ok(vec![0; CHUNK])).unwrap();
+            let (tx, events) = channel();
+            run_session(&url, "sk-test", &audio, &tx, &AtomicBool::new(false));
+            server.join().unwrap();
+
+            let (mut input, mut dictation, mut ends) = (Input::new(), Dictation::default(), 0);
+            for event in events.try_iter() {
+                match event {
+                    Event::Partial(said) => dictation.show(&mut input, &said),
+                    Event::Final(said) => {
+                        ends += 1;
+                        dictation.finish(&mut input, &said);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(input, "Fix the login tests.", "{warning:?}");
+            // A warning ends the empty segment at once; silence is not waited on.
+            assert_eq!(ends, 1 + usize::from(warning.is_some()), "{warning:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_empty_answer_neither_ends_nor_cuts_newer_speech() {
+        let (listener, url) = local_server();
+        let server = thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            received(&mut socket);
+            committed(&mut socket, "");
+            assert!(received(&mut socket).1);
+            let reply = json!({ "message_type": "partial_transcript", "text": "press" });
+            socket.send(Message::text(reply.to_string())).unwrap();
+            committed(&mut socket, "");
+            committed(&mut socket, "press enter");
+            socket.close(None).unwrap();
+            // Nothing more may be committed.
+            while let Ok(message) = socket.read() {
+                assert!(!message.is_text(), "{message}");
+            }
+        });
+        let (audio_tx, audio) = channel();
+        audio_tx.send(Ok(vec![0; CHUNK])).unwrap();
+        let (tx, events) = channel();
+        run_session(&url, "sk-test", &audio, &tx, &AtomicBool::new(false));
+        server.join().unwrap();
+        let got: Vec<Event> = events.try_iter().take(2).collect();
+        assert_eq!(got, [partial("press"), done("press enter")]);
     }
 
     #[test]
