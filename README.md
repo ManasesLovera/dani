@@ -221,6 +221,11 @@ chatting. It works the same with every provider. Just ask:
 Fix these four bugs. Use a coder, and have a reviewer check each fix.
 ```
 
+When a task needs research or a plan before coding, ask for a `planner` first: it reads
+the relevant code, checks current docs and alternatives, and returns a concrete
+implementation plan a `coder` can follow. For example, "use a planner to plan the
+migration, then a coder to implement it and a reviewer to check it".
+
 Each task passes through its agents in order. Coders and reviewers run in
 parallel per provider: up to five code and five review agents on OpenCode Go,
 three and three on Antigravity, and one and one on Claude. The coder can start
@@ -232,6 +237,7 @@ When a task ends, the main agent is told and lets you know.
 | Agent | Work | Tools | Own branch |
 | --- | --- | --- | --- |
 | `general` | research and other work in the current folder | all | no |
+| `planner` | plans how to implement a task by researching the repo, docs and alternatives | no `write_file` or `edit_file` | no |
 | `coder` | writes code | all | yes |
 | `reviewer` | reviews the previous step | no `write_file` or `edit_file` | uses the coder's |
 | `cyber` | audits the security of the app, its dependencies, network and system | all | uses the coder's, if any |
@@ -251,7 +257,7 @@ own start on the one the main chat uses.
   Outside a git repository, agents work directly in the folder.
 - Agents follow the permission mode of the main chat. Their approvals show up in
   the usual prompt, with the agent's name, once you stop typing. Leaving out the
-  two file tools does not stop `reviewer` from changing files through `bash`.
+  two file tools does not stop `planner` or `reviewer` from changing files through `bash`.
 - Agents can ask you questions the same way. The task shows "needs answer" and
   goes on once you reply; if you decline, the agent carries on without it. A
   waiting agent still counts as working.
