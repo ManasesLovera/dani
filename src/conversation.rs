@@ -797,14 +797,51 @@ impl Conversation {
                     return;
                 }
             };
+            let guard = match crate::netguard::NetGuard::for_cyber(&self.cwd) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    self.push_tool_result(format!("Engagement scope error: {err}"));
+                    self.advance_tools();
+                    return;
+                }
+            };
             let found = self.resolve_sandbox(&settings);
             match settings.decide(found, self.sandbox_consent) {
                 sandbox::Decision::Host => {}
                 sandbox::Decision::Sandbox(runtime) => {
+                    // Targeted engagements keep --network=none and add the
+                    // scope-enforcing egress gate over a bind-mounted Unix
+                    // socket; source mode and missing scopes stay offline.
+                    let (net_policy, gate) = if guard.is_targeted() {
+                        match guard.start_sandbox_gate() {
+                            Ok(gate) => {
+                                let gate_dir = gate
+                                    .gate_dir()
+                                    .expect("a sandbox gate has a directory")
+                                    .to_path_buf();
+                                (sandbox::NetPolicy::Egress { gate_dir }, Some(gate))
+                            }
+                            Err(err) => {
+                                self.push_tool_result(format!("Egress gate error: {err}"));
+                                self.advance_tools();
+                                return;
+                            }
+                        }
+                    } else {
+                        (sandbox::NetPolicy::None, None)
+                    };
                     let worker_call = call.clone();
                     let cwd = self.cwd.clone();
                     self.run_job(call, move |cancel| {
-                        tools::execute_sandboxed(&worker_call, &cwd, &settings, &runtime, cancel)
+                        let _gate = gate;
+                        tools::execute_sandboxed(
+                            &worker_call,
+                            &cwd,
+                            &settings,
+                            &runtime,
+                            net_policy,
+                            cancel,
+                        )
                     });
                     return;
                 }
@@ -820,6 +857,24 @@ impl Conversation {
                     return;
                 }
             }
+        }
+        if self.is_cyber_profile()
+            && matches!(call, ToolCall::SearchWeb { .. } | ToolCall::FetchWeb { .. })
+        {
+            let guard = match crate::netguard::NetGuard::for_cyber(&self.cwd) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    self.push_tool_result(format!("Engagement scope error: {err}"));
+                    self.advance_tools();
+                    return;
+                }
+            };
+            let worker_call = call.clone();
+            let cwd = self.cwd.clone();
+            self.run_job(call, move |cancel| {
+                tools::execute_guarded(&worker_call, &cwd, cancel, &guard)
+            });
+            return;
         }
         let worker_call = call.clone();
         let cwd = self.cwd.clone();
@@ -2081,6 +2136,139 @@ mod tests {
         assert_eq!(&run[run.len() - 3..], ["sh", "-c", "echo sandbox-ok"]);
         assert!(project.join(".dani").join("cyber").is_dir());
         clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_bash_uses_the_egress_gate_for_targeted_engagements() {
+        let root = crate::sandbox::test_support::temp_dir("conv-egress");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let cyber = project.join(".dani").join("cyber").join("acme");
+        std::fs::create_dir_all(&cyber).unwrap();
+        std::fs::write(
+            cyber.join("engagement.toml"),
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\n",
+        )
+        .unwrap();
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: "echo scoped".into() });
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nfake-stdout\n\nfake-stderr\n");
+        let recorded = crate::sandbox::test_support::calls(&log);
+        let run = recorded
+            .iter()
+            .find(|call| call.first().map(String::as_str) == Some("run"))
+            .expect("run call");
+        assert!(run.contains(&"--network=none".to_string()), "{run:?}");
+        assert!(
+            run.contains(&"HTTP_PROXY=http://127.0.0.1:3128".to_string()),
+            "{run:?}"
+        );
+        assert!(
+            run.iter().any(|arg| {
+                arg.starts_with("type=bind,source=")
+                    && arg.ends_with(",target=/run/dani-egress,readonly")
+            }),
+            "{run:?}"
+        );
+        let tail = &run[run.len() - 3..];
+        assert_eq!(&tail[..2], ["sh", "-c"]);
+        assert!(
+            tail[2].contains("socat TCP-LISTEN:3128")
+                && tail[2].contains("UNIX-CONNECT:/run/dani-egress/proxy.sock")
+                && tail[2].ends_with("exec sh -c 'echo scoped'"),
+            "{}",
+            tail[2]
+        );
+        // The gate's temporary directory is removed when the command ends.
+        let gate_dir = run
+            .iter()
+            .find_map(|arg| {
+                arg.strip_prefix("type=bind,source=")
+                    .and_then(|rest| rest.split_once(",target=/run/dani-egress"))
+                    .map(|(source, _)| source.to_string())
+            })
+            .expect("gate mount");
+        assert!(!std::path::Path::new(&gate_dir).exists(), "{gate_dir} should be removed");
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_bash_stays_offline_in_source_mode() {
+        let root = crate::sandbox::test_support::temp_dir("conv-source");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let cyber = project.join(".dani").join("cyber");
+        std::fs::create_dir_all(&cyber).unwrap();
+        std::fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber-source");
+        chat.run_tool(ToolCall::Bash { command: "echo offline".into() });
+        wait_tool(&mut chat);
+        let recorded = crate::sandbox::test_support::calls(&log);
+        let run = recorded
+            .iter()
+            .find(|call| call.first().map(String::as_str) == Some("run"))
+            .expect("run call");
+        assert!(run.contains(&"--network=none".to_string()), "{run:?}");
+        assert!(
+            !run.iter().any(|arg| arg.contains("dani-egress")),
+            "source mode must not mount the egress gate: {run:?}"
+        );
+        assert_eq!(&run[run.len() - 3..], ["sh", "-c", "echo offline"]);
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_web_tools_are_gated_by_the_engagement_scope() {
+        let root = crate::sandbox::test_support::temp_dir("conv-web-scope");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut chat = cyber_chat(&project, None, "cyber");
+
+        chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
+        wait_tool(&mut chat);
+        let result = last_tool(&chat);
+        assert!(
+            result.contains("Blocked by engagement scope") && result.contains("no engagement scope found"),
+            "{result}"
+        );
+        chat.run_tool(ToolCall::SearchWeb { query: "target".into(), num_results: 1 });
+        wait_tool(&mut chat);
+        let result = last_tool(&chat);
+        assert!(result.contains("no engagement scope found"), "{result}");
+
+        // Source mode disables the web tools entirely.
+        let cyber = project.join(".dani").join("cyber");
+        std::fs::create_dir_all(&cyber).unwrap();
+        std::fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
+        wait_tool(&mut chat);
+        assert!(last_tool(&chat).contains("source-audit mode has no network scope"), "{}", last_tool(&chat));
+
+        // Invalid engagement files fail closed.
+        std::fs::write(cyber.join("engagement.toml"), "mode = \"nope\"\n").unwrap();
+        chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
+        assert!(chat.running_tool.is_none());
+        assert!(last_tool(&chat).contains("Engagement scope error"), "{}", last_tool(&chat));
         let _ = std::fs::remove_dir_all(&root);
     }
 

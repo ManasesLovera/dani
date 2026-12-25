@@ -365,20 +365,30 @@ pub fn default_mounts(cwd: &Path) -> Result<Vec<Mount>, String> {
     Ok(vec![workspace, engagement])
 }
 
-/// Network policy for a sandboxed command. T2 extends this with targeted
-/// egress controls; untargeted audits have no network at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Where a sandboxed container finds the egress gate directory and socket.
+pub const EGRESS_TARGET: &str = "/run/dani-egress";
+pub const EGRESS_SOCKET: &str = "/run/dani-egress/proxy.sock";
+/// Local proxy port inside the container's own loopback (linked to the
+/// mounted Unix socket with `socat`).
+pub const EGRESS_PORT: u16 = 3128;
+
+/// Network policy for a sandboxed command.
+///
+/// `None` is used for untargeted audits (source mode) and whenever no
+/// engagement scope exists: the container gets `--network=none` with no way
+/// out. `Egress` is used for targeted blackbox/greybox engagements: the
+/// container still has `--network=none`, so the only way out is a scope-
+/// enforcing proxy on the host, reached through a read-only bind-mounted Unix
+/// socket at `/run/dani-egress/proxy.sock`. Inside the container `socat`
+/// exposes that socket as the HTTP proxy on `127.0.0.1:3128` and the proxy
+/// environment variables point tools at it. Tools that ignore the proxy
+/// variables cannot connect anywhere (fail closed); the socket is served by
+/// `netguard::EgressGate`, which checks scope, DNS pinning and redirects.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum NetPolicy {
     #[default]
     None,
-}
-
-impl NetPolicy {
-    fn flag(self) -> &'static str {
-        match self {
-            NetPolicy::None => "--network=none",
-        }
-    }
+    Egress { gate_dir: PathBuf },
 }
 
 /// Resource limits applied to every sandboxed command.
@@ -528,7 +538,7 @@ impl Sandbox {
             TMPFS,
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            net_policy.flag(),
+            "--network=none",
         ] {
             argv.push(arg.to_string());
         }
@@ -542,6 +552,21 @@ impl Sandbox {
         ));
         for arg in ["--env", "HOME=/tmp", "--workdir", WORKSPACE_TARGET] {
             argv.push(arg.to_string());
+        }
+        if let NetPolicy::Egress { gate_dir } = &net_policy {
+            let proxy = format!("http://127.0.0.1:{EGRESS_PORT}");
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                argv.push("--env".to_string());
+                argv.push(format!("{key}={proxy}"));
+            }
+            let _ = gate_dir;
         }
         let mut targets: Vec<&str> = Vec::new();
         for mount in mounts {
@@ -574,10 +599,21 @@ impl Sandbox {
             argv.push("--mount".to_string());
             argv.push(option);
         }
+        if let NetPolicy::Egress { gate_dir } = &net_policy {
+            let source = validate_egress_gate_dir(gate_dir)?;
+            if targets.contains(&EGRESS_TARGET) {
+                return Err(format!("duplicate mount target {EGRESS_TARGET}"));
+            }
+            argv.push("--mount".to_string());
+            argv.push(format!("type=bind,source={source},target={EGRESS_TARGET},readonly"));
+        }
         argv.push(self.image.trim().to_string());
         argv.push("sh".to_string());
         argv.push("-c".to_string());
-        argv.push(command.to_string());
+        match &net_policy {
+            NetPolicy::None => argv.push(command.to_string()),
+            NetPolicy::Egress { .. } => argv.push(egress_command(command)),
+        }
         Ok(argv)
     }
 
@@ -588,6 +624,49 @@ impl Sandbox {
         let never = AtomicBool::new(false);
         let _ = process::output(&mut command, Duration::from_secs(10), &never);
     }
+}
+
+/// Validates the host directory that holds `proxy.sock` and returns its
+/// canonical path for the `--mount` option.
+fn validate_egress_gate_dir(gate_dir: &Path) -> Result<String, String> {
+    let canonical = fs::canonicalize(gate_dir).map_err(|err| {
+        format!("cannot mount egress gate directory {}: {err}", gate_dir.display())
+    })?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "cannot mount egress gate directory {}: not a directory",
+            gate_dir.display()
+        ));
+    }
+    let socket = canonical.join(crate::netguard::GATE_SOCKET_FILE);
+    if !socket.exists() {
+        return Err(format!("egress gate socket {} is missing", socket.display()));
+    }
+    let text = canonical.to_str().ok_or_else(|| {
+        format!("cannot mount {}: path is not valid UTF-8", canonical.display())
+    })?;
+    if text.contains(',') || text.contains('\n') || text.contains('\0') {
+        return Err(format!(
+            "cannot mount {text:?}: path contains a character the runtime's --mount option \
+             cannot carry"
+        ));
+    }
+    Ok(text.to_string())
+}
+
+/// The in-container entry command for targeted egress: start the `socat`
+/// loopback-to-Unix-socket bridge, then run the user command. If `socat` or
+/// the socket is missing, tools cannot use the proxy and fail closed.
+fn egress_command(command: &str) -> String {
+    format!(
+        "socat TCP-LISTEN:{EGRESS_PORT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:{EGRESS_SOCKET} \
+         >/dev/null 2>&1 & sleep 0.1; exec sh -c {}",
+        shell_quote(command)
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Runs as the calling user inside rootless Podman via `--userns=keep-id`
@@ -853,6 +932,99 @@ mod tests {
         assert!(argv.contains(&"--read-only".to_string()));
         let image = argv.iter().position(|arg| arg == "my/image:1").expect("image");
         assert_eq!(&argv[image + 1..], strs(&["sh", "-c", "id"]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn egress_policy_mounts_the_gate_and_points_proxy_env_at_it() {
+        let root = temp_dir("argv-egress");
+        let workspace = root.join("project");
+        let gate_dir = root.join("gate");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&gate_dir).unwrap();
+        fs::write(gate_dir.join(crate::netguard::GATE_SOCKET_FILE), "").unwrap();
+        let mounts = vec![Mount::workspace(&workspace, false).unwrap()];
+        let sandbox = Sandbox::new(runtime(RuntimeKind::Podman, "/usr/bin/podman"), DEFAULT_IMAGE);
+        let argv = sandbox
+            .argv(
+                "echo it's",
+                &mounts,
+                NetPolicy::Egress { gate_dir: gate_dir.clone() },
+                &Limits::default(),
+                "dani-egress",
+            )
+            .unwrap();
+
+        // Egress keeps --network=none; the mounted gate is the only way out.
+        assert!(argv.contains(&"--network=none".to_string()), "{argv:?}");
+        assert!(!argv.iter().any(|arg| arg.starts_with("--network=") && arg != "--network=none"));
+        let canonical = fs::canonicalize(&gate_dir).unwrap();
+        assert!(
+            argv.contains(&format!(
+                "type=bind,source={},target={EGRESS_TARGET},readonly",
+                canonical.display()
+            )),
+            "{argv:?}"
+        );
+        let proxy = format!("http://127.0.0.1:{EGRESS_PORT}");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert!(
+                argv.contains(&format!("{key}={proxy}")),
+                "argv lacks {key}: {argv:?}"
+            );
+        }
+        let image = argv.iter().position(|arg| arg == DEFAULT_IMAGE).expect("image");
+        let tail = &argv[image + 1..];
+        assert_eq!(&tail[..2], ["sh", "-c"]);
+        let wrapper = &tail[2];
+        assert!(wrapper.contains("socat TCP-LISTEN:3128"), "{wrapper}");
+        assert!(wrapper.contains("UNIX-CONNECT:/run/dani-egress/proxy.sock"), "{wrapper}");
+        assert!(wrapper.ends_with("exec sh -c 'echo it'\\''s'"), "{wrapper}");
+
+        // Docker gets the same policy.
+        let docker = Sandbox::new(runtime(RuntimeKind::Docker, "/usr/bin/docker"), "my/image:1");
+        let argv = docker
+            .argv(
+                "id",
+                &mounts,
+                NetPolicy::Egress { gate_dir: gate_dir.clone() },
+                &Limits::default(),
+                "dani-docker-egress",
+            )
+            .unwrap();
+        assert!(argv.contains(&"--network=none".to_string()));
+        assert!(argv.iter().any(|arg| arg == &format!("HTTP_PROXY=http://127.0.0.1:{EGRESS_PORT}")));
+
+        // A missing socket fails closed instead of running without a gate.
+        let empty_gate = root.join("empty-gate");
+        fs::create_dir_all(&empty_gate).unwrap();
+        let err = sandbox
+            .argv(
+                "id",
+                &mounts,
+                NetPolicy::Egress { gate_dir: empty_gate },
+                &Limits::default(),
+                "n",
+            )
+            .unwrap_err();
+        assert!(err.contains("egress gate socket") && err.contains("missing"), "{err}");
+        let err = sandbox
+            .argv(
+                "id",
+                &mounts,
+                NetPolicy::Egress { gate_dir: root.join("missing-gate") },
+                &Limits::default(),
+                "n",
+            )
+            .unwrap_err();
+        assert!(err.contains("cannot mount egress gate directory"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 
