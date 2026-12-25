@@ -35,6 +35,9 @@ pub struct Sidebar {
     step: Option<usize>,
     /// Rows scrolled up from the newest.
     scroll: u16,
+    /// The list window follows the selected task after a wheel move, even
+    /// while the panel does not own the keyboard.
+    list_scrolled: bool,
     pub area: Rect,
     close: Rect,
     back: Rect,
@@ -49,11 +52,13 @@ impl App {
     pub fn open_sidebar(&mut self) {
         self.sidebar.shown = Some(true);
         self.sidebar.focused = true;
+        self.sidebar.list_scrolled = false;
     }
 
     fn close_sidebar(&mut self) {
         self.sidebar.shown = Some(false);
         self.sidebar.focused = false;
+        self.sidebar.list_scrolled = false;
     }
 
     /// Shows the panel, then moves the keys to it, then hides it.
@@ -89,6 +94,28 @@ impl App {
         if !self.board.tasks.is_empty() {
             self.sidebar.selected = self.sidebar.selected.min(self.board.tasks.len() - 1);
         }
+    }
+
+    /// A wheel notch over the panel: `direction` is +1 for up and -1 for
+    /// down. The list moves its selection; an open task scrolls its
+    /// transcript. Focus stays where it was.
+    pub(crate) fn wheel_sidebar(&mut self, direction: i32) {
+        let Some(last) = self.board.tasks.len().checked_sub(1) else {
+            return;
+        };
+        if self.displayed().is_some() {
+            let delta = direction * 3;
+            self.sidebar.scroll =
+                (i32::from(self.sidebar.scroll) + delta).clamp(0, u16::MAX.into()) as u16;
+            return;
+        }
+        self.sidebar.selected = self.sidebar.selected.min(last);
+        self.sidebar.selected = if direction > 0 {
+            self.sidebar.selected.saturating_sub(1)
+        } else {
+            (self.sidebar.selected + 1).min(last)
+        };
+        self.sidebar.list_scrolled = true;
     }
 
     /// Who gets what is typed, while a task is open in the panel.
@@ -226,7 +253,9 @@ impl App {
         } else if let Some(&(_, id)) = self.sidebar.rows.iter().find(|(area, _)| over(*area)) {
             self.open_task(id);
         } else {
-            return false;
+            // Anywhere else on the panel takes the keys without opening
+            // anything, and keeps the click from selecting chat text.
+            self.sidebar.focused = true;
         }
         true
     }
@@ -417,7 +446,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
     // One row stays free for "↓ n more".
     let list = Rect::new(area.x, area.y + 3, area.width, area.height.saturating_sub(4));
     let room = (list.height as usize / ROWS).max(1);
-    let first = if app.sidebar.focused {
+    let first = if app.sidebar.focused || app.sidebar.list_scrolled {
         (app.sidebar.selected + 1).saturating_sub(room)
     } else {
         // Unattended, keep the oldest unfinished task in view.
@@ -474,14 +503,17 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
     }
     let below = total - first - rows.len();
     app.sidebar.rows = rows;
+    if first > 0 {
+        more(frame, Rect::new(area.x, area.y + 2, area.width, 1), format!("↑ {first} more"), theme);
+    }
     if below > 0 {
         more(frame, Rect::new(area.x, area.bottom() - 1, area.width, 1), format!("↓ {below} more"), theme);
     }
 
     if app.sidebar.focused {
-        footer("Open", &["enter to open", "ctrl+x to stop", "esc to leave"], area.width, theme)
+        footer("Open", &["enter to open", "wheel", "ctrl+x to stop", "esc to leave"], area.width, theme)
     } else {
-        footer("", &["ctrl+t or click to select"], area.width, theme)
+        footer("", &["ctrl+t/click to focus", "wheel to scroll"], area.width, theme)
     }
 }
 
@@ -574,13 +606,13 @@ fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
     }
 
     if !app.sidebar.focused {
-        footer("", &["ctrl+t to type here"], area.width, theme)
+        footer("", &["ctrl+t/click to type", "wheel to scroll"], area.width, theme)
     } else if !app.input.is_empty() {
         footer("Send", &["enter to send", "esc to clear"], area.width, theme)
     } else if active {
-        footer("", &["esc to go back", "ctrl+x to stop", "↑↓/JK to scroll"], area.width, theme)
+        footer("", &["esc to go back", "ctrl+x to stop", "↑↓/JK/wheel to scroll"], area.width, theme)
     } else {
-        footer("", &["esc to go back", "↑↓/JK to scroll"], area.width, theme)
+        footer("", &["esc to go back", "↑↓/JK/wheel to scroll"], area.width, theme)
     }
 }
 
@@ -590,6 +622,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::app::{ChatMessage, Role};
     use crate::input::{InputEvent, MouseInput, MouseKind};
     use crate::tasks::tests::busy_board;
 
@@ -612,6 +645,35 @@ mod tests {
 
     fn ctrl(app: &mut App, ch: char) {
         app.handle_input(InputEvent::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)));
+    }
+
+    fn wheel_at(app: &mut App, kind: MouseKind, at: (u16, u16)) {
+        app.handle_input(InputEvent::Mouse(MouseInput { kind, x: at.0, y: at.1 }));
+    }
+
+    fn over_sidebar(app: &App) -> (u16, u16) {
+        let area = app.sidebar.area;
+        (area.x + 2, area.y + area.height / 2)
+    }
+
+    /// Gives task 2's current step enough lines to scroll.
+    fn long_transcript(app: &mut App) {
+        let task = app.board.tasks.iter_mut().find(|task| task.id == 2).unwrap();
+        let step = task.current;
+        let chat = task.steps[step].chat.as_mut().expect("task 2's step has a chat");
+        for line in 0..30 {
+            chat.messages.push(ChatMessage {
+                role: Role::Assistant,
+                text: format!("line {line} of the transcript"),
+                images: Vec::new(),
+                reasoning: String::new(),
+                calls: Vec::new(),
+                native: false,
+                finish_reason: None,
+                at: None,
+                by: None,
+            });
+        }
     }
 
     #[track_caller]
@@ -941,6 +1003,253 @@ mod tests {
             has(row, &["1. One", "#6"]);
             assert!(row.chars().count() <= width as usize, "{width}: {row:?}");
             has(&text, &["coder → reviewer", "running"]);
+        }
+    }
+
+    #[test]
+    fn wheel_over_the_unfocused_list_reveals_tasks_below_and_above() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            app.input = "draft".into();
+            let text = screen(&mut app, 140, 20);
+            assert!(!app.sidebar.focused, "{provider:?}");
+            assert!(!text.contains("4. Four"), "{provider:?}: {text}");
+            let last = app.board.tasks.len() - 1;
+            let at = over_sidebar(&app);
+            app.scroll = 4;
+
+            for _ in 0..last + 2 {
+                wheel_at(&mut app, MouseKind::WheelDown, at);
+            }
+            assert_eq!(app.sidebar.selected, last, "{provider:?}");
+            assert!(!app.sidebar.focused, "{provider:?}");
+            assert_eq!((app.input.as_str(), app.scroll), ("draft", 4), "{provider:?}");
+            assert!(app.selection.is_none(), "{provider:?}");
+            let text = screen(&mut app, 140, 20);
+            has(&text, &["4. Four", "↑ "]);
+            assert!(!text.contains("↓ "), "{provider:?}: {text}");
+
+            // Clamped at the top: back to the first task, nothing above it.
+            for _ in 0..last + 2 {
+                wheel_at(&mut app, MouseKind::WheelUp, at);
+            }
+            assert_eq!(app.sidebar.selected, 0, "{provider:?}");
+            assert!(!app.sidebar.focused, "{provider:?}");
+            let text = screen(&mut app, 140, 20);
+            has(&text, &["1. One", "↓ "]);
+            assert!(!text.contains("↑ "), "{provider:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn wheel_over_the_focused_list_moves_the_selection_and_keeps_focus() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            screen(&mut app, 140, 20);
+            assert!(app.sidebar.focused, "{provider:?}");
+            let last = app.board.tasks.len() - 1;
+            let at = over_sidebar(&app);
+
+            for _ in 0..last + 2 {
+                wheel_at(&mut app, MouseKind::WheelDown, at);
+            }
+            assert_eq!(app.sidebar.selected, last, "{provider:?}");
+            assert!(app.sidebar.focused, "{provider:?}");
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            let text = screen(&mut app, 140, 20);
+            let row = text.lines().find(|line| line.contains("4. Four")).expect(&text);
+            has(row, &["❯ "]);
+
+            for _ in 0..last + 2 {
+                wheel_at(&mut app, MouseKind::WheelUp, at);
+            }
+            assert_eq!(app.sidebar.selected, 0, "{provider:?}");
+            assert!(app.sidebar.focused, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn wheel_over_the_narrow_overlay_scrolls_the_list_focused_or_not() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            screen(&mut app, 100, 20);
+            let area = app.sidebar.area;
+            assert_eq!(area.width, 100, "{provider:?}");
+            assert!(app.sidebar.focused, "{provider:?}");
+            let at = over_sidebar(&app);
+            let last = app.board.tasks.len() - 1;
+            app.scroll = 3;
+            for _ in 0..last + 2 {
+                wheel_at(&mut app, MouseKind::WheelDown, at);
+            }
+            assert_eq!(app.sidebar.selected, last, "{provider:?}");
+            assert!(app.sidebar.focused, "{provider:?}");
+            assert_eq!(app.scroll, 3, "{provider:?}");
+            has(&screen(&mut app, 100, 20), &["4. Four", "↑ "]);
+
+            // Typing leaves the panel shown but unfocused; the wheel keeps
+            // working without taking the keys back or touching the input.
+            press(&mut app, KeyCode::Char('h'));
+            assert!(!app.sidebar.focused, "{provider:?}");
+            screen(&mut app, 100, 20);
+            let at = over_sidebar(&app);
+            app.scroll = 3;
+            for _ in 0..last + 2 {
+                wheel_at(&mut app, MouseKind::WheelUp, at);
+            }
+            assert_eq!(app.sidebar.selected, 0, "{provider:?}");
+            assert!(!app.sidebar.focused, "{provider:?}");
+            assert_eq!(app.input, "h", "{provider:?}");
+            assert_eq!(app.scroll, 3, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn wheel_over_an_open_task_scrolls_its_transcript_not_the_chat() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            long_transcript(&mut app);
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            screen(&mut app, 140, 20);
+            assert!(app.sidebar.focused && app.displayed().is_some(), "{provider:?}");
+            app.scroll = 4;
+            let at = over_sidebar(&app);
+
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            assert_eq!(app.sidebar.scroll, 6, "{provider:?}");
+            assert_eq!(app.scroll, 4, "{provider:?}");
+            assert!(app.sidebar.focused, "{provider:?}");
+
+            wheel_at(&mut app, MouseKind::WheelDown, at);
+            assert_eq!(app.sidebar.scroll, 3, "{provider:?}");
+            wheel_at(&mut app, MouseKind::WheelDown, at);
+            wheel_at(&mut app, MouseKind::WheelDown, at);
+            assert_eq!(app.sidebar.scroll, 0, "{provider:?}");
+            assert_eq!(app.scroll, 4, "{provider:?}");
+
+            // Unfocused too: focus does not move and the chat keeps its scroll.
+            app.sidebar.focused = false;
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            assert_eq!(app.sidebar.scroll, 3, "{provider:?}");
+            assert!(!app.sidebar.focused, "{provider:?}");
+            assert_eq!(app.scroll, 4, "{provider:?}");
+
+            // The draw clamps the wheel's scroll to the hidden lines.
+            app.sidebar.scroll = u16::MAX;
+            screen(&mut app, 140, 20);
+            assert!(app.sidebar.scroll > 0 && app.sidebar.scroll < u16::MAX, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn wheel_over_the_chat_scrolls_it_by_three_lines() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            screen(&mut app, 140, 20);
+            let chat = app.transcript_area;
+            let at = (chat.x + 2, chat.y + 2);
+            assert!(!app.sidebar.area.contains(at.into()), "{provider:?}");
+
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            assert_eq!(app.scroll, 3, "{provider:?}");
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            assert_eq!(app.scroll, 6, "{provider:?}");
+            wheel_at(&mut app, MouseKind::WheelDown, at);
+            assert_eq!(app.scroll, 3, "{provider:?}");
+            for _ in 0..4 {
+                wheel_at(&mut app, MouseKind::WheelDown, at);
+            }
+            assert_eq!(app.scroll, 0, "{provider:?}");
+
+            // A focused sidebar does not take wheel events over the chat.
+            ctrl(&mut app, 't');
+            assert!(app.sidebar.focused, "{provider:?}");
+            screen(&mut app, 140, 20);
+            let selected = app.sidebar.selected;
+            let chat = app.transcript_area;
+            let at = (chat.x + 2, chat.y + 2);
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            assert_eq!(app.scroll, 3, "{provider:?}");
+            assert_eq!(app.sidebar.selected, selected, "{provider:?}");
+            assert!(app.sidebar.focused, "{provider:?}");
+
+            // Over the input area nothing scrolls.
+            app.scroll = 2;
+            let input = app.input_area;
+            let at = (input.x + 2, input.y);
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            wheel_at(&mut app, MouseKind::WheelDown, at);
+            assert_eq!(app.scroll, 2, "{provider:?}");
+            assert_eq!(app.sidebar.selected, selected, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn wheel_over_a_popup_does_not_scroll_behind_it() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            let selected = app.sidebar.selected;
+            app.input = "/".into();
+            screen(&mut app, 140, 20);
+            app.scroll = 2;
+            let overlay = app.overlay.get();
+            assert!(!overlay.is_empty(), "{provider:?}");
+            let at = (overlay.x + 1, overlay.y);
+            wheel_at(&mut app, MouseKind::WheelUp, at);
+            wheel_at(&mut app, MouseKind::WheelDown, at);
+            assert_eq!(app.scroll, 2, "{provider:?}");
+            assert_eq!(app.sidebar.selected, selected, "{provider:?}");
+            assert!(app.sidebar.focused, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_blank_sidebar_space_focuses_it_without_starting_a_selection() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            screen(&mut app, 140, 20);
+            assert!(!app.sidebar.focused, "{provider:?}");
+            let area = app.sidebar.area;
+            // The padding beside the header is not a row or a button.
+            let at = (area.x + 1, area.y + 1);
+            app.handle_input(InputEvent::Mouse(MouseInput { kind: MouseKind::Down, x: at.0, y: at.1 }));
+            assert!(app.sidebar.focused, "{provider:?}");
+            assert!(app.selection.is_none(), "{provider:?}");
+            assert_eq!(app.sidebar.open, None, "{provider:?}");
+            app.handle_input(InputEvent::Mouse(MouseInput { kind: MouseKind::Up, x: at.0, y: at.1 }));
+
+            // Clicking the chat leaves the panel and may select there.
+            let chat = app.transcript_area;
+            let outside = (chat.x + 2, chat.y + 2);
+            app.handle_input(InputEvent::Mouse(MouseInput { kind: MouseKind::Down, x: outside.0, y: outside.1 }));
+            assert!(!app.sidebar.focused, "{provider:?}");
+            assert!(app.selection.is_some(), "{provider:?}");
+            app.handle_input(InputEvent::Mouse(MouseInput { kind: MouseKind::Up, x: outside.0, y: outside.1 }));
+            app.selection = None;
+        }
+    }
+
+    #[test]
+    fn clicking_blank_overlay_sidebar_space_focuses_it() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Char('h'));
+            assert!(!app.sidebar.focused, "{provider:?}");
+            screen(&mut app, 100, 20);
+            let area = app.sidebar.area;
+            assert_eq!(area.width, 100, "{provider:?}");
+            let at = (area.x + 1, area.y + 1);
+            app.handle_input(InputEvent::Mouse(MouseInput { kind: MouseKind::Down, x: at.0, y: at.1 }));
+            assert!(app.sidebar.focused, "{provider:?}");
+            assert!(app.selection.is_none(), "{provider:?}");
+            assert_eq!(app.input, "h", "{provider:?}");
         }
     }
 

@@ -538,6 +538,42 @@ mod tests {
     }
 
     #[test]
+    fn wheel_over_the_popup_moves_its_selection_and_not_the_chat() {
+        for provider in ProviderId::ALL {
+            let (mut app, _) = chat(summary());
+            app.provider = provider;
+            app.chat.reset_model(provider, catalog::default_model(provider).id);
+            enter(&mut app, "/compact");
+            screen(&mut app, 80, 30);
+            let overlay = app.overlay.get();
+            assert!(!overlay.is_empty(), "{provider:?}");
+            let before = app.compact.as_ref().unwrap().selected;
+            let count = app.compact.as_ref().unwrap().models().len();
+            app.scroll = 5;
+            let wheel = |app: &mut App, kind, (x, y): (u16, u16)| {
+                app.handle_input(InputEvent::Mouse(MouseInput { kind, x, y }));
+            };
+            let inside = (overlay.x + 1, overlay.y + 1);
+            wheel(&mut app, MouseKind::WheelDown, inside);
+            assert_eq!(
+                app.compact.as_ref().unwrap().selected,
+                (before + 1) % count,
+                "{provider:?}"
+            );
+            assert_eq!(app.scroll, 5, "{provider:?}");
+            wheel(&mut app, MouseKind::WheelUp, inside);
+            assert_eq!(app.compact.as_ref().unwrap().selected, before, "{provider:?}");
+            // Outside the popup the wheel does not reach the chat behind it.
+            let area = app.screen_area;
+            let outside = (area.x, area.y);
+            if !overlay.contains(outside.into()) {
+                wheel(&mut app, MouseKind::WheelUp, outside);
+                assert_eq!(app.scroll, 5, "{provider:?}");
+            }
+        }
+    }
+
+    #[test]
     fn popup_and_progress_show_in_every_layout() {
         for provider in ProviderId::ALL {
             let (mut app, _) = chat(Vec::new());

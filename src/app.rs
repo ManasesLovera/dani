@@ -928,6 +928,8 @@ impl App {
         }
         let at = (mouse.x, mouse.y);
         match mouse.kind {
+            MouseKind::WheelUp => self.handle_wheel(1, at),
+            MouseKind::WheelDown => self.handle_wheel(-1, at),
             MouseKind::Down => {
                 if !self.overlay.get().contains(at.into()) && self.mic_area.contains(at.into()) {
                     self.selection = None;
@@ -994,6 +996,51 @@ impl App {
                     }
                 }
                 self.selection = self.selection.take().filter(|held| held.dragging || held.copy);
+            }
+        }
+    }
+
+    /// Routes the wheel to what is under the pointer: `direction` is +1 for
+    /// up and -1 for down. Popups and sheets take it instead of what they
+    /// cover, and the keyboard focus never changes.
+    fn handle_wheel(&mut self, direction: i32, at: (u16, u16)) {
+        let overlay = self.overlay.get();
+        let on_overlay = !overlay.is_empty() && overlay.contains(at.into());
+        // The `/compact` model list keeps its wheel behaviour while the
+        // pointer is on it.
+        if self.compact.is_some()
+            && self.open_question().is_none()
+            && self.approval().is_none()
+            && self.settings.is_none()
+            && self.sessions.is_none()
+            && self.theme_picker.is_none()
+            && self.commands.is_none()
+            && self.picker.is_none()
+            && on_overlay
+        {
+            let code = if direction > 0 { 'w' } else { 's' };
+            self.handle_compact_key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::ALT));
+            return;
+        }
+        // Never scroll what a popup or sheet covers.
+        let modal = self.open_question().is_some()
+            || self.approval().is_some()
+            || self.settings.is_some()
+            || self.theme_picker.is_some()
+            || self.sessions.is_some()
+            || self.compact.is_some()
+            || self.commands.is_some()
+            || self.picker.is_some();
+        if modal || on_overlay {
+            return;
+        }
+        if self.sidebar.area.contains(at.into()) {
+            self.wheel_sidebar(direction);
+        } else if self.transcript_area.contains(at.into()) {
+            if direction > 0 {
+                self.scroll_up(3);
+            } else {
+                self.scroll_down(3);
             }
         }
     }
@@ -2178,8 +2225,8 @@ impl Drop for App {
     }
 }
 
-/// Keys that move the view and leave the text as it is. The wheel arrives as
-/// Alt+W and Alt+S.
+/// Keys that move the view and leave the text as it is. The mouse wheel has
+/// its own event; keyboard Alt+W and Alt+S still scroll.
 fn is_scroll(key: &KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {

@@ -19,9 +19,11 @@ pub enum MouseKind {
     Down,
     Drag,
     Up,
+    WheelUp,
+    WheelDown,
 }
 
-/// The left button; positions are zero-based screen cells.
+/// A mouse report; positions are zero-based screen cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MouseInput {
     pub kind: MouseKind,
@@ -273,7 +275,9 @@ fn trailing_prefix_len(buf: &[u8], needle: &[u8]) -> usize {
     0
 }
 
-/// Left button reports: ESC [ < button ; x ; y, then M (down or drag) or m (up).
+/// Mouse reports: ESC [ < button ; x ; y, then M (press, motion or wheel) or
+/// m (release). The left button and the wheel (64 up, 65 down) are delivered;
+/// positions are zero-based.
 fn parse_mouse(sequence: &[u8]) -> Option<MouseInput> {
     let body = std::str::from_utf8(sequence).ok()?.strip_prefix("\x1b[<")?;
     let release = body.ends_with('m');
@@ -282,39 +286,34 @@ fn parse_mouse(sequence: &[u8]) -> Option<MouseInput> {
         .split(';')
         .map(|field| field.parse::<u16>().ok());
     let (button, x, y) = (fields.next()??, fields.next()??, fields.next()??);
-    // Bits 2 to 4 hold the modifiers and bit 5 marks motion.
-    if button & !0b111100 != 0 {
-        return None;
-    }
-    let kind = match (release, button & 32 != 0) {
-        (true, _) => MouseKind::Up,
-        (false, true) => MouseKind::Drag,
-        (false, false) => MouseKind::Down,
+    let (x, y) = (x.checked_sub(1)?, y.checked_sub(1)?);
+    // Bits 2 to 4 hold the modifiers and bit 5 marks motion. The wheel keeps
+    // its coordinates so the caller can route it by where the pointer is.
+    let kind = match (release, button & !0b11100) {
+        (false, 64) => MouseKind::WheelUp,
+        (false, 65) => MouseKind::WheelDown,
+        _ => {
+            if button & !0b111100 != 0 {
+                return None;
+            }
+            match (release, button & 32 != 0) {
+                (true, _) => MouseKind::Up,
+                (false, true) => MouseKind::Drag,
+                (false, false) => MouseKind::Down,
+            }
+        }
     };
-    Some(MouseInput { kind, x: x.checked_sub(1)?, y: y.checked_sub(1)? })
+    Some(MouseInput { kind, x, y })
 }
 
 fn parse_csi(sequence: &[u8]) -> Option<KeyEvent> {
     let final_byte = *sequence.last()?;
     let body = &sequence[2..sequence.len() - 1];
 
-    // SGR mouse report: ESC [ < button ; x ; y M. The wheel is mapped onto
-    // Alt+W (up) / Alt+S (down) so it shares the keyboard scroll path.
+    // SGR mouse reports are handled by `parse_mouse`; never also emit one as
+    // a key.
     if body.first() == Some(&b'<') {
-        if final_byte != b'M' {
-            return None;
-        }
-        let button = std::str::from_utf8(&body[1..])
-            .ok()?
-            .split(';')
-            .next()?
-            .parse::<u16>()
-            .ok()?;
-        return match button & !0b11100 {
-            64 => Some(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT)),
-            65 => Some(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)),
-            _ => None,
-        };
+        return None;
     }
     let modifiers = parse_modifiers(body);
 
@@ -479,19 +478,29 @@ mod tests {
     }
 
     #[test]
-    fn alt_w_s_and_mouse_wheel_map_to_scroll_keys() {
+    fn alt_w_s_stay_keys_and_mouse_wheel_keeps_its_coordinates() {
         let up = keys(b"\x1bw");
         assert_eq!(up.len(), 1);
         assert_eq!(up[0].code, KeyCode::Char('w'));
         assert!(up[0].modifiers.contains(KeyModifiers::ALT));
 
         let down = keys(b"\x1bs");
+        assert_eq!(down.len(), 1);
         assert_eq!(down[0].code, KeyCode::Char('s'));
+        assert!(down[0].modifiers.contains(KeyModifiers::ALT));
 
-        let wheel_up = keys(b"\x1b[<64;10;5M");
-        assert_eq!(wheel_up[0].code, KeyCode::Char('w'));
-        let wheel_down = keys(b"\x1b[<65;10;5M");
-        assert_eq!(wheel_down[0].code, KeyCode::Char('s'));
+        let wheel = |kind, x, y| InputEvent::Mouse(MouseInput { kind, x, y });
+        assert_eq!(
+            events(&[b"\x1b[<64;10;5M\x1b[<65;10;5M"]),
+            [wheel(MouseKind::WheelUp, 9, 4), wheel(MouseKind::WheelDown, 9, 4)]
+        );
+        // Modifier bits do not hide the wheel.
+        assert_eq!(
+            events(&[b"\x1b[<68;2;3M\x1b[<81;2;3M"]),
+            [wheel(MouseKind::WheelUp, 1, 2), wheel(MouseKind::WheelDown, 1, 2)]
+        );
+        // Horizontal wheel and wheel releases are ignored.
+        assert!(events(&[b"\x1b[<66;10;5M\x1b[<67;10;5M\x1b[<64;10;5m"]).is_empty());
 
         // Clicks are not keys.
         assert!(keys(b"\x1b[<0;10;5M").is_empty());
