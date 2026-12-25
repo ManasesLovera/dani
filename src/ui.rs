@@ -2244,6 +2244,12 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
         .path
         .as_deref()
         .map_or_else(|| "no config directory".to_string(), crate::display_path);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .split(inner);
     let lines = vec![
         Line::from(Span::styled(
             "OpenRouter API key",
@@ -2258,10 +2264,33 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
             settings.result.clone().unwrap_or_default(),
             Style::default().fg(theme.accent2),
         )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+
+    let label = "[ Save ]";
+    let button = Rect {
+        width: (label.chars().count() as u16).min(chunks[1].width),
+        ..chunks[1]
+    };
+    settings.save_area.set(button);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            label,
+            Style::default()
+                .fg(theme.highlight_fg())
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        button,
+    );
+    let hints = vec![
         Line::from(Span::styled("enter save · esc cancel", muted)),
         Line::from(Span::styled("ctrl+u clear · ctrl+t test", muted)),
     ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    frame.render_widget(Paragraph::new(hints), chunks[2]);
 }
 
 fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette, theme: Theme) {
@@ -2806,6 +2835,7 @@ mod layout_tests {
             let rows = screen(&mut app).join("\n");
             assert!(rows.contains("env (sk-or-v1-…wxyz)"), "{rows}");
             assert!(rows.contains(&"•".repeat(18)), "{rows}");
+            assert!(rows.contains("[ Save ]"), "{rows}");
             assert!(!rows.contains("secret") && !rows.contains("draft"), "{rows}");
         }
     }

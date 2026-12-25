@@ -144,6 +144,8 @@ pub struct Settings {
     /// Outcome of the last test or failed save.
     pub result: Option<String>,
     test: Option<Receiver<String>>,
+    /// Screen cells of the Save button drawn by the popup.
+    pub save_area: Cell<Rect>,
 }
 
 impl Settings {
@@ -162,6 +164,7 @@ impl Settings {
             source,
             result: None,
             test: None,
+            save_area: Cell::new(Rect::default()),
         }
     }
 
@@ -909,6 +912,12 @@ impl App {
         let at = (mouse.x, mouse.y);
         match mouse.kind {
             MouseKind::Down => {
+                if let Some(settings) = &self.settings
+                    && settings.save_area.get().contains(at.into())
+                {
+                    self.save_settings();
+                    return;
+                }
                 if !self.overlay.get().contains(at.into()) && self.click_sidebar(at) {
                     return;
                 }
@@ -3267,5 +3276,140 @@ mod settings_tests {
         let notice = app.active_notice().unwrap();
         assert!(notice.starts_with("Could not save") && !notice.contains("sk-or"));
         assert_eq!(draft(&app), "sk-or-v1-test");
+    }
+
+    fn render(app: &mut App) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..24)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn click(app: &mut App, x: u16, y: u16) {
+        for kind in [MouseKind::Down, MouseKind::Up] {
+            app.handle_input(InputEvent::Mouse(MouseInput { kind, x, y }));
+        }
+    }
+
+    #[test]
+    fn clicking_save_applies_the_key_at_once_for_every_provider() {
+        let key = "sk-or-v1-testsecret000000wxyz";
+        for provider in ProviderId::ALL {
+            let (mut app, path) = app(&format!("click-{}", provider.slug()), "sk-or-v1-testold");
+            app.provider = provider;
+            let messages = app.messages.len();
+            assert!(app.settings.is_some(), "{provider:?}");
+            assert!(app.input.is_empty(), "{provider:?}");
+
+            app.handle_input(InputEvent::Paste(key.into()));
+            assert_eq!(draft(&app), key, "{provider:?}");
+            let rows = render(&mut app).join("\n");
+            assert!(rows.contains("[ Save ]"), "{provider:?}: {rows}");
+            assert!(!rows.contains("testsecret"), "{provider:?}: {rows}");
+            let save = app.settings.as_ref().unwrap().save_area.get();
+            assert!(save.width > 0 && save.height > 0, "{provider:?}");
+
+            click(&mut app, save.x + 1, save.y);
+            assert!(app.settings.is_none(), "{provider:?}");
+            assert_eq!(
+                app.active_notice(),
+                Some("OpenRouter key saved: sk-or-v1-…wxyz"),
+                "{provider:?}"
+            );
+            assert_eq!(
+                config::load_openrouter_key(&path).as_deref(),
+                Some(key),
+                "{provider:?}"
+            );
+            assert!(app.input.is_empty(), "{provider:?}");
+            assert_eq!(app.messages.len(), messages, "{provider:?}");
+            assert!(app.queue.is_empty(), "{provider:?}");
+            let rows = render(&mut app).join("\n");
+            assert!(!rows.contains("testsecret"), "{provider:?}: {rows}");
+            assert!(rows.contains("OpenRouter key saved: sk-or-v1-…wxyz"), "{provider:?}: {rows}");
+        }
+    }
+
+    #[test]
+    fn keyboard_save_still_applies_the_key_for_every_provider() {
+        let key = "sk-or-v1-keyboardsecret00wxyz";
+        for provider in ProviderId::ALL {
+            let (mut app, path) = app(&format!("key-{}", provider.slug()), "sk-or-v1-testold");
+            app.provider = provider;
+            let messages = app.messages.len();
+            app.handle_input(InputEvent::Paste(key.into()));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.settings.is_none(), "{provider:?}");
+            assert_eq!(
+                app.active_notice(),
+                Some("OpenRouter key saved: sk-or-v1-…wxyz"),
+                "{provider:?}"
+            );
+            assert_eq!(
+                config::load_openrouter_key(&path).as_deref(),
+                Some(key),
+                "{provider:?}"
+            );
+            assert!(app.input.is_empty(), "{provider:?}");
+            assert_eq!(app.messages.len(), messages, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_outside_the_save_button_keeps_the_draft_and_popup() {
+        let (mut app, path) = app("click-outside", "sk-or-v1-testold");
+        app.handle_input(InputEvent::Paste("sk-or-v1-testnew000000wxyz".into()));
+        render(&mut app);
+        let save = app.settings.as_ref().unwrap().save_area.get();
+        click(&mut app, save.x + save.width + 4, save.y);
+        assert!(app.settings.is_some());
+        assert_eq!(draft(&app), "sk-or-v1-testnew000000wxyz");
+        assert_eq!(config::load_openrouter_key(&path).as_deref(), Some("sk-or-v1-testold"));
+    }
+
+    #[test]
+    fn the_saved_key_never_reaches_session_files() {
+        let dir = std::env::temp_dir().join(format!("dani-settings-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = "sk-or-v1-sessionsecret000wxyz";
+        let base = dir.join("sessions");
+        let (mut app, _) = app("session-leak", "sk-or-v1-testold");
+        app.start_session(base.clone(), dir.join("runtime"));
+        app.messages.push(ChatMessage {
+            role: Role::User,
+            text: "hello".into(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+        });
+        app.handle_input(InputEvent::Paste(key.into()));
+        render(&mut app);
+        let save = app.settings.as_ref().unwrap().save_area.get();
+        click(&mut app, save.x, save.y);
+        app.save_session();
+
+        let mut seen = 0;
+        for folder in std::fs::read_dir(&base).unwrap() {
+            let folder = folder.unwrap().path();
+            if !folder.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    seen += 1;
+                    let text = std::fs::read_to_string(path).unwrap();
+                    assert!(!text.contains("sessionsecret"), "{text}");
+                }
+            }
+        }
+        assert!(seen > 0);
     }
 }
