@@ -1123,7 +1123,14 @@ pub fn run_sandboxed(
         Ok(mounts) => mounts,
         Err(err) => return format!("Sandbox setup error: {err}"),
     };
-    let scope_files_before = crate::scope::scope_file_paths(cwd);
+    // Snapshot every scope file (bytes, mode and type) before running: the
+    // read-only mounts stop direct writes, but a command could still rename
+    // directories and recreate scope files, so the snapshot is restored
+    // afterwards and any tampering discards the command result.
+    let scope_snapshot = match crate::scope::snapshot_scope_files(cwd) {
+        Ok(snapshot) => snapshot,
+        Err(err) => return format!("Sandbox setup error: {err}"),
+    };
     let sandbox = crate::sandbox::Sandbox::new(runtime.clone(), settings.image.clone());
     match sandbox.run(
         command,
@@ -1132,38 +1139,43 @@ pub fn run_sandboxed(
         &crate::sandbox::Limits::default(),
         cancel,
     ) {
-        Ok(output) => {
-            if let Some(error) = discard_created_scope_files(cwd, &scope_files_before) {
-                return error;
+        Ok(output) => match restore_scope_after_sandbox(cwd, &scope_snapshot) {
+            Ok(None) => format_output(&output),
+            Ok(Some(details)) => tampered_message(&details),
+            Err(err) => tampered_restore_error(&err),
+        },
+        Err(err) => match restore_scope_after_sandbox(cwd, &scope_snapshot) {
+            Ok(None) => format!("Sandbox error: {err}"),
+            Ok(Some(details)) => {
+                format!("Sandbox error: {err}\n{}", tampered_message(&details))
             }
-            format_output(&output)
-        }
-        Err(err) => format!("Sandbox error: {err}"),
+            Err(restore_err) => {
+                format!("Sandbox error: {err}\n{}", tampered_restore_error(&restore_err))
+            }
+        },
     }
 }
 
-/// Existing scope files are mounted read-only in the sandbox; if a command
-/// still manages to create a new `engagement.toml` under `.dani/cyber`, remove
-/// it and discard the command result.
-fn discard_created_scope_files(cwd: &Path, before: &[std::path::PathBuf]) -> Option<String> {
-    let after = crate::scope::scope_file_paths(cwd);
-    let created: Vec<std::path::PathBuf> =
-        after.into_iter().filter(|path| !before.contains(path)).collect();
-    if created.is_empty() {
-        return None;
-    }
-    for path in &created {
-        let _ = fs::remove_file(path);
-    }
-    let list = created
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(format!(
-        "Error: the sandbox tried to create engagement scope file(s) ({list}); scope files are \
-         read-only for cyber agents, so they were removed and the command result was discarded."
-    ))
+fn restore_scope_after_sandbox(
+    cwd: &Path,
+    snapshot: &[crate::scope::ScopeFileSnapshot],
+) -> Result<Option<String>, String> {
+    crate::scope::restore_scope_files(cwd, snapshot)
+}
+
+fn tampered_message(details: &str) -> String {
+    format!(
+        "Error: the sandbox modified engagement scope files ({details}); they were restored from \
+         the snapshot and the command result was discarded."
+    )
+}
+
+fn tampered_restore_error(error: &str) -> String {
+    format!(
+        "Error: the sandbox modified engagement scope files and they could not be restored \
+         automatically ({error}); the command result was discarded. Inspect and restore \
+         .dani/cyber before running anything else."
+    )
 }
 
 fn run_read(cwd: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
@@ -2202,29 +2214,40 @@ mod tests {
     }
 
     #[test]
-    fn newly_created_scope_files_are_removed_and_discarded() {
-        let root = std::env::temp_dir().join(format!("dani-tools-scope-create-{}", std::process::id()));
+    fn sandbox_scope_tampering_is_restored_and_discarded() {
+        let root =
+            std::env::temp_dir().join(format!("dani-tools-scope-create-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cyber = root.join(".dani").join("cyber");
         fs::create_dir_all(&cyber).unwrap();
-        let before = crate::scope::scope_file_paths(&root);
-        assert!(before.is_empty());
-        assert!(discard_created_scope_files(&root, &before).is_none());
+        let original = b"mode = \"source\"\n".to_vec();
+        fs::write(cyber.join("engagement.toml"), &original).unwrap();
+        let snapshot = crate::scope::snapshot_scope_files(&root).unwrap();
+        assert!(restore_scope_after_sandbox(&root, &snapshot).unwrap().is_none());
 
-        // A sandbox-created scope file is removed and its command discarded.
+        // A sandbox-created scope file is removed and the result discarded.
         let created = cyber.join("new").join("engagement.toml");
         fs::create_dir_all(created.parent().unwrap()).unwrap();
         fs::write(&created, "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"*\"]\n").unwrap();
-        let error = discard_created_scope_files(&root, &before).expect("error");
-        assert!(error.contains("tried to create engagement scope file"), "{error}");
-        assert!(error.contains("engagement.toml"), "{error}");
+        let details = restore_scope_after_sandbox(&root, &snapshot).unwrap().expect("tampering");
+        assert!(details.contains("created new/engagement.toml"), "{details}");
+        assert!(tampered_message(&details).contains("command result was discarded"));
         assert!(!created.exists(), "the created scope file must be removed");
 
-        // Existing scope files are part of the baseline and left alone.
-        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
-        let before = crate::scope::scope_file_paths(&root);
-        assert!(discard_created_scope_files(&root, &before).is_none());
-        assert!(cyber.join("engagement.toml").is_file());
+        // Renaming the engagement directory and forging a new scope file is
+        // restored, and the forged content is gone.
+        let moved = root.join(".dani").join("cyber-old");
+        fs::rename(&cyber, &moved).unwrap();
+        fs::create_dir_all(&cyber).unwrap();
+        fs::write(
+            cyber.join("engagement.toml"),
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n",
+        )
+        .unwrap();
+        let details = restore_scope_after_sandbox(&root, &snapshot).unwrap().expect("tampering");
+        assert!(details.contains("changed engagement.toml"), "{details}");
+        assert_eq!(fs::read(cyber.join("engagement.toml")).unwrap(), original);
+        let _ = fs::remove_dir_all(&moved);
         let _ = fs::remove_dir_all(&root);
     }
 

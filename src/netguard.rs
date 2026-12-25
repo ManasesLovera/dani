@@ -753,11 +753,13 @@ enum RequestBody {
 
 /// Parses and validates the request body framing headers. Ambiguous or
 /// unsupported framing (both `Content-Length` and `Transfer-Encoding`,
-/// duplicate lengths, non-chunked transfer codings, `Expect`) is rejected so
-/// the gate never has to guess where the request ends.
-fn request_body_framing(headers: &[Header]) -> Result<RequestBody, String> {
+/// duplicate lengths, non-chunked transfer codings) is rejected so the gate
+/// never has to guess where the request ends. Returns the body framing and
+/// whether the client asked for `Expect: 100-continue`.
+fn request_body_framing(headers: &[Header]) -> Result<(RequestBody, bool), String> {
     let mut content_length: Option<u64> = None;
     let mut transfer_encoding: Option<String> = None;
+    let mut expect_continue = false;
     for header in headers {
         match header.name.as_str() {
             "content-length" => {
@@ -791,19 +793,29 @@ fn request_body_framing(headers: &[Header]) -> Result<RequestBody, String> {
                 transfer_encoding = Some(value.to_string());
             }
             "expect" => {
-                return Err("Expect header is not supported by the egress gate".to_string());
+                let value = header.value.trim();
+                if value.eq_ignore_ascii_case("100-continue") {
+                    expect_continue = true;
+                } else {
+                    return Err(format!(
+                        "unsupported Expect header {value:?}; only 100-continue is allowed"
+                    ));
+                }
             }
             _ => {}
         }
     }
-    match (content_length, transfer_encoding) {
+    let body = match (content_length, transfer_encoding) {
         (Some(_), Some(_)) => {
-            Err("ambiguous request framing: both Content-Length and Transfer-Encoding".to_string())
+            return Err(
+                "ambiguous request framing: both Content-Length and Transfer-Encoding".to_string(),
+            );
         }
-        (Some(length), None) => Ok(RequestBody::Length(length)),
-        (None, Some(_)) => Ok(RequestBody::Chunked),
-        (None, None) => Ok(RequestBody::None),
-    }
+        (Some(length), None) => RequestBody::Length(length),
+        (None, Some(_)) => RequestBody::Chunked,
+        (None, None) => RequestBody::None,
+    };
+    Ok((body, expect_continue))
 }
 
 /// Reads from the client with the already-buffered bytes first, so nothing
@@ -952,8 +964,8 @@ fn handle_forward(
         let _ = send_error(&mut client, 400, "https URLs must use CONNECT");
         return;
     }
-    let body = match request_body_framing(headers) {
-        Ok(body) => body,
+    let (body, expect_continue) = match request_body_framing(headers) {
+        Ok(framing) => framing,
         Err(err) => {
             let _ = send_error(&mut client, 400, &err);
             return;
@@ -989,6 +1001,7 @@ fn handle_forward(
             || header.name == "proxy-authorization"
             || header.name == "host"
             || header.name == "connection"
+            || header.name == "expect"
         {
             continue;
         }
@@ -996,6 +1009,15 @@ fn handle_forward(
     }
     request.push_str("Connection: close\r\n\r\n");
     if upstream.write_all(request.as_bytes()).is_err() {
+        return;
+    }
+    // Standard clients send `Expect: 100-continue` before large bodies; the
+    // target is already validated and connected, so invite the body now.
+    if expect_continue
+        && client
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .is_err()
+    {
         return;
     }
     // Forward only the validated request and its correctly framed body. The
@@ -1948,7 +1970,7 @@ ports = [{port}]
         stream: TcpStream,
         seen: &Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
     ) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buffered = BufferedTcp { stream, pending: Vec::new() };
         loop {
             let Some(line) = (match buffered.read_line() {
@@ -1960,6 +1982,7 @@ ports = [{port}]
             if line.is_empty() {
                 continue;
             }
+            let _ = buffered.stream.set_read_timeout(Some(Duration::from_secs(2)));
             let request_line = String::from_utf8_lossy(&line).into_owned();
             let mut parts = request_line.split_whitespace();
             let method = parts.next().unwrap_or("").to_string();
@@ -2040,6 +2063,8 @@ ports = [{port}]
                 return;
             }
             let _ = buffered.stream.flush();
+            // Wait only briefly for a leaked pipelined request before closing.
+            let _ = buffered.stream.set_read_timeout(Some(Duration::from_millis(150)));
         }
     }
 
@@ -2110,7 +2135,7 @@ methods = ["GET", "POST"]
             ("Content-Length: 5\r\nContent-Length: 5\r\n", "duplicate Content-Length"),
             ("Content-Length: nope\r\n", "invalid Content-Length"),
             ("Transfer-Encoding: gzip\r\n", "unsupported Transfer-Encoding"),
-            ("Expect: 100-continue\r\n", "Expect header"),
+            ("Expect: something-else\r\n", "unsupported Expect"),
         ] {
             let mut stream = connect_gate(&socket);
             let response = send_gate_request(
@@ -2123,6 +2148,35 @@ methods = ["GET", "POST"]
             assert!(response.contains(expected), "{headers}: {response}");
         }
         assert_eq!(server.seen().len(), 3, "bad framing must not reach upstream");
+
+        // Standard large uploads send `Expect: 100-continue`; the gate
+        // answers 100 Continue after validation, strips the header, then
+        // forwards the framed body.
+        let body = vec![b'a'; 2 * 1024 * 1024];
+        let mut stream = connect_gate(&socket);
+        stream
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        stream.flush().unwrap();
+        let interim = read_head(&mut stream);
+        assert!(interim.starts_with("HTTP/1.1 100 Continue"), "{interim}");
+        stream.write_all(&body).unwrap();
+        stream.flush().unwrap();
+        let response = read_to_end(&mut stream);
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("saw /ok"), "{response}");
+        let seen = server.seen();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3].0, "POST");
+        assert_eq!(seen[3].1, "/ok");
+        assert_eq!(seen[3].2.len(), body.len());
+        assert_eq!(seen[3].2, body);
         drop(gate);
         let _ = fs::remove_dir_all(socket.parent().unwrap());
     }

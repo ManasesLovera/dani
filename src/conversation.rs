@@ -797,7 +797,7 @@ impl Conversation {
     fn writes_scope_file(&self, call: &ToolCall) -> bool {
         match call {
             ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
-                crate::scope::is_engagement_scope_file(&self.cwd, Path::new(path))
+                crate::scope::is_protected_scope_path(&self.cwd, Path::new(path))
             }
             _ => false,
         }
@@ -2478,9 +2478,92 @@ mod tests {
         chat.run_tool(ToolCall::Bash { command: "echo hi".into() });
         wait_tool(&mut chat);
         let result = last_tool(&chat);
-        assert!(result.contains("tried to create engagement scope file"), "{result}");
+        assert!(result.contains("modified engagement scope files"), "{result}");
+        assert!(result.contains("created new/engagement.toml"), "{result}");
         assert!(!result.contains("fake-stdout"), "{result}");
         assert!(!created.exists(), "the created scope file must be removed");
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sandbox_scope_directory_renames_are_reverted() {
+        let root = crate::sandbox::test_support::temp_dir("conv-scope-rename");
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let original = "mode = \"source\"\n";
+        let forged = "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n";
+
+        // Root layout: rename .dani/cyber away and forge a new scope file.
+        let root_project = root.join("root-project");
+        let root_cyber = root_project.join(".dani").join("cyber");
+        std::fs::create_dir_all(&root_cyber).unwrap();
+        std::fs::write(root_cyber.join("engagement.toml"), original).unwrap();
+        let old_dir = root_project.join(".dani").join("cyber-old");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               image) exit 0 ;;\n\
+               run)\n\
+                 mv '{cyber}' '{old}'\n\
+                 mkdir -p '{cyber}'\n\
+                 printf '{forged}' > '{cyber}/engagement.toml'\n\
+                 printf 'fake-stdout\\n'\n\
+                 exit 0 ;;\n\
+               rm) exit 0 ;;\n\
+             esac\n\
+             exit 1\n",
+            cyber = root_cyber.display(),
+            old = old_dir.display(),
+            forged = forged.replace('\n', "\\n"),
+        );
+        crate::sandbox::test_support::put_script(&bin, "podman", &script);
+        let mut chat = cyber_chat(&root_project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: "echo hi".into() });
+        wait_tool(&mut chat);
+        let result = last_tool(&chat);
+        assert!(result.contains("modified engagement scope files"), "{result}");
+        assert!(result.contains("changed engagement.toml"), "{result}");
+        assert!(!result.contains("fake-stdout"), "{result}");
+        assert_eq!(std::fs::read_to_string(root_cyber.join("engagement.toml")).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&old_dir);
+
+        // Subdirectory layout: rename an engagement dir and forge it.
+        let sub_project = root.join("sub-project");
+        let sub_cyber = sub_project.join(".dani").join("cyber");
+        let acme = sub_cyber.join("acme");
+        std::fs::create_dir_all(&acme).unwrap();
+        std::fs::write(acme.join("engagement.toml"), original).unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               image) exit 0 ;;\n\
+               run)\n\
+                 mv '{acme}' '{sub}/old'\n\
+                 mkdir -p '{acme}'\n\
+                 printf '{forged}' > '{acme}/engagement.toml'\n\
+                 printf 'fake-stdout\\n'\n\
+                 exit 0 ;;\n\
+               rm) exit 0 ;;\n\
+             esac\n\
+             exit 1\n",
+            acme = acme.display(),
+            sub = sub_cyber.display(),
+            forged = forged.replace('\n', "\\n"),
+        );
+        // Reuse the same fake runtime directory with the new script.
+        let _ = std::fs::remove_file(&log);
+        crate::sandbox::test_support::put_script(&bin, "podman", &script);
+        let mut chat = cyber_chat(&sub_project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: "echo hi".into() });
+        wait_tool(&mut chat);
+        let result = last_tool(&chat);
+        assert!(result.contains("modified engagement scope files"), "{result}");
+        assert!(result.contains("changed acme/engagement.toml"), "{result}");
+        assert!(!result.contains("fake-stdout"), "{result}");
+        assert_eq!(std::fs::read_to_string(acme.join("engagement.toml")).unwrap(), original);
+        assert!(!sub_cyber.join("old").join("engagement.toml").exists());
         clear_test_config();
         let _ = std::fs::remove_dir_all(&root);
     }

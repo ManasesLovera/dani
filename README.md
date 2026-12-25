@@ -440,20 +440,25 @@ max_time = "1h30m"                         # seconds or s/m/h/d duration
   is listed in `allowed_hosts`.
 - The scope file is loaded once per chat and pinned for its lifetime: editing
   `engagement.toml` mid-chat does not widen the active scope (start a new chat
-  or `/clear` after editing). Cyber agents cannot write scope files through
-  `write_file`/`edit_file`, existing `engagement.toml` files are mounted
-  read-only in the sandbox over both `/workspace/.dani/cyber/...` and
-  `/engagement/...`, and a sandbox command that creates a new scope file has
-  its result discarded and the file removed.
+  or `/clear` after editing). Cyber agents cannot write or edit anything under
+  `.dani/cyber` through `write_file`/`edit_file`, existing `engagement.toml`
+  files are mounted read-only in the sandbox over both
+  `/workspace/.dani/cyber/...` and `/engagement/...`, and every scope file's
+  bytes, permissions and type are snapshotted before each sandboxed command
+  and restored afterwards. If a command creates, rewrites, deletes or renames
+  scope files or their directories, the tampering is reverted and the command
+  result discarded.
 - Targeted `bash` inside the sandbox still runs with `--network=none`; the
   only way out is the scope-enforcing egress proxy, exposed inside the
   container over a read-only mounted Unix socket and pointed to by the proxy
   environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` on
   `127.0.0.1:3128`). Forwarded proxy connections carry exactly one checked
-  request (with validated `Content-Length` or chunked body framing); pipelined
-  bytes are never relayed. Tools that ignore the proxy variables cannot connect
-  anywhere. On `host` sandbox mode there is no network isolation: the scope
-  gate is tool-layer only until the shell approval engine lands.
+  request (with validated `Content-Length` or chunked body framing;
+  `Expect: 100-continue` is answered with `100 Continue` and stripped before
+  forwarding); pipelined bytes are never relayed. Tools that ignore the proxy
+  variables cannot connect anywhere. On `host` sandbox mode there is no
+  network isolation: the scope gate is tool-layer only until the shell approval
+  engine lands.
 
 CLI flags override the config for that run. The picker writes the new selection
 back to the config.

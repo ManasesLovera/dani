@@ -6,8 +6,10 @@
 //! network access stays closed. An invalid file is an error and never falls
 //! back to unrestricted access. Source-audit mode has no network scope at all.
 
+use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -303,18 +305,17 @@ impl Engagement {
     }
 }
 
-/// Existing engagement scope files for `cwd`: the root
-/// `.dani/cyber/engagement.toml` and any immediate
-/// `.dani/cyber/<id>/engagement.toml`, sorted by path.
-pub fn scope_file_paths(cwd: &Path) -> Vec<PathBuf> {
-    let root = cwd.join(".dani").join("cyber");
-    let mut files: Vec<PathBuf> = Vec::new();
-    let root_file = root.join("engagement.toml");
-    if root_file.is_file() {
-        files.push(root_file);
+/// Relative paths (`engagement.toml` or `<id>/engagement.toml`) of every
+/// scope-file entry under `cyber`, including non-regular entries (symlinks,
+/// directories) so tampering is detected.
+fn scope_entry_relatives(cyber: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let root_file = cyber.join("engagement.toml");
+    if fs::symlink_metadata(&root_file).is_ok() {
+        entries.push(PathBuf::from("engagement.toml"));
     }
-    if let Ok(entries) = fs::read_dir(&root) {
-        let mut dirs: Vec<PathBuf> = entries
+    if let Ok(read_dir) = fs::read_dir(cyber) {
+        let mut dirs: Vec<PathBuf> = read_dir
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.is_dir())
@@ -322,43 +323,50 @@ pub fn scope_file_paths(cwd: &Path) -> Vec<PathBuf> {
         dirs.sort();
         for dir in dirs {
             let file = dir.join("engagement.toml");
-            if file.is_file() {
-                files.push(file);
+            if fs::symlink_metadata(&file).is_ok()
+                && let Some(name) = dir.file_name()
+            {
+                entries.push(PathBuf::from(name).join("engagement.toml"));
             }
         }
     }
-    files.sort();
-    files
+    entries.sort();
+    entries
 }
 
-/// True when `target` (absolute or relative to `cwd`) resolves to an
-/// engagement scope file under `cwd/.dani/cyber`, following symlinks. Used to
-/// stop cyber agents from widening their own scope.
-pub fn is_engagement_scope_file(cwd: &Path, target: &Path) -> bool {
+/// True when `target` (absolute or relative to `cwd`) resolves to anything
+/// inside `cwd/.dani/cyber`, following symlinks. Cyber agents may not write
+/// or edit files in the engagement directory with file tools (T5 adds state
+/// tools); this also closes symlink tricks aimed at scope files.
+pub fn is_protected_scope_path(cwd: &Path, target: &Path) -> bool {
+    let cyber = scope_dir(cwd);
+    match resolve_against(cwd, target) {
+        Some((lexical, resolved)) => is_within(&resolved, &cyber) || is_within(&lexical, &cyber),
+        None => true,
+    }
+}
+
+fn resolve_against(cwd: &Path, target: &Path) -> Option<(PathBuf, PathBuf)> {
     let joined = if target.is_absolute() {
         target.to_path_buf()
     } else {
         cwd.join(target)
     };
     let lexical = normalize_lexical(&joined);
-    let resolved = resolve_path(&joined, 0);
-    let cyber = match fs::canonicalize(cwd) {
-        Ok(cwd_canon) => normalize_lexical(&cwd_canon.join(".dani").join("cyber")),
-        Err(_) => normalize_lexical(&cwd.join(".dani").join("cyber")),
-    };
-    scope_relative_match(&resolved, &cyber) || scope_relative_match(&lexical, &cyber)
+    let mut seen = HashSet::new();
+    let resolved = resolve_path(&joined, 0, &mut seen);
+    Some((lexical, resolved))
 }
 
-fn scope_relative_match(path: &Path, cyber: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(cyber) else {
-        return false;
-    };
-    let parts: Vec<&std::ffi::OsStr> = relative.iter().collect();
-    match parts.as_slice() {
-        [file] => *file == "engagement.toml",
-        [dir, file] => !dir.is_empty() && *file == "engagement.toml",
-        _ => false,
+fn scope_dir(cwd: &Path) -> PathBuf {
+    match fs::canonicalize(cwd) {
+        Ok(cwd_canon) => normalize_lexical(&cwd_canon.join(".dani").join("cyber")),
+        Err(_) => normalize_lexical(&cwd.join(".dani").join("cyber")),
     }
+}
+
+fn is_within(path: &Path, dir: &Path) -> bool {
+    path == dir || path.starts_with(dir)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -381,9 +389,11 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 /// Resolves `path` to an absolute path, canonicalizing existing ancestors
-/// and following symlinks (including dangling ones) up to a small depth.
-fn resolve_path(path: &Path, depth: u8) -> PathBuf {
-    if depth > 16 {
+/// and following symlinks (including dangling ones). `seen` stops loops; the
+/// kernel's symlink limit is 40, so a chain that cannot be resolved would
+/// fail for an actual write anyway.
+fn resolve_path(path: &Path, depth: u8, seen: &mut HashSet<PathBuf>) -> PathBuf {
+    if depth > 64 || !seen.insert(path.to_path_buf()) {
         return normalize_lexical(path);
     }
     if let Ok(canonical) = fs::canonicalize(path) {
@@ -395,16 +405,187 @@ fn resolve_path(path: &Path, depth: u8) -> PathBuf {
     {
         let base = path.parent().unwrap_or_else(|| Path::new("/"));
         let target = if link.is_absolute() { link } else { base.join(link) };
-        return resolve_path(&target, depth + 1);
+        return resolve_path(&target, depth + 1, seen);
     }
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-            let mut resolved = resolve_path(parent, depth + 1);
+            let mut resolved = resolve_path(parent, depth + 1, seen);
             resolved.push(name);
             normalize_lexical(&resolved)
         }
         _ => normalize_lexical(path),
     }
+}
+
+/// A snapshot of one existing engagement scope file, used to undo sandbox
+/// tampering (renames, rewrites, deletions) after a sandboxed command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeFileSnapshot {
+    pub relative: PathBuf,
+    pub bytes: Vec<u8>,
+    pub mode: u32,
+    pub symlink: bool,
+}
+
+/// Snapshots the bytes, permissions and type of every existing scope file
+/// under `cwd/.dani/cyber`. Invalid or unreadable scope entries fail closed
+/// so the sandbox does not run without a trustworthy snapshot.
+pub fn snapshot_scope_files(cwd: &Path) -> Result<Vec<ScopeFileSnapshot>, String> {
+    let cyber = cwd.join(".dani").join("cyber");
+    let mut snapshot: Vec<ScopeFileSnapshot> = Vec::new();
+    for relative in scope_entry_relatives(&cyber) {
+        let path = cyber.join(&relative);
+        let link_meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("cannot snapshot {}: {err}", path.display()))?;
+        if link_meta.file_type().is_dir() {
+            return Err(format!("cannot snapshot {}: not a regular file", path.display()));
+        }
+        let meta = fs::metadata(&path)
+            .map_err(|err| format!("cannot snapshot {}: {err}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("cannot snapshot {}: not a regular file", path.display()));
+        }
+        let bytes =
+            fs::read(&path).map_err(|err| format!("cannot snapshot {}: {err}", path.display()))?;
+        snapshot.push(ScopeFileSnapshot {
+            relative,
+            bytes,
+            mode: meta.permissions().mode() & 0o7777,
+            symlink: link_meta.file_type().is_symlink(),
+        });
+    }
+    snapshot.sort_by(|a, b| a.relative.cmp(&b.relative));
+    Ok(snapshot)
+}
+
+/// Compares the current scope files with `snapshot`, restoring any modified,
+/// removed or replaced file and removing every scope file that was not in the
+/// snapshot (rebuilding directories when they were renamed away). Returns
+/// `Ok(None)` when nothing changed and `Ok(Some(summary))` when tampering was
+/// undone.
+pub fn restore_scope_files(
+    cwd: &Path,
+    snapshot: &[ScopeFileSnapshot],
+) -> Result<Option<String>, String> {
+    let cyber = cwd.join(".dani").join("cyber");
+    let current = scope_entry_relatives(&cyber);
+    let snapshot_paths: Vec<&Path> = snapshot.iter().map(|item| item.relative.as_path()).collect();
+    let mut changes: Vec<String> = Vec::new();
+
+    for relative in &current {
+        if !snapshot_paths.contains(&relative.as_path()) {
+            changes.push(format!("created {}", relative.display()));
+        }
+    }
+    for item in snapshot {
+        let path = cyber.join(&item.relative);
+        match fs::symlink_metadata(&path) {
+            Ok(link_meta) => {
+                let meta = match fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        changes.push(format!("replaced {}", item.relative.display()));
+                        continue;
+                    }
+                };
+                if !meta.is_file() || link_meta.file_type().is_symlink() != item.symlink {
+                    changes.push(format!("replaced {}", item.relative.display()));
+                    continue;
+                }
+                let bytes = fs::read(&path)
+                    .map_err(|err| format!("cannot verify {}: {err}", path.display()))?;
+                let mode = meta.permissions().mode() & 0o7777;
+                if bytes != item.bytes || mode != item.mode {
+                    changes.push(format!("changed {}", item.relative.display()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                changes.push(format!("removed {}", item.relative.display()));
+            }
+            Err(err) => {
+                return Err(format!("cannot verify {}: {err}", path.display()));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Ok(None);
+    }
+
+    ensure_scope_dir(cwd, &cyber)?;
+    for relative in &current {
+        if !snapshot_paths.contains(&relative.as_path()) {
+            remove_path_any(&cyber.join(relative))?;
+            if let Some(parent) = cyber.join(relative).parent()
+                && parent != cyber
+            {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+    for item in snapshot {
+        let path = cyber.join(&item.relative);
+        if let Some(parent) = path.parent()
+            && parent != cyber
+        {
+            ensure_scope_dir(cwd, parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
+        {
+            remove_path_any(&path)?;
+        }
+        fs::write(&path, &item.bytes)
+            .map_err(|err| format!("cannot restore {}: {err}", path.display()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(item.mode))
+            .map_err(|err| format!("cannot restore permissions on {}: {err}", path.display()))?;
+    }
+    for item in snapshot {
+        let path = cyber.join(&item.relative);
+        let bytes =
+            fs::read(&path).map_err(|err| format!("cannot verify restored {}: {err}", path.display()))?;
+        if bytes != item.bytes {
+            return Err(format!("restored {} does not match the snapshot", path.display()));
+        }
+    }
+    Ok(Some(changes.join(", ")))
+}
+
+fn ensure_scope_dir(cwd: &Path, dir: &Path) -> Result<(), String> {
+    let dani = cwd.join(".dani");
+    let cyber = dani.join("cyber");
+    for ancestor in [&dani, &cyber, dir] {
+        if let Ok(meta) = fs::symlink_metadata(ancestor)
+            && !meta.is_dir()
+        {
+            remove_path_any(ancestor)?;
+        }
+    }
+    match fs::create_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            for path in [&dani, &cyber, dir] {
+                if path.is_dir() {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                }
+            }
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("cannot restore scope directory {}: {err}", dir.display()))
+        }
+    }
+}
+
+fn remove_path_any(path: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("cannot inspect {}: {err}", path.display())),
+    };
+    let result = if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    result.map_err(|err| format!("cannot remove {}: {err}", path.display()))
 }
 
 /// Raw TOML shape. New engagement keys (for example T3 approval rules or T5
@@ -1513,7 +1694,7 @@ methods = ["POST"]"#,
     }
 
     #[test]
-    fn identifies_engagement_scope_files_including_symlinks() {
+    fn scope_entries_are_limited_to_engagement_files() {
         let root = std::env::temp_dir().join(format!("dani-scope-files-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cyber = root.join(".dani").join("cyber");
@@ -1521,54 +1702,146 @@ methods = ["POST"]"#,
         fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
         fs::write(cyber.join("acme").join("engagement.toml"), "mode = \"source\"\n").unwrap();
         fs::write(cyber.join("acme").join("notes.md"), "notes").unwrap();
+        fs::write(cyber.join("other.toml"), "x").unwrap();
         fs::write(root.join("src.txt"), "x").unwrap();
 
-        let paths = scope_file_paths(&root);
         assert_eq!(
-            paths,
+            scope_entry_relatives(&cyber),
             vec![
-                cyber.join("acme").join("engagement.toml"),
-                cyber.join("engagement.toml"),
+                PathBuf::from("acme").join("engagement.toml"),
+                PathBuf::from("engagement.toml"),
             ]
         );
+        let snapshot = snapshot_scope_files(&root).unwrap();
+        assert_eq!(snapshot.len(), 2);
 
+        // Every path inside the engagement directory is protected, including
+        // symlinked views and paths that do not exist yet.
         for target in [
             ".dani/cyber/engagement.toml",
             ".dani/cyber/./engagement.toml",
             ".dani/cyber/acme/engagement.toml",
+            ".dani/cyber/acme/notes.md",
             ".dani/cyber/../cyber/engagement.toml",
+            ".dani/cyber/newid/engagement.toml",
         ] {
-            assert!(is_engagement_scope_file(&root, Path::new(target)), "{target}");
+            assert!(is_protected_scope_path(&root, Path::new(target)), "{target}");
         }
-        assert!(is_engagement_scope_file(&root, &cyber.join("engagement.toml")));
-        assert!(is_engagement_scope_file(&root, &cyber.join("acme").join("engagement.toml")));
-        assert!(!is_engagement_scope_file(&root, Path::new("src.txt")));
-        assert!(!is_engagement_scope_file(&root, Path::new(".dani/cyber/acme/notes.md")));
-        assert!(!is_engagement_scope_file(&root, Path::new(".dani/cyber/a/b/engagement.toml")));
-        assert!(!is_engagement_scope_file(&root, Path::new(".dani/cyber/other.toml")));
+        assert!(!is_protected_scope_path(&root, Path::new("src.txt")));
+        assert!(!is_protected_scope_path(&root, Path::new(".dani/cyber-old/engagement.toml")));
 
-        // Symlinks pointing at the scope file (including nested parents and
-        // dangling links) are recognized.
         std::os::unix::fs::symlink(cyber.join("engagement.toml"), root.join("sneaky.toml")).unwrap();
-        assert!(is_engagement_scope_file(&root, Path::new("sneaky.toml")));
+        assert!(is_protected_scope_path(&root, Path::new("sneaky.toml")));
         std::os::unix::fs::symlink(".dani/cyber", root.join("linked")).unwrap();
-        assert!(is_engagement_scope_file(&root, Path::new("linked/engagement.toml")));
-        assert!(is_engagement_scope_file(&root, Path::new("linked/acme/engagement.toml")));
-        std::os::unix::fs::symlink(".dani/cyber/missing.toml", root.join("dangling.toml")).unwrap();
-        assert!(!is_engagement_scope_file(&root, Path::new("dangling.toml")));
+        assert!(is_protected_scope_path(&root, Path::new("linked/engagement.toml")));
+        assert!(is_protected_scope_path(&root, Path::new("linked/acme/engagement.toml")));
 
-        // A fresh cwd with no .dani/cyber yet still protects the target path,
-        // including a dangling symlink aimed at a future scope file.
         let fresh = root.join("fresh");
         fs::create_dir_all(&fresh).unwrap();
-        assert!(is_engagement_scope_file(&fresh, Path::new(".dani/cyber/engagement.toml")));
-        assert!(is_engagement_scope_file(
-            &fresh,
-            Path::new(".dani/cyber/newid/engagement.toml")
-        ));
+        assert!(is_protected_scope_path(&fresh, Path::new(".dani/cyber/engagement.toml")));
         std::os::unix::fs::symlink(".dani/cyber/engagement.toml", fresh.join("dangling.toml"))
             .unwrap();
-        assert!(is_engagement_scope_file(&fresh, Path::new("dangling.toml")));
+        assert!(is_protected_scope_path(&fresh, Path::new("dangling.toml")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protected_scope_path_includes_the_whole_cyber_tree() {
+        let root = std::env::temp_dir().join(format!("dani-scope-protect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cyber = root.join(".dani").join("cyber");
+        fs::create_dir_all(cyber.join("acme")).unwrap();
+        assert!(is_protected_scope_path(&root, Path::new(".dani/cyber")));
+        assert!(is_protected_scope_path(&root, Path::new(".dani/cyber/engagement.toml")));
+        assert!(is_protected_scope_path(&root, Path::new(".dani/cyber/acme/notes.md")));
+        assert!(is_protected_scope_path(&root, Path::new(".dani/cyber/a/b/anything")));
+        assert!(!is_protected_scope_path(&root, Path::new(".dani/agents/auditor.md")));
+        assert!(!is_protected_scope_path(&root, Path::new("src/main.rs")));
+        assert!(!is_protected_scope_path(&root, Path::new(".dani/cyber-old/engagement.toml")));
+        // A symlink chain into the engagement directory stays protected.
+        let mut previous = cyber.join("acme").join("notes.md");
+        fs::write(&previous, "x").unwrap();
+        for index in 0..20 {
+            let link = root.join(format!("link-{index}.txt"));
+            std::os::unix::fs::symlink(&previous, &link).unwrap();
+            previous = link;
+        }
+        assert!(is_protected_scope_path(&root, &previous));
+        let link_dir = root.join("linked");
+        std::os::unix::fs::symlink(&cyber, &link_dir).unwrap();
+        assert!(is_protected_scope_path(&root, Path::new("linked/newid/engagement.toml")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scope_snapshots_undo_renames_and_rewrites() {
+        let root = std::env::temp_dir().join(format!("dani-scope-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cyber = root.join(".dani").join("cyber");
+        fs::create_dir_all(cyber.join("acme")).unwrap();
+        let root_file = cyber.join("engagement.toml");
+        let acme_file = cyber.join("acme").join("engagement.toml");
+        let root_bytes = b"mode = \"source\"\n".to_vec();
+        let acme_bytes = b"mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"a.test\"]\n".to_vec();
+        fs::write(&root_file, &root_bytes).unwrap();
+        fs::write(&acme_file, &acme_bytes).unwrap();
+        let snapshot = snapshot_scope_files(&root).unwrap();
+        assert_eq!(snapshot.len(), 2);
+        assert!(restore_scope_files(&root, &snapshot).unwrap().is_none());
+
+        // Root layout: rename .dani/cyber away and forge a new scope file.
+        let old = root.join(".dani").join("cyber-old");
+        fs::rename(&cyber, &old).unwrap();
+        fs::create_dir_all(&cyber).unwrap();
+        let forged = b"mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n".to_vec();
+        fs::write(&root_file, &forged).unwrap();
+        let changes = restore_scope_files(&root, &snapshot).unwrap().expect("tampering detected");
+        assert!(changes.contains("changed engagement.toml"), "{changes}");
+        assert_eq!(fs::read(&root_file).unwrap(), root_bytes);
+        assert_eq!(fs::read(cyber.join("acme").join("engagement.toml")).unwrap(), acme_bytes);
+        fs::remove_dir_all(&old).unwrap();
+
+        // Subdirectory layout: rename an engagement directory and forge it,
+        // plus add an extra scope file.
+        fs::rename(cyber.join("acme"), cyber.join("old")).unwrap();
+        fs::create_dir_all(cyber.join("acme")).unwrap();
+        fs::write(&acme_file, &forged).unwrap();
+        fs::create_dir_all(cyber.join("extra")).unwrap();
+        fs::write(cyber.join("extra").join("engagement.toml"), &forged).unwrap();
+        let changes = restore_scope_files(&root, &snapshot).unwrap().expect("tampering detected");
+        assert!(changes.contains("changed acme/engagement.toml"), "{changes}");
+        assert!(changes.contains("created extra/engagement.toml"), "{changes}");
+        assert_eq!(fs::read(&acme_file).unwrap(), acme_bytes);
+        assert!(!cyber.join("old").join("engagement.toml").exists());
+        assert!(!cyber.join("extra").join("engagement.toml").exists());
+
+        // Deleted scope file is restored; mode changes are restored too.
+        fs::remove_file(&acme_file).unwrap();
+        let changes = restore_scope_files(&root, &snapshot).unwrap().expect("tampering detected");
+        assert!(changes.contains("removed acme/engagement.toml"), "{changes}");
+        assert_eq!(fs::read(&acme_file).unwrap(), acme_bytes);
+        fs::set_permissions(&root_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let changes = restore_scope_files(&root, &snapshot).unwrap().expect("tampering detected");
+        assert!(changes.contains("changed engagement.toml"), "{changes}");
+        assert_eq!(
+            fs::metadata(&root_file).unwrap().permissions().mode() & 0o7777,
+            snapshot[0].mode
+        );
+
+        // Replacing the file with a directory or symlink is restored too.
+        fs::remove_file(&root_file).unwrap();
+        fs::create_dir_all(&root_file).unwrap();
+        fs::write(root_file.join("junk"), "x").unwrap();
+        assert!(restore_scope_files(&root, &snapshot).unwrap().is_some());
+        assert_eq!(fs::read(&root_file).unwrap(), root_bytes);
+        fs::remove_file(&acme_file).unwrap();
+        let elsewhere = root.join("elsewhere.toml");
+        fs::write(&elsewhere, &forged).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &acme_file).unwrap();
+        assert!(restore_scope_files(&root, &snapshot).unwrap().is_some());
+        let meta = fs::symlink_metadata(&acme_file).unwrap();
+        assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+        assert_eq!(fs::read(&acme_file).unwrap(), acme_bytes);
         let _ = fs::remove_dir_all(&root);
     }
 
