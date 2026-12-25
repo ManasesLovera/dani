@@ -83,3 +83,9 @@ For all tasks in this repository, the coder opens a pull request when the work
 is ready, then spawns a review agent. The review agent loops with a coder on
 all review findings until they are resolved, and the pull request is
 squash-merged into the default branch (`main`) when ready.
+
+- **PR body formatting**: never hard-wrap paragraphs or bullet text in GitHub
+  PR bodies. Write each paragraph and each bullet on a single line, and use
+  newlines only where Markdown structure requires them (blank lines between
+  blocks, headings, list items, tables, code blocks, fenced code). Hard-wrapped
+  lines look bad in the rendered PR body.
