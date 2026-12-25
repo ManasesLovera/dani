@@ -1392,6 +1392,7 @@ impl Board {
             task.urgent = true;
             task.outbox = None;
             task.ended = None;
+            task.review_approved = false;
         }
 
         let mut text = format!(
@@ -4555,6 +4556,7 @@ pub mod tests {
                 task.urgent = false;
                 task.ended = Some(Instant::now());
                 task.outbox = Some("left over".into());
+                task.review_approved = true;
                 task.steps[0].report = Some("found".into());
                 task.steps[1].report = Some("wrote".into());
                 task.steps[0].chat =
@@ -4566,6 +4568,7 @@ pub mod tests {
             assert_eq!(task.state, State::Queued, "{state:?}");
             assert!(task.note.is_empty() && task.rounds == 0 && !task.asked_verdict, "{state:?}");
             assert!(task.urgent && task.ended.is_none() && task.outbox.is_none(), "{state:?}");
+            assert!(!task.review_approved, "{state:?}");
             assert_eq!(task.steps[0].report.as_deref(), Some("found"), "{state:?}");
             assert_eq!(task.steps[1].report.as_deref(), Some("wrote"), "{state:?}");
             assert!(task.steps[0].chat.is_some(), "{state:?}");
