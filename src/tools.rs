@@ -1123,6 +1123,7 @@ pub fn run_sandboxed(
         Ok(mounts) => mounts,
         Err(err) => return format!("Sandbox setup error: {err}"),
     };
+    let scope_files_before = crate::scope::scope_file_paths(cwd);
     let sandbox = crate::sandbox::Sandbox::new(runtime.clone(), settings.image.clone());
     match sandbox.run(
         command,
@@ -1131,9 +1132,38 @@ pub fn run_sandboxed(
         &crate::sandbox::Limits::default(),
         cancel,
     ) {
-        Ok(output) => format_output(&output),
+        Ok(output) => {
+            if let Some(error) = discard_created_scope_files(cwd, &scope_files_before) {
+                return error;
+            }
+            format_output(&output)
+        }
         Err(err) => format!("Sandbox error: {err}"),
     }
+}
+
+/// Existing scope files are mounted read-only in the sandbox; if a command
+/// still manages to create a new `engagement.toml` under `.dani/cyber`, remove
+/// it and discard the command result.
+fn discard_created_scope_files(cwd: &Path, before: &[std::path::PathBuf]) -> Option<String> {
+    let after = crate::scope::scope_file_paths(cwd);
+    let created: Vec<std::path::PathBuf> =
+        after.into_iter().filter(|path| !before.contains(path)).collect();
+    if created.is_empty() {
+        return None;
+    }
+    for path in &created {
+        let _ = fs::remove_file(path);
+    }
+    let list = created
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Error: the sandbox tried to create engagement scope file(s) ({list}); scope files are \
+         read-only for cyber agents, so they were removed and the command result was discarded."
+    ))
 }
 
 fn run_read(cwd: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
@@ -1300,7 +1330,10 @@ fn run_fetch_guarded(url: &str, guard: &crate::netguard::NetGuard) -> String {
 /// Formats a fetched page (plain or guarded) as markdown text.
 fn render_fetch(url: &str, status: u16, content_type: &str, body: &str) -> String {
     if !(200..300).contains(&status) {
-        return format!("HTTP {status} for {url}: {}", snippet_text(body));
+        let status_text = reqwest::StatusCode::from_u16(status)
+            .map(|code| code.to_string())
+            .unwrap_or_else(|_| status.to_string());
+        return format!("HTTP {status_text} for {url}: {}", snippet_text(body));
     }
     let trimmed = body.trim_start();
     let looks_html = content_type.contains("html")
@@ -2150,6 +2183,49 @@ mod tests {
         let text = format!("{}é tail", "a".repeat(MAX_OUTPUT - 1));
         assert!(truncate(text.clone()).contains("truncated"));
         assert!(page(&text, None, None).contains("line 1 is too long"));
+    }
+
+    #[test]
+    fn render_fetch_preserves_the_status_reason_phrase() {
+        assert_eq!(
+            render_fetch("http://example.test/x", 404, "", "missing"),
+            "HTTP 404 Not Found for http://example.test/x: missing"
+        );
+        assert_eq!(
+            render_fetch("http://example.test/x", 500, "text/plain", "oops"),
+            "HTTP 500 Internal Server Error for http://example.test/x: oops"
+        );
+        assert_eq!(
+            render_fetch("http://example.test/x", 200, "text/plain", "ok"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn newly_created_scope_files_are_removed_and_discarded() {
+        let root = std::env::temp_dir().join(format!("dani-tools-scope-create-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cyber = root.join(".dani").join("cyber");
+        fs::create_dir_all(&cyber).unwrap();
+        let before = crate::scope::scope_file_paths(&root);
+        assert!(before.is_empty());
+        assert!(discard_created_scope_files(&root, &before).is_none());
+
+        // A sandbox-created scope file is removed and its command discarded.
+        let created = cyber.join("new").join("engagement.toml");
+        fs::create_dir_all(created.parent().unwrap()).unwrap();
+        fs::write(&created, "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"*\"]\n").unwrap();
+        let error = discard_created_scope_files(&root, &before).expect("error");
+        assert!(error.contains("tried to create engagement scope file"), "{error}");
+        assert!(error.contains("engagement.toml"), "{error}");
+        assert!(!created.exists(), "the created scope file must be removed");
+
+        // Existing scope files are part of the baseline and left alone.
+        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        let before = crate::scope::scope_file_paths(&root);
+        assert!(discard_created_scope_files(&root, &before).is_none());
+        assert!(cyber.join("engagement.toml").is_file());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

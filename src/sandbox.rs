@@ -335,34 +335,105 @@ impl Mount {
     }
 
     fn new(source: &Path, target: &str, read_only: bool) -> Result<Mount, String> {
-        let source = fs::canonicalize(source)
-            .map_err(|err| format!("cannot mount {}: {err}", source.display()))?;
+        let (source, _) = checked_source(source)?;
         if !source.is_dir() {
             return Err(format!("cannot mount {}: not a directory", source.display()));
         }
-        let text = source
-            .to_str()
-            .ok_or_else(|| format!("cannot mount {}: path is not valid UTF-8", source.display()))?;
-        if text.contains(',') || text.contains('\n') || text.contains('\0') {
-            return Err(format!(
-                "cannot mount {text:?}: path contains a character the runtime's --mount \
-                 option cannot carry"
-            ));
-        }
         Ok(Mount { source, target: target.to_string(), read_only })
+    }
+
+    fn file(source: &Path, target: &str) -> Result<Mount, String> {
+        let (source, _text) = checked_source(source)?;
+        if !source.is_file() {
+            return Err(format!("cannot mount {}: not a file", source.display()));
+        }
+        Ok(Mount { source, target: target.to_string(), read_only: true })
     }
 }
 
+fn checked_source(source: &Path) -> Result<(PathBuf, String), String> {
+    let source = fs::canonicalize(source)
+        .map_err(|err| format!("cannot mount {}: {err}", source.display()))?;
+    let text = source
+        .to_str()
+        .ok_or_else(|| format!("cannot mount {}: path is not valid UTF-8", source.display()))?
+        .to_string();
+    if text.contains(',') || text.contains('\n') || text.contains('\0') {
+        return Err(format!(
+            "cannot mount {text:?}: path contains a character the runtime's --mount \
+             option cannot carry"
+        ));
+    }
+    Ok((source, text))
+}
+
 /// The default mounts: the workspace read-write at `/workspace`, and
-/// `<cwd>/.dani/cyber` at `/engagement` (created when missing).
+/// `<cwd>/.dani/cyber` at `/engagement` (created when missing). Existing
+/// `engagement.toml` scope files are mounted read-only over both views (the
+/// `/workspace/.dani/cyber/...` path and `/engagement/...`) so a sandboxed
+/// command cannot widen the scope it was started with.
 pub fn default_mounts(cwd: &Path) -> Result<Vec<Mount>, String> {
-    let engagement = cwd.join(".dani").join("cyber");
-    fs::create_dir_all(&engagement).map_err(|err| {
-        format!("cannot create engagement directory {}: {err}", engagement.display())
+    let engagement_dir = cwd.join(".dani").join("cyber");
+    fs::create_dir_all(&engagement_dir).map_err(|err| {
+        format!("cannot create engagement directory {}: {err}", engagement_dir.display())
     })?;
-    let workspace = Mount::workspace(cwd, false)?;
-    let engagement = Mount::engagement(&engagement, false)?;
-    Ok(vec![workspace, engagement])
+    let mut mounts = vec![
+        Mount::workspace(cwd, false)?,
+        Mount::engagement(&engagement_dir, false)?,
+    ];
+    for (relative, source) in engagement_file_mounts(&engagement_dir)? {
+        let workspace_target = format!("{WORKSPACE_TARGET}/.dani/cyber/{relative}");
+        let engagement_target = format!("{ENGAGEMENT_TARGET}/{relative}");
+        mounts.push(Mount::file(&source, &workspace_target)?);
+        mounts.push(Mount::file(&source, &engagement_target)?);
+    }
+    Ok(mounts)
+}
+
+/// Existing engagement scope files under `<cwd>/.dani/cyber`: relative paths
+/// (`engagement.toml` or `<id>/engagement.toml`) and host paths, sorted.
+fn engagement_file_mounts(engagement_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let root = engagement_dir.join("engagement.toml");
+    if root.is_file() {
+        files.push(("engagement.toml".to_string(), root));
+    }
+    let entries = match fs::read_dir(engagement_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Err(format!(
+                "cannot list engagement directory {}: {err}",
+                engagement_dir.display()
+            ));
+        }
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let file = dir.join("engagement.toml");
+        if !file.is_file() {
+            continue;
+        }
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            return Err(format!(
+                "engagement directory {} is not valid UTF-8 and cannot be mounted read-only",
+                dir.display()
+            ));
+        };
+        if name.contains('/') || name.contains(',') || name.contains('\n') {
+            return Err(format!(
+                "engagement directory {name:?} contains a character that cannot be mounted \
+                 read-only"
+            ));
+        }
+        files.push((format!("{name}/engagement.toml"), file));
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// Where a sandboxed container finds the egress gate directory and socket.
@@ -932,6 +1003,64 @@ mod tests {
         assert!(argv.contains(&"--read-only".to_string()));
         let image = argv.iter().position(|arg| arg == "my/image:1").expect("image");
         assert_eq!(&argv[image + 1..], strs(&["sh", "-c", "id"]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_scope_files_are_mounted_read_only_in_both_views() {
+        let root = temp_dir("scope-file-mounts");
+        let project = root.join("project");
+        let cyber = project.join(".dani").join("cyber");
+        fs::create_dir_all(cyber.join("acme")).unwrap();
+        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("acme").join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("acme").join("notes.md"), "notes").unwrap();
+
+        let mounts = default_mounts(&project).unwrap();
+        let root_file = fs::canonicalize(cyber.join("engagement.toml")).unwrap();
+        let acme_file = fs::canonicalize(cyber.join("acme").join("engagement.toml")).unwrap();
+        for (source, target) in [
+            (&root_file, "/workspace/.dani/cyber/engagement.toml"),
+            (&root_file, "/engagement/engagement.toml"),
+            (&acme_file, "/workspace/.dani/cyber/acme/engagement.toml"),
+            (&acme_file, "/engagement/acme/engagement.toml"),
+        ] {
+            let mount = mounts
+                .iter()
+                .find(|mount| mount.target == target)
+                .unwrap_or_else(|| panic!("missing mount {target}: {mounts:?}"));
+            assert_eq!(&mount.source, source, "{target}");
+            assert!(mount.read_only, "{target} must be read-only");
+        }
+        // The directory mounts themselves remain writable for findings and
+        // evidence, and unrelated files are not mounted read-only.
+        assert_eq!(mounts.iter().filter(|m| m.target == WORKSPACE_TARGET).count(), 1);
+        assert!(!mounts.iter().any(|m| m.target.ends_with("notes.md")));
+        assert!(!mounts.iter().find(|m| m.target == ENGAGEMENT_TARGET).unwrap().read_only);
+
+        // With no engagement files there are no extra mounts.
+        let plain = root.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(default_mounts(&plain).unwrap().len(), 2);
+
+        // The argv carries the read-only mounts in both views as well.
+        let sandbox = Sandbox::new(runtime(RuntimeKind::Podman, "/usr/bin/podman"), DEFAULT_IMAGE);
+        let argv = sandbox
+            .argv("true", &mounts, NetPolicy::None, &Limits::default(), "scope-mounts")
+            .unwrap();
+        for target in [
+            "/workspace/.dani/cyber/engagement.toml",
+            "/engagement/engagement.toml",
+            "/workspace/.dani/cyber/acme/engagement.toml",
+            "/engagement/acme/engagement.toml",
+        ] {
+            assert!(
+                argv.iter()
+                    .any(|arg| arg.starts_with("type=bind,source=")
+                        && arg.ends_with(&format!(",target={target},readonly"))),
+                "argv lacks read-only {target}: {argv:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

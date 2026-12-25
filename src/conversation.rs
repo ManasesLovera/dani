@@ -163,6 +163,9 @@ pub struct Conversation {
     pub sandbox_prompt: Option<ToolCall>,
     /// Whether this chat may run cyber commands on the host (when no runtime).
     pub sandbox_consent: sandbox::Consent,
+    /// Engagement scope snapshot for cyber profiles, loaded once per chat so
+    /// editing `engagement.toml` mid-chat cannot widen the active scope.
+    cyber_guard: Option<crate::netguard::NetGuard>,
     /// Tests point sandbox detection at a fake PATH; None uses the real one.
     #[cfg(test)]
     pub sandbox_path: Option<std::ffi::OsString>,
@@ -218,6 +221,7 @@ impl Conversation {
             board_call: None,
             sandbox_prompt: None,
             sandbox_consent: sandbox::Consent::Unasked,
+            cyber_guard: None,
             #[cfg(test)]
             sandbox_path: None,
             pending_model: None,
@@ -260,6 +264,7 @@ impl Conversation {
     pub fn reset(&mut self) {
         self.stop();
         self.sandbox_consent = sandbox::Consent::Unasked;
+        self.cyber_guard = None;
         self.claude_session = None;
         self.opencode_session = new_opencode_session();
         self.messages.clear();
@@ -776,7 +781,38 @@ impl Conversation {
         }
     }
 
+    /// Returns the chat's pinned cyber guard, loading it from disk the first
+    /// time. Invalid or ambiguous scope files are an error (fail closed) and
+    /// the guard is cached for the rest of the chat.
+    fn cyber_guard(&mut self) -> Result<crate::netguard::NetGuard, String> {
+        if let Some(guard) = &self.cyber_guard {
+            return Ok(guard.clone());
+        }
+        let guard = crate::netguard::NetGuard::for_cyber(&self.cwd)?;
+        self.cyber_guard = Some(guard.clone());
+        Ok(guard)
+    }
+
+    /// True when a model write or edit targets an engagement scope file.
+    fn writes_scope_file(&self, call: &ToolCall) -> bool {
+        match call {
+            ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
+                crate::scope::is_engagement_scope_file(&self.cwd, Path::new(path))
+            }
+            _ => false,
+        }
+    }
+
     pub fn run_tool(&mut self, call: ToolCall) {
+        if self.is_cyber_profile() && self.writes_scope_file(&call) {
+            self.push_tool_result(
+                "Error: engagement scope files are read-only for cyber agents; ask the user to \
+                 edit `.dani/cyber/engagement.toml` and start a new chat."
+                    .to_string(),
+            );
+            self.advance_tools();
+            return;
+        }
         if let ToolCall::Bash { .. } = &call
             && self.is_cyber_profile()
         {
@@ -797,7 +833,7 @@ impl Conversation {
                     return;
                 }
             };
-            let guard = match crate::netguard::NetGuard::for_cyber(&self.cwd) {
+            let guard = match self.cyber_guard() {
                 Ok(guard) => guard,
                 Err(err) => {
                     self.push_tool_result(format!("Engagement scope error: {err}"));
@@ -861,7 +897,7 @@ impl Conversation {
         if self.is_cyber_profile()
             && matches!(call, ToolCall::SearchWeb { .. } | ToolCall::FetchWeb { .. })
         {
-            let guard = match crate::netguard::NetGuard::for_cyber(&self.cwd) {
+            let guard = match self.cyber_guard() {
                 Ok(guard) => guard,
                 Err(err) => {
                     self.push_tool_result(format!("Engagement scope error: {err}"));
@@ -2180,6 +2216,18 @@ mod tests {
             }),
             "{run:?}"
         );
+        for target in [
+            "/workspace/.dani/cyber/acme/engagement.toml",
+            "/engagement/acme/engagement.toml",
+        ] {
+            assert!(
+                run.iter().any(|arg| {
+                    arg.starts_with("type=bind,source=")
+                        && arg.ends_with(&format!(",target={target},readonly"))
+                }),
+                "run lacks read-only scope mount {target}: {run:?}"
+            );
+        }
         let tail = &run[run.len() - 3..];
         assert_eq!(&tail[..2], ["sh", "-c"]);
         assert!(
@@ -2256,19 +2304,184 @@ mod tests {
         let result = last_tool(&chat);
         assert!(result.contains("no engagement scope found"), "{result}");
 
-        // Source mode disables the web tools entirely.
+        // Source mode disables the web tools entirely (fresh chats load the
+        // updated scope file; an active chat keeps its pinned snapshot).
         let cyber = project.join(".dani").join("cyber");
         std::fs::create_dir_all(&cyber).unwrap();
         std::fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
-        chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
-        wait_tool(&mut chat);
-        assert!(last_tool(&chat).contains("source-audit mode has no network scope"), "{}", last_tool(&chat));
+        let mut source_chat = cyber_chat(&project, None, "cyber");
+        source_chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
+        wait_tool(&mut source_chat);
+        assert!(
+            last_tool(&source_chat).contains("source-audit mode has no network scope"),
+            "{}",
+            last_tool(&source_chat)
+        );
 
         // Invalid engagement files fail closed.
         std::fs::write(cyber.join("engagement.toml"), "mode = \"nope\"\n").unwrap();
-        chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
-        assert!(chat.running_tool.is_none());
-        assert!(last_tool(&chat).contains("Engagement scope error"), "{}", last_tool(&chat));
+        let mut invalid_chat = cyber_chat(&project, None, "cyber");
+        invalid_chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
+        assert!(invalid_chat.running_tool.is_none());
+        assert!(
+            last_tool(&invalid_chat).contains("Engagement scope error"),
+            "{}",
+            last_tool(&invalid_chat)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_scope_file_writes_are_refused() {
+        let root = crate::sandbox::test_support::temp_dir("conv-scope-write");
+        let project = root.join("project");
+        let cyber = project.join(".dani").join("cyber");
+        std::fs::create_dir_all(&cyber).unwrap();
+        let scope_file = cyber.join("engagement.toml");
+        let original = "mode = \"source\"\n";
+        std::fs::write(&scope_file, original).unwrap();
+        std::os::unix::fs::symlink(".dani/cyber/engagement.toml", project.join("sneaky.toml")).unwrap();
+
+        let mut chat = cyber_chat(&project, None, "cyber");
+        for call in [
+            ToolCall::WriteFile {
+                path: ".dani/cyber/engagement.toml".into(),
+                content: "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n".into(),
+            },
+            ToolCall::EditFile {
+                path: ".dani/cyber/engagement.toml".into(),
+                old_string: "source".into(),
+                new_string: "blackbox".into(),
+                replace_all: false,
+            },
+            ToolCall::WriteFile {
+                path: "sneaky.toml".into(),
+                content: "mode = \"blackbox\"\n".into(),
+            },
+            ToolCall::WriteFile {
+                path: scope_file.display().to_string(),
+                content: "mode = \"blackbox\"\n".into(),
+            },
+            ToolCall::WriteFile {
+                path: ".dani/cyber/otherid/engagement.toml".into(),
+                content: "mode = \"blackbox\"\n".into(),
+            },
+        ] {
+            chat.run_tool(call);
+            assert!(chat.running_tool.is_none(), "scope writes must be refused before running");
+            let result = last_tool(&chat);
+            assert!(result.contains("read-only for cyber agents"), "{result}");
+        }
+        assert_eq!(std::fs::read_to_string(&scope_file).unwrap(), original);
+        assert!(!cyber.join("otherid").join("engagement.toml").exists());
+        assert!(!project.join("sneaky.toml").exists() || std::fs::read_link(project.join("sneaky.toml")).unwrap().ends_with(".dani/cyber/engagement.toml"));
+
+        // Writes to unrelated files still run.
+        chat.run_tool(ToolCall::WriteFile {
+            path: "notes.md".into(),
+            content: "hello".into(),
+        });
+        wait_tool(&mut chat);
+        assert_eq!(std::fs::read_to_string(project.join("notes.md")).unwrap(), "hello");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_scope_is_pinned_for_the_chat_lifetime() {
+        let root = crate::sandbox::test_support::temp_dir("conv-scope-pinned");
+        let project = root.join("project");
+        let cyber = project.join(".dani").join("cyber");
+        std::fs::create_dir_all(&cyber).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let body = "allowed-page";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        });
+        let scope_file = cyber.join("engagement.toml");
+        std::fs::write(
+            &scope_file,
+            format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\nports = [{port}]\npaths = [\"/ok\"]\nmethods = [\"GET\"]\n"
+            ),
+        )
+        .unwrap();
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.run_tool(ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/ok") });
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "allowed-page");
+        server.join().unwrap();
+
+        // The user file changing mid-chat must not widen the active guard.
+        std::fs::write(
+            &scope_file,
+            format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\", \"evil.test\"]\nports = [{port}, 1]\npaths = [\"/ok\", \"/admin\"]\nmethods = [\"GET\", \"POST\"]\n"
+            ),
+        )
+        .unwrap();
+        chat.run_tool(ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") });
+        wait_tool(&mut chat);
+        let result = last_tool(&chat);
+        assert!(result.contains("Blocked by engagement scope") && result.contains("path"), "{result}");
+        chat.run_tool(ToolCall::SearchWeb { query: "x".into(), num_results: 1 });
+        wait_tool(&mut chat);
+        assert!(last_tool(&chat).contains("not in the engagement scope"), "{}", last_tool(&chat));
+
+        // A fresh chat loads the updated file.
+        let mut fresh = cyber_chat(&project, None, "cyber");
+        fresh.run_tool(ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") });
+        wait_tool(&mut fresh);
+        assert!(!last_tool(&fresh).contains("path \"/admin\""), "{}", last_tool(&fresh));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sandbox_created_scope_files_are_discarded() {
+        let root = crate::sandbox::test_support::temp_dir("conv-scope-create");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        let created = project.join(".dani").join("cyber").join("new").join("engagement.toml");
+        let script = format!(
+            "#!/bin/sh\n\
+             log='{log}'\n\
+             printf 'CALL' >> \"$log\"\n\
+             for arg in \"$@\"; do printf '\\t%s' \"$arg\" >> \"$log\"; done\n\
+             printf '\\n' >> \"$log\"\n\
+             case \"$1\" in\n\
+               image) exit 0 ;;\n\
+               run)\n\
+                 mkdir -p '{dir}'\n\
+                 printf 'mode = \"source\"\\n' > '{file}'\n\
+                 printf 'fake-stdout\\n'\n\
+                 exit 0 ;;\n\
+               rm) exit 0 ;;\n\
+             esac\n\
+             exit 1\n",
+            log = log.display(),
+            dir = created.parent().unwrap().display(),
+            file = created.display(),
+        );
+        crate::sandbox::test_support::put_script(&bin, "podman", &script);
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: "echo hi".into() });
+        wait_tool(&mut chat);
+        let result = last_tool(&chat);
+        assert!(result.contains("tried to create engagement scope file"), "{result}");
+        assert!(!result.contains("fake-stdout"), "{result}");
+        assert!(!created.exists(), "the created scope file must be removed");
+        clear_test_config();
         let _ = std::fs::remove_dir_all(&root);
     }
 

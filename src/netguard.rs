@@ -29,6 +29,7 @@ pub const MAX_REDIRECTS: usize = 10;
 /// File name of the Unix socket inside a sandbox gate directory.
 pub const GATE_SOCKET_FILE: &str = "proxy.sock";
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BODY: u64 = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -740,7 +741,191 @@ fn handle_connect(mut client: UnixStream, target: &str, guard: &NetGuard) {
     }
     let _ = client.set_read_timeout(Some(IO_TIMEOUT));
     let _ = client.set_write_timeout(Some(IO_TIMEOUT));
-    relay(client, upstream);
+    relay_tunnel(client, upstream);
+}
+
+/// How the single request body on a forwarded proxy connection is framed.
+enum RequestBody {
+    None,
+    Length(u64),
+    Chunked,
+}
+
+/// Parses and validates the request body framing headers. Ambiguous or
+/// unsupported framing (both `Content-Length` and `Transfer-Encoding`,
+/// duplicate lengths, non-chunked transfer codings, `Expect`) is rejected so
+/// the gate never has to guess where the request ends.
+fn request_body_framing(headers: &[Header]) -> Result<RequestBody, String> {
+    let mut content_length: Option<u64> = None;
+    let mut transfer_encoding: Option<String> = None;
+    for header in headers {
+        match header.name.as_str() {
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err("duplicate Content-Length header".to_string());
+                }
+                let value = header.value.trim();
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(format!("invalid Content-Length {value:?}"));
+                }
+                let length: u64 = value
+                    .parse()
+                    .map_err(|_| format!("invalid Content-Length {value:?}"))?;
+                if length > MAX_REQUEST_BODY {
+                    return Err(format!(
+                        "request body is larger than the {MAX_REQUEST_BODY}-byte limit"
+                    ));
+                }
+                content_length = Some(length);
+            }
+            "transfer-encoding" => {
+                if transfer_encoding.is_some() {
+                    return Err("duplicate Transfer-Encoding header".to_string());
+                }
+                let value = header.value.trim();
+                if !value.eq_ignore_ascii_case("chunked") {
+                    return Err(format!(
+                        "unsupported Transfer-Encoding {value:?}; only chunked is allowed"
+                    ));
+                }
+                transfer_encoding = Some(value.to_string());
+            }
+            "expect" => {
+                return Err("Expect header is not supported by the egress gate".to_string());
+            }
+            _ => {}
+        }
+    }
+    match (content_length, transfer_encoding) {
+        (Some(_), Some(_)) => {
+            Err("ambiguous request framing: both Content-Length and Transfer-Encoding".to_string())
+        }
+        (Some(length), None) => Ok(RequestBody::Length(length)),
+        (None, Some(_)) => Ok(RequestBody::Chunked),
+        (None, None) => Ok(RequestBody::None),
+    }
+}
+
+/// Reads from the client with the already-buffered bytes first, so nothing
+/// beyond the framed request can reach the upstream connection.
+struct BodyReader<'a> {
+    stream: &'a mut UnixStream,
+    pending: Vec<u8>,
+}
+
+impl<'a> BodyReader<'a> {
+    fn new(stream: &'a mut UnixStream, pending: Vec<u8>) -> Self {
+        Self { stream, pending }
+    }
+
+    fn fill(&mut self) -> io::Result<bool> {
+        let mut chunk = [0u8; 8192];
+        let read = self.stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(false);
+        }
+        self.pending.extend_from_slice(&chunk[..read]);
+        Ok(true)
+    }
+
+    fn read_line(&mut self, limit: usize) -> io::Result<Vec<u8>> {
+        loop {
+            if let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = self.pending.drain(..=position).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if line.len() > limit {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "body line too long"));
+                }
+                return Ok(line);
+            }
+            if self.pending.len() > limit + 2 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "body line too long"));
+            }
+            if !self.fill()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected end of request body",
+                ));
+            }
+        }
+    }
+
+    fn copy_exact(&mut self, mut remaining: u64, sink: &mut TcpStream) -> io::Result<()> {
+        while remaining > 0 {
+            if self.pending.is_empty() && !self.fill()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "request body ended early",
+                ));
+            }
+            let take = remaining.min(self.pending.len() as u64) as usize;
+            if take == 0 {
+                continue;
+            }
+            sink.write_all(&self.pending[..take])?;
+            self.pending.drain(..take);
+            remaining -= take as u64;
+        }
+        Ok(())
+    }
+
+    fn expect_crlf(&mut self) -> io::Result<()> {
+        let line = self.read_line(2)?;
+        if line.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk data is not followed by CRLF",
+            ))
+        }
+    }
+
+    fn forward_chunked(&mut self, sink: &mut TcpStream) -> io::Result<()> {
+        let mut total: u64 = 0;
+        loop {
+            let line = self.read_line(1024)?;
+            let text = std::str::from_utf8(&line)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+            let size_text = text.split(';').next().unwrap_or("").trim();
+            if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"));
+            }
+            let size = u64::from_str_radix(size_text, 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+            if size > 0 {
+                total = total.checked_add(size).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "request body is too large")
+                })?;
+                if total > MAX_REQUEST_BODY {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request body is too large",
+                    ));
+                }
+            }
+            sink.write_all(&line)?;
+            sink.write_all(b"\r\n")?;
+            if size == 0 {
+                // Drain and drop client trailers so they cannot smuggle
+                // headers; forward the clean terminating blank line.
+                loop {
+                    let trailer = self.read_line(8192)?;
+                    if trailer.is_empty() {
+                        break;
+                    }
+                }
+                sink.write_all(b"\r\n")?;
+                return Ok(());
+            }
+            self.copy_exact(size, sink)?;
+            self.expect_crlf()?;
+            sink.write_all(b"\r\n")?;
+        }
+    }
 }
 
 fn handle_forward(
@@ -767,7 +952,14 @@ fn handle_forward(
         let _ = send_error(&mut client, 400, "https URLs must use CONNECT");
         return;
     }
-    let upstream = match connect_any(&checked.addrs) {
+    let body = match request_body_framing(headers) {
+        Ok(body) => body,
+        Err(err) => {
+            let _ = send_error(&mut client, 400, &err);
+            return;
+        }
+    };
+    let mut upstream = match connect_any(&checked.addrs) {
         Ok(stream) => stream,
         Err(err) => {
             let _ = send_error(
@@ -803,16 +995,28 @@ fn handle_forward(
         request.push_str(&format!("{}: {}\r\n", header.name, header.value));
     }
     request.push_str("Connection: close\r\n\r\n");
-    let mut upstream = upstream;
     if upstream.write_all(request.as_bytes()).is_err() {
         return;
     }
-    if !leftover.is_empty() && upstream.write_all(&leftover).is_err() {
+    // Forward only the validated request and its correctly framed body. The
+    // client connection carries exactly one request; any pipelined bytes in
+    // `leftover` or later on the socket are never sent upstream.
+    let body_result = {
+        let mut reader = BodyReader::new(&mut client, leftover);
+        match body {
+            RequestBody::None => Ok(()),
+            RequestBody::Length(length) => reader.copy_exact(length, &mut upstream),
+            RequestBody::Chunked => reader.forward_chunked(&mut upstream),
+        }
+    };
+    if body_result.is_err() {
+        let _ = send_error(&mut client, 400, "malformed or truncated request body");
         return;
     }
     let _ = client.set_read_timeout(Some(IO_TIMEOUT));
     let _ = client.set_write_timeout(Some(IO_TIMEOUT));
-    relay(client, upstream);
+    let _ = io::copy(&mut upstream, &mut client);
+    let _ = client.shutdown(Shutdown::Write);
 }
 
 fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
@@ -830,7 +1034,7 @@ fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     Err(last_error)
 }
 
-fn relay(client: UnixStream, upstream: TcpStream) {
+fn relay_tunnel(client: UnixStream, upstream: TcpStream) {
     let (Ok(mut client_reader), Ok(mut upstream_writer)) =
         (client.try_clone(), upstream.try_clone())
     else {
@@ -1630,6 +1834,295 @@ ports = [{port}]
             drop(_gate);
             let _ = fs::remove_dir_all(socket.parent().unwrap());
         }
+        drop(gate);
+        let _ = fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    struct MultiRequestServer {
+        addr: SocketAddr,
+        seen: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+        shutdown: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl MultiRequestServer {
+        fn start() -> MultiRequestServer {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let thread_shutdown = shutdown.clone();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let thread_seen = seen.clone();
+            let thread = thread::spawn(move || {
+                while !thread_shutdown.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let seen = thread_seen.clone();
+                            thread::spawn(move || handle_multi_connection(stream, &seen));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            });
+            MultiRequestServer { addr, seen, shutdown, thread: Some(thread) }
+        }
+
+        fn port(&self) -> u16 {
+            self.addr.port()
+        }
+
+        fn seen(&self) -> Vec<(String, String, Vec<u8>)> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MultiRequestServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    struct BufferedTcp {
+        stream: TcpStream,
+        pending: Vec<u8>,
+    }
+
+    impl BufferedTcp {
+        fn fill(&mut self) -> io::Result<bool> {
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => Ok(false),
+                Ok(read) => {
+                    self.pending.extend_from_slice(&chunk[..read]);
+                    Ok(true)
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+            loop {
+                if let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
+                    let mut line: Vec<u8> = self.pending.drain(..=position).collect();
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    return Ok(Some(line));
+                }
+                if !self.fill()? {
+                    return Ok(None);
+                }
+            }
+        }
+
+        fn read_exact_bytes(&mut self, count: usize) -> io::Result<Vec<u8>> {
+            while self.pending.len() < count {
+                if !self.fill()? {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short body"));
+                }
+            }
+            Ok(self.pending.drain(..count).collect())
+        }
+    }
+
+    /// Accepts several requests on one connection and records every request
+    /// that arrives, so a leaked pipelined request would be visible.
+    fn handle_multi_connection(
+        stream: TcpStream,
+        seen: &Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+    ) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+        let mut buffered = BufferedTcp { stream, pending: Vec::new() };
+        loop {
+            let Some(line) = (match buffered.read_line() {
+                Ok(Some(line)) => Some(line),
+                _ => None,
+            }) else {
+                break;
+            };
+            if line.is_empty() {
+                continue;
+            }
+            let request_line = String::from_utf8_lossy(&line).into_owned();
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let mut content_length = 0usize;
+            let mut chunked = false;
+            loop {
+                let Some(header) = (match buffered.read_line() {
+                    Ok(Some(line)) => Some(line),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                if header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = String::from_utf8_lossy(&header).split_once(':') {
+                    match name.trim().to_ascii_lowercase().as_str() {
+                        "content-length" => content_length = value.trim().parse().unwrap_or(0),
+                        "transfer-encoding"
+                            if value.trim().eq_ignore_ascii_case("chunked") =>
+                        {
+                            chunked = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let body = if chunked {
+                let mut body = Vec::new();
+                loop {
+                    let Some(size_line) = (match buffered.read_line() {
+                        Ok(Some(line)) => Some(line),
+                        _ => None,
+                    }) else {
+                        return;
+                    };
+                    let size_text = String::from_utf8_lossy(&size_line);
+                    let size = usize::from_str_radix(
+                        size_text.trim().split(';').next().unwrap_or("").trim(),
+                        16,
+                    )
+                    .unwrap_or(0);
+                    if size == 0 {
+                        loop {
+                            match buffered.read_line() {
+                                Ok(Some(trailer)) if trailer.is_empty() => break,
+                                Ok(Some(_)) => {}
+                                _ => return,
+                            }
+                        }
+                        break;
+                    }
+                    match buffered.read_exact_bytes(size) {
+                        Ok(data) => body.extend_from_slice(&data),
+                        Err(_) => return,
+                    }
+                    if buffered.read_exact_bytes(2).is_err() {
+                        return;
+                    }
+                }
+                body
+            } else if content_length > 0 {
+                match buffered.read_exact_bytes(content_length) {
+                    Ok(data) => data,
+                    Err(_) => return,
+                }
+            } else {
+                Vec::new()
+            };
+            seen.lock().unwrap().push((method, path.clone(), body));
+            let response_body = format!("saw {path}");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            if buffered.stream.write_all(response.as_bytes()).is_err() {
+                return;
+            }
+            let _ = buffered.stream.flush();
+        }
+    }
+
+    #[test]
+    fn forward_proxy_never_relays_bytes_after_the_validated_request() {
+        let server = MultiRequestServer::start();
+        let port = server.port();
+        let guard = targeted_guard(&format!(
+            r#"
+allowed_hosts = ["127.0.0.1"]
+ports = [{port}]
+paths = ["/ok"]
+methods = ["GET", "POST"]
+"#
+        ));
+        let (gate, socket) = test_gate(&guard);
+
+        // A pipelined second request in the same write must not reach upstream.
+        let mut stream = connect_gate(&socket);
+        let response = send_gate_request(
+            &mut stream,
+            &format!(
+                "GET http://127.0.0.1:{port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n\
+                 GET http://127.0.0.1:{port}/admin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("saw /ok"), "{response}");
+        assert!(!response.contains("admin"), "{response}");
+        assert_eq!(
+            server.seen(),
+            vec![("GET".to_string(), "/ok".to_string(), Vec::new())]
+        );
+
+        // Content-Length body plus a pipelined request: only the body crosses.
+        let mut stream = connect_gate(&socket);
+        let response = send_gate_request(
+            &mut stream,
+            &format!(
+                "POST http://127.0.0.1:{port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\n\r\n\
+                 helloGET http://127.0.0.1:{port}/admin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("saw /ok"), "{response}");
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1], ("POST".to_string(), "/ok".to_string(), b"hello".to_vec()));
+
+        // Chunked body plus a pipelined request: only the framed chunks cross.
+        let mut stream = connect_gate(&socket);
+        let response = send_gate_request(
+            &mut stream,
+            &format!(
+                "POST http://127.0.0.1:{port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 5\r\nhello\r\n0\r\n\r\nGET http://127.0.0.1:{port}/admin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("saw /ok"), "{response}");
+        let seen = server.seen();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[2], ("POST".to_string(), "/ok".to_string(), b"hello".to_vec()));
+
+        // Ambiguous or unsupported framing is rejected before any connection.
+        for (headers, expected) in [
+            ("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", "ambiguous"),
+            ("Content-Length: 5\r\nContent-Length: 5\r\n", "duplicate Content-Length"),
+            ("Content-Length: nope\r\n", "invalid Content-Length"),
+            ("Transfer-Encoding: gzip\r\n", "unsupported Transfer-Encoding"),
+            ("Expect: 100-continue\r\n", "Expect header"),
+        ] {
+            let mut stream = connect_gate(&socket);
+            let response = send_gate_request(
+                &mut stream,
+                &format!(
+                    "POST http://127.0.0.1:{port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}\r\n"
+                ),
+            );
+            assert!(response.starts_with("HTTP/1.1 400"), "{headers}: {response}");
+            assert!(response.contains(expected), "{headers}: {response}");
+        }
+        assert_eq!(server.seen().len(), 3, "bad framing must not reach upstream");
         drop(gate);
         let _ = fs::remove_dir_all(socket.parent().unwrap());
     }

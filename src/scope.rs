@@ -303,6 +303,110 @@ impl Engagement {
     }
 }
 
+/// Existing engagement scope files for `cwd`: the root
+/// `.dani/cyber/engagement.toml` and any immediate
+/// `.dani/cyber/<id>/engagement.toml`, sorted by path.
+pub fn scope_file_paths(cwd: &Path) -> Vec<PathBuf> {
+    let root = cwd.join(".dani").join("cyber");
+    let mut files: Vec<PathBuf> = Vec::new();
+    let root_file = root.join("engagement.toml");
+    if root_file.is_file() {
+        files.push(root_file);
+    }
+    if let Ok(entries) = fs::read_dir(&root) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let file = dir.join("engagement.toml");
+            if file.is_file() {
+                files.push(file);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// True when `target` (absolute or relative to `cwd`) resolves to an
+/// engagement scope file under `cwd/.dani/cyber`, following symlinks. Used to
+/// stop cyber agents from widening their own scope.
+pub fn is_engagement_scope_file(cwd: &Path, target: &Path) -> bool {
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        cwd.join(target)
+    };
+    let lexical = normalize_lexical(&joined);
+    let resolved = resolve_path(&joined, 0);
+    let cyber = match fs::canonicalize(cwd) {
+        Ok(cwd_canon) => normalize_lexical(&cwd_canon.join(".dani").join("cyber")),
+        Err(_) => normalize_lexical(&cwd.join(".dani").join("cyber")),
+    };
+    scope_relative_match(&resolved, &cyber) || scope_relative_match(&lexical, &cyber)
+}
+
+fn scope_relative_match(path: &Path, cyber: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(cyber) else {
+        return false;
+    };
+    let parts: Vec<&std::ffi::OsStr> = relative.iter().collect();
+    match parts.as_slice() {
+        [file] => *file == "engagement.toml",
+        [dir, file] => !dir.is_empty() && *file == "engagement.toml",
+        _ => false,
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(Component::Normal(_))) {
+                    parts.pop();
+                } else if !matches!(parts.last(), Some(Component::RootDir)) {
+                    parts.push(component);
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.iter().collect()
+}
+
+/// Resolves `path` to an absolute path, canonicalizing existing ancestors
+/// and following symlinks (including dangling ones) up to a small depth.
+fn resolve_path(path: &Path, depth: u8) -> PathBuf {
+    if depth > 16 {
+        return normalize_lexical(path);
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return normalize_lexical(&canonical);
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+        && let Ok(link) = fs::read_link(path)
+    {
+        let base = path.parent().unwrap_or_else(|| Path::new("/"));
+        let target = if link.is_absolute() { link } else { base.join(link) };
+        return resolve_path(&target, depth + 1);
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            let mut resolved = resolve_path(parent, depth + 1);
+            resolved.push(name);
+            normalize_lexical(&resolved)
+        }
+        _ => normalize_lexical(path),
+    }
+}
+
 /// Raw TOML shape. New engagement keys (for example T3 approval rules or T5
 /// artifacts) are added here and to `RawScope`; `deny_unknown_fields` keeps
 /// typos failing closed instead of being ignored.
@@ -1406,6 +1510,66 @@ methods = ["POST"]"#,
         assert!(!glob_match("/a*b*c", "/axxbyy"));
         assert!(glob_match("/login", "/login"));
         assert!(!glob_match("/login", "/login/"));
+    }
+
+    #[test]
+    fn identifies_engagement_scope_files_including_symlinks() {
+        let root = std::env::temp_dir().join(format!("dani-scope-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cyber = root.join(".dani").join("cyber");
+        fs::create_dir_all(cyber.join("acme")).unwrap();
+        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("acme").join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("acme").join("notes.md"), "notes").unwrap();
+        fs::write(root.join("src.txt"), "x").unwrap();
+
+        let paths = scope_file_paths(&root);
+        assert_eq!(
+            paths,
+            vec![
+                cyber.join("acme").join("engagement.toml"),
+                cyber.join("engagement.toml"),
+            ]
+        );
+
+        for target in [
+            ".dani/cyber/engagement.toml",
+            ".dani/cyber/./engagement.toml",
+            ".dani/cyber/acme/engagement.toml",
+            ".dani/cyber/../cyber/engagement.toml",
+        ] {
+            assert!(is_engagement_scope_file(&root, Path::new(target)), "{target}");
+        }
+        assert!(is_engagement_scope_file(&root, &cyber.join("engagement.toml")));
+        assert!(is_engagement_scope_file(&root, &cyber.join("acme").join("engagement.toml")));
+        assert!(!is_engagement_scope_file(&root, Path::new("src.txt")));
+        assert!(!is_engagement_scope_file(&root, Path::new(".dani/cyber/acme/notes.md")));
+        assert!(!is_engagement_scope_file(&root, Path::new(".dani/cyber/a/b/engagement.toml")));
+        assert!(!is_engagement_scope_file(&root, Path::new(".dani/cyber/other.toml")));
+
+        // Symlinks pointing at the scope file (including nested parents and
+        // dangling links) are recognized.
+        std::os::unix::fs::symlink(cyber.join("engagement.toml"), root.join("sneaky.toml")).unwrap();
+        assert!(is_engagement_scope_file(&root, Path::new("sneaky.toml")));
+        std::os::unix::fs::symlink(".dani/cyber", root.join("linked")).unwrap();
+        assert!(is_engagement_scope_file(&root, Path::new("linked/engagement.toml")));
+        assert!(is_engagement_scope_file(&root, Path::new("linked/acme/engagement.toml")));
+        std::os::unix::fs::symlink(".dani/cyber/missing.toml", root.join("dangling.toml")).unwrap();
+        assert!(!is_engagement_scope_file(&root, Path::new("dangling.toml")));
+
+        // A fresh cwd with no .dani/cyber yet still protects the target path,
+        // including a dangling symlink aimed at a future scope file.
+        let fresh = root.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        assert!(is_engagement_scope_file(&fresh, Path::new(".dani/cyber/engagement.toml")));
+        assert!(is_engagement_scope_file(
+            &fresh,
+            Path::new(".dani/cyber/newid/engagement.toml")
+        ));
+        std::os::unix::fs::symlink(".dani/cyber/engagement.toml", fresh.join("dangling.toml"))
+            .unwrap();
+        assert!(is_engagement_scope_file(&fresh, Path::new("dangling.toml")));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
