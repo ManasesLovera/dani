@@ -22,7 +22,7 @@ use crate::question;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 16] = [
+const TOOL_DOCS: [(&str, &str); 17] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -36,7 +36,8 @@ const TOOL_DOCS: [(&str, &str); 16] = [
     ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"planner\", \"coder\", \"reviewer\"] or [\"coder\", \"reviewer\"]; use planner for research and a plan before implementation and coder to implement; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string, \"interrupt\": bool?} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, or with interrupt true right away, stopping its current model stream or tool call (and its child processes) and continuing the same task on the same history with the message, its work so far kept; use interrupt when its current work must stop or its direction changes; a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
     ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
-    ("list_tasks", "{} show every task and its status"),
+    ("edit_task", "{\"task\": number, \"steps\": [string], \"start\": string?} replace a task's agents with a new ordered list using the same syntax as create_tasks; the list order is the order they work in; a remaining agent keeps its chat, reports and model and a new one starts fresh; works on any task: a working step keeps running at its new place (it cannot be removed), steps added or moved after it run when it finishes, and an ended task is queued again; start is an agent name or 0-based step index where the task resumes, by default the first step that has not run yet"),
+    ("list_tasks", "{} show every task, its status, its agents in order and which one it is at"),
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
     ("delete_task", "{\"tasks\": [number]} delete tasks that have ended from the task list, all in one call; only when the user asks for tasks to be deleted; stop a queued or running task first; branches, commits and uncommitted changes are kept, clean worktrees are removed"),
 ];
@@ -1273,8 +1274,9 @@ impl Conversation {
         let agents = format!(
             "You can hand work to agents that run in the background while you talk to the \
              user: spawn_agent for one piece of work, create_tasks for several tasks or \
-             ones that pass from agent to agent, and set_task_model to switch an agent's \
-             model while it works. Use them when the user asks for agents or \
+             ones that pass from agent to agent, set_task_model to switch an agent's \
+             model while it works, and edit_task to add, remove or reorder a task's \
+             agents. Use them when the user asks for agents or \
              parallel work. When a task needs research, a plan or a research-then-implement \
              workflow, make its first step planner instead of general, then coder to \
              implement; general stays for other work. {}\n",

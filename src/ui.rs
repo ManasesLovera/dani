@@ -1010,6 +1010,14 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             hash_opt_str(hash, agent.as_deref());
             hash_str(hash, model);
         }
+        ToolCall::EditTask { task, steps, start } => {
+            hash_bytes(hash, &(*task as u64).to_le_bytes());
+            hash_bytes(hash, &(steps.len() as u64).to_le_bytes());
+            for step in steps {
+                hash_str(hash, step);
+            }
+            hash_opt_str(hash, start.as_deref());
+        }
         ToolCall::ListTasks => {}
         ToolCall::StopTask { task } => hash_bytes(hash, &(*task as u64).to_le_bytes()),
         ToolCall::DeleteTask { tasks } => {
