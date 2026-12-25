@@ -33,7 +33,32 @@ pub fn credentials_path() -> Option<PathBuf> {
     Some(config_dir()?.join("credentials.toml"))
 }
 
+#[cfg(not(test))]
 pub fn config_dir() -> Option<PathBuf> {
+    user_config_dir()
+}
+
+/// Tests never see the user's files: each test thread gets an empty directory
+/// of its own, so tests do not see each other's either.
+#[cfg(test)]
+pub fn config_dir() -> Option<PathBuf> {
+    thread_local! {
+        static DIR: PathBuf = {
+            let name = format!(
+                "dani-test-config-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            );
+            let dir = std::env::temp_dir().join(name);
+            // Left over from an earlier process with the same id.
+            let _ = fs::remove_dir_all(&dir);
+            dir
+        };
+    }
+    Some(DIR.with(PathBuf::clone))
+}
+
+pub(crate) fn user_config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
@@ -148,6 +173,19 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn tests_never_resolve_the_users_config_directory() {
+        let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/dani"));
+        let real: Vec<PathBuf> = user_config_dir().into_iter().chain(home).collect();
+        for path in [config_dir(), config_path(), credentials_path()] {
+            let path = path.unwrap();
+            assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
+            assert!(real.iter().all(|real| !path.starts_with(real)), "{path:?}");
+        }
+        let other = std::thread::spawn(config_dir).join().unwrap();
+        assert_ne!(other, config_dir());
     }
 
     #[test]

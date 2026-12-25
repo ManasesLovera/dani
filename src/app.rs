@@ -3316,6 +3316,24 @@ mod settings_tests {
     }
 
     #[test]
+    fn opened_settings_save_to_the_test_directory() {
+        let path = config::credentials_path().unwrap();
+        // Checked before writing, so a broken isolation cannot cost a real key.
+        assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
+        assert!(config::user_config_dir().is_none_or(|real| !path.starts_with(real)));
+        config::save_openrouter_key(&path, "sk-or-v1-testold").unwrap();
+
+        let mut app = App::new();
+        app.screen = Screen::Chat;
+        app.open_settings();
+        app.handle_input(InputEvent::Paste("sk-or-v1-testnew".into()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert!(app.settings.is_none());
+        assert_eq!(config::load_openrouter_key(&path).as_deref(), Some("sk-or-v1-testnew"));
+    }
+
+    #[test]
     fn a_paste_replaces_the_saved_key_and_enter_saves_it() {
         let (mut app, path) = app("paste", "sk-or-v1-testold");
         app.handle_input(InputEvent::Paste(" sk-or-v1-testnew000000wxyz\n".into()));
