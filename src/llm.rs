@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1351,6 +1353,7 @@ fn claude(
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), LlmError> {
+    let system_prompt = SystemPromptFile::write(&request.system)?;
     let mut command = Command::new("claude");
     command.current_dir(&request.cwd);
 
@@ -1401,8 +1404,8 @@ fn claude(
         .arg("--tools")
         .arg("")
         .arg("--strict-mcp-config")
-        .arg("--system-prompt")
-        .arg(&request.system);
+        .arg("--system-prompt-file")
+        .arg(system_prompt.path());
 
     run_json_stream(
         &mut command,
@@ -1411,6 +1414,57 @@ fn claude(
         cancel,
         &mut |value, tx, saw_text| parse_claude_event(value, tx, saw_text),
     )
+}
+
+static NEXT_SYSTEM_PROMPT_FILE: AtomicU64 = AtomicU64::new(0);
+
+/// The system prompt handed to `claude --system-prompt-file`, removed with it.
+struct SystemPromptFile {
+    path: PathBuf,
+}
+
+impl SystemPromptFile {
+    fn write(prompt: &str) -> Result<Self, LlmError> {
+        let dir = std::env::temp_dir();
+        for _ in 0..100 {
+            let id = NEXT_SYSTEM_PROMPT_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("dani-system-{}-{id}.md", std::process::id()));
+            let mut file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(LlmError::new(
+                        ErrorKind::Unknown,
+                        format!("could not write system prompt: {err}"),
+                    ));
+                }
+            };
+            if let Err(err) = file.write_all(prompt.as_bytes()) {
+                let _ = std::fs::remove_file(&path);
+                return Err(LlmError::new(
+                    ErrorKind::Unknown,
+                    format!("could not write system prompt: {err}"),
+                ));
+            }
+            return Ok(Self { path });
+        }
+        Err(LlmError::new(ErrorKind::Unknown, "could not create a system prompt file"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SystemPromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Builds a single NDJSON user message for `claude -p --input-format stream-json`
@@ -2283,6 +2337,22 @@ mod tests {
         assert_eq!(content.len(), 1);
         assert_eq!(content[0]["type"], "text");
         assert_eq!(content[0]["text"], prompt);
+    }
+
+    #[test]
+    fn system_prompt_file_is_private_and_removed_on_drop() {
+        use std::os::unix::fs::MetadataExt;
+
+        let prompt = "system prompt ".repeat(20_000);
+        let path = {
+            let file = SystemPromptFile::write(&prompt).unwrap();
+            let path = file.path().to_path_buf();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text, prompt);
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+            path
+        };
+        assert!(!path.exists());
     }
 
     #[test]
