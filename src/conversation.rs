@@ -19,6 +19,7 @@ use crate::llm::{
     NativeReply, TurnRole,
 };
 use crate::question;
+use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
@@ -158,6 +159,13 @@ pub struct Conversation {
     pub mode_override: Option<&'static str>,
     /// A call that waits for the task board.
     pub board_call: Option<ToolCall>,
+    /// The bash call held while the user answers the sandbox consent prompt.
+    pub sandbox_prompt: Option<ToolCall>,
+    /// Whether this chat may run cyber commands on the host (when no runtime).
+    pub sandbox_consent: sandbox::Consent,
+    /// Tests point sandbox detection at a fake PATH; None uses the real one.
+    #[cfg(test)]
+    pub sandbox_path: Option<std::ffi::OsString>,
     /// The model to switch to once the call in progress finishes.
     pending_model: Option<&'static ModelInfo>,
 }
@@ -208,6 +216,10 @@ impl Conversation {
             agent_catalog: String::new(),
             mode_override: None,
             board_call: None,
+            sandbox_prompt: None,
+            sandbox_consent: sandbox::Consent::Unasked,
+            #[cfg(test)]
+            sandbox_path: None,
             pending_model: None,
         }
     }
@@ -228,6 +240,7 @@ impl Conversation {
         self.pending_tool = None;
         self.question = None;
         self.board_call = None;
+        self.sandbox_prompt = None;
         self.tool_queue.clear();
         if std::mem::take(&mut self.claude_inflight) {
             self.claude_session = None;
@@ -246,6 +259,7 @@ impl Conversation {
     /// Forgets the whole chat but keeps its settings.
     pub fn reset(&mut self) {
         self.stop();
+        self.sandbox_consent = sandbox::Consent::Unasked;
         self.claude_session = None;
         self.opencode_session = new_opencode_session();
         self.messages.clear();
@@ -327,6 +341,7 @@ impl Conversation {
         self.pending_tool = None;
         self.question = None;
         self.board_call = None;
+        self.sandbox_prompt = None;
         self.tool_queue.clear();
         self.turn_started = Some(Instant::now());
         self.turn_tokens = 0;
@@ -461,6 +476,7 @@ impl Conversation {
         self.pending_tool = None;
         self.question = None;
         self.board_call = None;
+        self.sandbox_prompt = None;
         self.tool_queue.clear();
         self.turn_started = None;
         if self.messages.last().is_some_and(|message| message.role == Role::Assistant) {
@@ -692,6 +708,7 @@ impl Conversation {
     pub fn interrupt_work(&mut self) -> bool {
         if self.question.take().is_some() {
             self.scroll = 0;
+            self.sandbox_prompt = None;
             self.tool_queue.clear();
             self.push_tool_result("Interrupted.".to_string());
             return true;
@@ -760,9 +777,89 @@ impl Conversation {
     }
 
     pub fn run_tool(&mut self, call: ToolCall) {
+        if let ToolCall::Bash { .. } = &call
+            && self.is_cyber_profile()
+        {
+            // The guard always runs first, before asking consent or starting a
+            // container, for every cyber bash call.
+            if let ToolCall::Bash { command } = &call
+                && let Err(refused) = crate::guard::check(command)
+            {
+                self.push_tool_result(format!("Error: {refused}"));
+                self.advance_tools();
+                return;
+            }
+            let settings = match sandbox::Settings::from_config(&crate::config::load()) {
+                Ok(settings) => settings,
+                Err(err) => {
+                    self.push_tool_result(format!("Sandbox configuration error: {err}"));
+                    self.advance_tools();
+                    return;
+                }
+            };
+            let found = self.resolve_sandbox(&settings);
+            match settings.decide(found, self.sandbox_consent) {
+                sandbox::Decision::Host => {}
+                sandbox::Decision::Sandbox(runtime) => {
+                    let worker_call = call.clone();
+                    let cwd = self.cwd.clone();
+                    self.run_job(call, move |cancel| {
+                        tools::execute_sandboxed(&worker_call, &cwd, &settings, &runtime, cancel)
+                    });
+                    return;
+                }
+                sandbox::Decision::Ask => {
+                    self.sandbox_prompt = Some(call);
+                    self.question = Some(question::Prompt::new(vec![sandbox::consent_question()]));
+                    self.scroll = 0;
+                    return;
+                }
+                sandbox::Decision::Refuse(guidance) => {
+                    self.push_tool_result(guidance);
+                    self.advance_tools();
+                    return;
+                }
+            }
+        }
         let worker_call = call.clone();
         let cwd = self.cwd.clone();
         self.run_job(call, move |cancel| tools::execute(&worker_call, &cwd, cancel));
+    }
+
+    /// True when this chat's agent has a cyber profile (`cyber` or `cyber-*`).
+    pub fn is_cyber_profile(&self) -> bool {
+        self.agent.as_ref().is_some_and(|agent| agent.is_cyber_profile())
+    }
+
+    fn resolve_sandbox(&self, settings: &sandbox::Settings) -> Option<sandbox::Runtime> {
+        #[cfg(test)]
+        if let Some(path) = &self.sandbox_path {
+            return settings.resolve_in(path);
+        }
+        settings.resolve()
+    }
+
+    /// Answers the sandbox consent question that `run_tool` held. `result`
+    /// is the question's formatted answer, or None when it was dismissed.
+    /// Returns false when no sandbox consent question was waiting.
+    pub fn answer_sandbox_prompt(&mut self, result: Option<&str>) -> bool {
+        let Some(call) = self.sandbox_prompt.take() else {
+            return false;
+        };
+        self.question = None;
+        if result.is_some_and(sandbox::answer_allows_host) {
+            self.sandbox_consent = sandbox::Consent::Host;
+            self.run_tool(call);
+        } else {
+            self.sandbox_consent = sandbox::Consent::Stopped;
+            let guidance = match sandbox::Settings::from_config(&crate::config::load()) {
+                Ok(settings) => settings.guidance(),
+                Err(err) => format!("Sandbox configuration error: {err}"),
+            };
+            self.push_tool_result(guidance);
+            self.advance_tools();
+        }
+        true
     }
 
     /// Runs `job` on a thread; what it returns is the result of `call`.
@@ -1559,6 +1656,7 @@ mod tests {
             name: "coder".into(),
             prompt: "Work.".into(),
             tools: vec!["bash"],
+            profile: None,
         });
         assert!(!agent.system_prompt().contains("set_task_model"));
     }
@@ -1621,6 +1719,7 @@ mod tests {
             tools: vec![
                 "bash", "read_file", "write_file", "edit_file", "glob", "grep",
             ],
+            profile: None,
         });
         let agent_prompt = agent.system_prompt();
 
@@ -1874,5 +1973,274 @@ mod tests {
         assert_eq!(new_turns[0].text, "second");
         assert!(!new_turns[0].text.contains("No response text"), "{:?}", new_turns[0].text);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn save_sandbox_config(runtime: Option<&str>, image: Option<&str>) {
+        let config = crate::config::Config {
+            sandbox: crate::config::SandboxSettings {
+                runtime: runtime.map(str::to_string),
+                image: image.map(str::to_string),
+            },
+            ..crate::config::Config::default()
+        };
+        crate::config::save(&config).unwrap();
+    }
+
+    fn clear_test_config() {
+        if let Some(path) = crate::config::config_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn cyber_chat(cwd: &Path, sandbox_path: Option<&std::ffi::OsStr>, profile: &str) -> Conversation {
+        let mut chat = Conversation::new(ProviderId::OpencodeGo, "deepseek-v4.1-flash", "high");
+        chat.cwd = cwd.to_path_buf();
+        chat.path = cwd.display().to_string();
+        chat.backend = Arc::new(|_request, _tx, _cancel| {});
+        chat.agent = Some(crate::agents::AgentRole {
+            name: "cyber".into(),
+            prompt: "Audit.".into(),
+            tools: vec!["bash", "read_file"],
+            profile: Some(profile.to_string()),
+        });
+        chat.sandbox_path = sandbox_path.map(|path| path.to_os_string());
+        chat
+    }
+
+    fn wait_tool(chat: &mut Conversation) {
+        let started = Instant::now();
+        loop {
+            chat.poll_tool();
+            if chat.running_tool.is_none() && chat.tool_rx.is_none() {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "tool did not finish in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn last_tool(chat: &Conversation) -> String {
+        chat.messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Tool)
+            .map(|message| message.text.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn cyber_bash_runs_in_sandbox_with_guard_first() {
+        let root = crate::sandbox::test_support::temp_dir("conv-route");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+
+        chat.run_tool(ToolCall::Bash { command: "kill -9 -1".into() });
+        wait_tool(&mut chat);
+        assert!(last_tool(&chat).starts_with("Error: Refused"), "{}", last_tool(&chat));
+        assert!(
+            crate::sandbox::test_support::calls(&log).is_empty(),
+            "guard must run before the runtime"
+        );
+
+        chat.run_tool(ToolCall::Bash { command: "echo sandbox-ok".into() });
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nfake-stdout\n\nfake-stderr\n");
+        let recorded = crate::sandbox::test_support::calls(&log);
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[0], ["image", "exists", "fake-cyber:test"]);
+        let run = &recorded[1];
+        assert_eq!(&run[0..2], ["run", "--rm"]);
+        for flag in [
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--network=none",
+        ] {
+            assert!(run.contains(&flag.to_string()), "run lacks {flag}: {run:?}");
+        }
+        assert!(
+            run.contains(&"--userns=keep-id".to_string()) || run.contains(&"--user".to_string()),
+            "{run:?}"
+        );
+        assert!(run.iter().any(|arg| {
+            arg.starts_with("type=bind,source=") && arg.ends_with(",target=/workspace")
+        }));
+        assert!(run.iter().any(|arg| arg.ends_with(",target=/engagement")), "{run:?}");
+        assert_eq!(&run[run.len() - 3..], ["sh", "-c", "echo sandbox-ok"]);
+        assert!(project.join(".dani").join("cyber").is_dir());
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_cyber_bash_stays_on_the_host_even_when_a_runtime_exists() {
+        let root = crate::sandbox::test_support::temp_dir("conv-noncyber");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "coder");
+        chat.run_tool(ToolCall::Bash { command: "printf host-ok".into() });
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nhost-ok");
+        assert!(crate::sandbox::test_support::calls(&log).is_empty());
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_guard_refuses_before_asking_for_host_consent() {
+        let root = crate::sandbox::test_support::temp_dir("conv-guard-noruntime");
+        let project = root.join("project");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: "kill -9 -1".into() });
+        assert!(chat.question.is_none(), "a refused command must not ask for consent");
+        assert!(chat.sandbox_prompt.is_none());
+        assert!(chat.running_tool.is_none());
+        assert!(last_tool(&chat).starts_with("Error: Refused"), "{}", last_tool(&chat));
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_without_runtime_asks_and_runs_on_host_only_after_consent() {
+        let root = crate::sandbox::test_support::temp_dir("conv-consent");
+        let project = root.join("project");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let marker = root.join("marker");
+        let command = format!("printf ran > '{}'", marker.display());
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: command.clone() });
+        assert!(chat.question.is_some());
+        assert!(chat.sandbox_prompt.is_some());
+        assert!(chat.running_tool.is_none());
+        assert!(!marker.exists(), "nothing runs before consent");
+
+        // The recommended "Stop; show setup guidance" answer refuses and
+        // returns install instructions as the tool result.
+        let mut prompt = question::Prompt::new(vec![crate::sandbox::consent_question()]);
+        prompt.answers[0].picked[0] = true;
+        let stop = prompt.result(ProviderId::OpencodeGo);
+        assert!(chat.answer_sandbox_prompt(Some(&stop)));
+        assert!(chat.question.is_none() && chat.sandbox_prompt.is_none());
+        assert!(!marker.exists());
+        let guidance = last_tool(&chat);
+        assert!(guidance.contains("apt-get install -y podman"), "{guidance}");
+        assert!(guidance.contains("[sandbox] runtime = \"host\""), "{guidance}");
+
+        // The choice sticks to this chat: no repeated prompt, nothing runs.
+        chat.run_tool(ToolCall::Bash { command: command.clone() });
+        assert!(chat.question.is_none());
+        assert!(!marker.exists());
+        assert!(last_tool(&chat).contains("apt-get install"), "{}", last_tool(&chat));
+
+        // Picking "Run on host" runs the held command on the host.
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: command.clone() });
+        assert!(chat.question.is_some());
+        let mut prompt = question::Prompt::new(vec![crate::sandbox::consent_question()]);
+        prompt.answers[0].picked[1] = true;
+        let host = prompt.result(ProviderId::OpencodeGo);
+        assert!(chat.answer_sandbox_prompt(Some(&host)));
+        wait_tool(&mut chat);
+        assert!(marker.exists(), "host-consented command should run");
+        assert_eq!(last_tool(&chat), "exit 0\n(no output)");
+
+        chat.run_tool(ToolCall::Bash { command: "printf host-again".into() });
+        assert!(chat.question.is_none(), "consent sticks to the chat");
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nhost-again");
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dismissing_sandbox_consent_does_not_run_on_host() {
+        let root = crate::sandbox::test_support::temp_dir("conv-consent-dismiss");
+        let project = root.join("project");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let marker = root.join("marker");
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash {
+            command: format!("printf ran > '{}'", marker.display()),
+        });
+        assert!(chat.answer_sandbox_prompt(None));
+        assert!(!marker.exists());
+        assert!(last_tool(&chat).contains("apt-get install"), "{}", last_tool(&chat));
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_missing_image_returns_build_guidance_and_never_runs() {
+        let root = crate::sandbox::test_support::temp_dir("conv-missing-image");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, false),
+        );
+        save_sandbox_config(Some("auto"), Some("localhost/cyber-missing:latest"));
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber-source");
+        chat.run_tool(ToolCall::Bash { command: "echo nope".into() });
+        wait_tool(&mut chat);
+        let result = last_tool(&chat);
+        assert!(result.contains("not available locally"), "{result}");
+        assert!(result.contains("podman build -t localhost/cyber-missing:latest"), "{result}");
+        assert!(result.contains("assets/cyber/Containerfile"), "{result}");
+        let recorded = crate::sandbox::test_support::calls(&log);
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0], ["image", "exists", "localhost/cyber-missing:latest"]);
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_runtime_config_runs_cyber_bash_on_host_without_asking() {
+        let root = crate::sandbox::test_support::temp_dir("conv-host-config");
+        let project = root.join("project");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        save_sandbox_config(Some("host"), Some("fake-cyber:test"));
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: "printf configured-host".into() });
+        assert!(chat.question.is_none());
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nconfigured-host");
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

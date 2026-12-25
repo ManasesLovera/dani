@@ -17,6 +17,7 @@ mod process;
 mod question;
 mod question_view;
 mod runner;
+mod sandbox;
 mod selection;
 mod session_picker;
 mod sessions;

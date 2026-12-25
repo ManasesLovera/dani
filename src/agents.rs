@@ -98,6 +98,8 @@ pub struct AgentDef {
     pub worktree: bool,
     /// Judges earlier steps, and can send the task back to them.
     pub review: bool,
+    /// `cyber` or `cyber-*` turns on sandboxed commands and cyber rules.
+    pub profile: Option<String>,
 }
 
 /// The part of a definition its conversation needs.
@@ -106,6 +108,16 @@ pub struct AgentRole {
     pub name: String,
     pub prompt: String,
     pub tools: Vec<&'static str>,
+    pub profile: Option<String>,
+}
+
+impl AgentRole {
+    /// Cyber profiles route bash through the sandbox.
+    pub fn is_cyber_profile(&self) -> bool {
+        self.profile
+            .as_deref()
+            .is_some_and(|profile| profile == "cyber" || profile.starts_with("cyber-"))
+    }
 }
 
 fn built_in() -> Vec<AgentDef> {
@@ -118,6 +130,7 @@ fn built_in() -> Vec<AgentDef> {
         tools: tools.to_vec(),
         worktree: false,
         review: false,
+        profile: None,
     };
     vec![
         agent(
@@ -150,12 +163,15 @@ fn built_in() -> Vec<AgentDef> {
                 &READ_ONLY,
             )
         },
-        agent(
-            "cyber",
-            "audits the security of the app, its dependencies, network and system",
-            CYBER,
-            &TOOLS,
-        ),
+        AgentDef {
+            profile: Some("cyber".to_string()),
+            ..agent(
+                "cyber",
+                "audits the security of the app, its dependencies, network and system",
+                CYBER,
+                &TOOLS,
+            )
+        },
     ]
 }
 
@@ -258,6 +274,17 @@ fn parse(stem: &str, text: &str, main: ProviderId, known: &[AgentDef]) -> Result
             }
             "worktree" => agent.worktree = flag()?,
             "review" => agent.review = flag()?,
+            "profile" => {
+                let profile = value.trim();
+                if profile.is_empty()
+                    || !profile
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || "-_".contains(ch))
+                {
+                    return Err(format!("profile {value:?} is not usable"));
+                }
+                agent.profile = Some(profile.to_string());
+            }
             _ => return Err(format!("unknown setting {key:?}")),
         }
     }
@@ -350,6 +377,33 @@ mod tests {
         assert_eq!(planner.tools, ["read_file", "glob"]);
         assert_eq!(planner.prompt, "Plan it.");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cyber_profile_is_set_inherited_and_usable_by_custom_agents() {
+        let agents = built_in();
+        let cyber = agents.iter().find(|agent| agent.name == "cyber").expect("cyber");
+        assert_eq!(cyber.profile.as_deref(), Some("cyber"));
+        assert!(agents.iter().filter(|agent| agent.name != "cyber").all(|agent| agent.profile.is_none()));
+
+        let custom = read("auditor", "---\nprofile: cyber-source\n---\nAudit.\n").unwrap();
+        assert_eq!(custom.profile.as_deref(), Some("cyber-source"));
+        let inherited = read("cyber", "---\ndescription: my cyber\n---\nAudit.\n").unwrap();
+        assert_eq!(inherited.profile.as_deref(), Some("cyber"));
+
+        for profile in ["", "has space", "bad/slash"] {
+            assert!(read("auditor", &format!("---\nprofile: {profile}\n---\nAudit.\n")).is_err());
+        }
+        let role = |profile: Option<&str>| AgentRole {
+            name: "x".into(),
+            prompt: String::new(),
+            tools: Vec::new(),
+            profile: profile.map(str::to_string),
+        };
+        assert!(role(Some("cyber")).is_cyber_profile());
+        assert!(role(Some("cyber-source")).is_cyber_profile());
+        assert!(!role(Some("coder")).is_cyber_profile());
+        assert!(!role(None).is_cyber_profile());
     }
 
     #[test]

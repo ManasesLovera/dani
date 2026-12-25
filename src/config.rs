@@ -18,6 +18,24 @@ pub struct Config {
     /// Defaults for background tasks, edited in `/settings`.
     #[serde(skip_serializing_if = "TaskSettings::is_empty")]
     pub tasks: TaskSettings,
+    /// Container runtime and image for cyber commands.
+    #[serde(skip_serializing_if = "SandboxSettings::is_empty")]
+    pub sandbox: SandboxSettings,
+}
+
+/// The `[sandbox]` table: `runtime` is `auto` (Podman then Docker), `podman`,
+/// `docker` or `host` (explicit consent to run without a container).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxSettings {
+    pub runtime: Option<String>,
+    pub image: Option<String>,
+}
+
+impl SandboxSettings {
+    pub fn is_empty(&self) -> bool {
+        self.runtime.is_none() && self.image.is_none()
+    }
 }
 
 /// The settings of the tasks board. Models are stored as `<provider>/<id>` so
@@ -352,6 +370,7 @@ mod tests {
             theme: Some("midnight".into()),
             worktrees: Some("~/trees".into()),
             tasks: tasks.clone(),
+            sandbox: SandboxSettings::default(),
         };
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
@@ -360,12 +379,39 @@ mod tests {
         assert_eq!(parsed.theme.as_deref(), Some("midnight"));
         assert_eq!(parsed.worktrees.as_deref(), Some("~/trees"));
         assert_eq!(parsed.tasks, tasks);
+        assert_eq!(parsed.sandbox, SandboxSettings::default());
 
         let old: Config = toml::from_str("provider = \"claude\"\nmodel = \"claude-sonnet-5-6\"\n").unwrap();
         assert_eq!(old.tasks, TaskSettings::default());
         assert!(old.tasks.is_empty());
-        // An empty TaskSettings does not add a table to old-looking configs.
-        assert!(!toml::to_string_pretty(&Config::default()).unwrap().contains("[tasks]"));
+        assert_eq!(old.sandbox, SandboxSettings::default());
+        // An empty TaskSettings or SandboxSettings adds no table to old-looking configs.
+        let default = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!default.contains("[tasks]"), "{default}");
+        assert!(!default.contains("[sandbox]"), "{default}");
+    }
+
+    #[test]
+    fn sandbox_settings_round_trip_and_old_configs_stay_empty() {
+        let config = Config {
+            provider: Some("claude".into()),
+            sandbox: SandboxSettings {
+                runtime: Some("auto".into()),
+                image: Some("localhost/dani-cyber:latest".into()),
+            },
+            ..Config::default()
+        };
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("[sandbox]"), "{text}");
+        assert!(text.contains("runtime = \"auto\""), "{text}");
+        assert!(text.contains("image = \"localhost/dani-cyber:latest\""), "{text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.sandbox, config.sandbox);
+        assert_eq!(parsed.provider.as_deref(), Some("claude"));
+
+        let old: Config = toml::from_str("provider = \"claude\"\n").unwrap();
+        assert_eq!(old.sandbox, SandboxSettings::default());
+        assert!(old.sandbox.is_empty());
     }
 
     #[test]

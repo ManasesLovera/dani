@@ -383,6 +383,10 @@ default_general = "claude/claude-opus-5-6" # unset uses the provider default
 default_coder = "opencode-go/deepseek-v4.1-flash"
 auto_squash_merge = false # merge with squash after the reviewer approves
 auto_clean_worktree = false # remove the worktree once the PR is merged
+
+[sandbox] # cyber commands run in a container
+runtime = "auto" # auto (Podman, then Docker), podman, docker or host
+image = "localhost/dani-cyber:latest" # build from assets/cyber/Containerfile
 ```
 
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
@@ -400,6 +404,7 @@ back to the config.
 | `src/app.rs` | App state, key handling, commands, provider/mode switching |
 | `src/conversation.rs` | One chat with a model: history, streaming, tool rounds |
 | `src/agents.rs` | Built-in agents and the ones from Markdown files |
+| `src/sandbox.rs` | Container runtime detection and sandboxed command execution for cyber profiles |
 | `src/tasks.rs` | Task board: steps, scheduling, reviews and notices |
 | `src/workspace.rs` | Git branch and worktree of each coding task |
 | `src/sidebar.rs` | Task panel: list and detail views |

@@ -433,6 +433,7 @@ impl Task {
                 name: step.worker.clone(),
                 prompt: def.prompt.clone(),
                 tools: def.tools.clone(),
+                profile: def.profile.clone(),
             });
             chat
         });
@@ -638,6 +639,7 @@ fn reuse_step(mut old: Step, fresh: Step, explicit: bool) -> Step {
             name: old.worker.clone(),
             prompt: old.def.prompt.clone(),
             tools: old.def.tools.clone(),
+            profile: old.def.profile.clone(),
         });
     }
     old
@@ -2344,6 +2346,10 @@ pub struct ChatState {
     pub deny_selected: bool,
     #[serde(default)]
     pub question: Option<Prompt>,
+    #[serde(default)]
+    pub sandbox_prompt: Option<ToolCall>,
+    #[serde(default)]
+    pub sandbox_consent: crate::sandbox::Consent,
     pub messages: Vec<MessageState>,
     #[serde(default)]
     pub context_used_pct: Option<f32>,
@@ -2402,6 +2408,8 @@ impl ChatState {
             pending_tool: chat.pending_tool.clone(),
             deny_selected: chat.deny_selected,
             question: chat.question.clone(),
+            sandbox_prompt: chat.sandbox_prompt.clone(),
+            sandbox_consent: chat.sandbox_consent,
             messages: chat
                 .messages
                 .iter()
@@ -2464,6 +2472,8 @@ impl ChatState {
         chat.pending_tool = self.pending_tool.clone();
         chat.deny_selected = self.deny_selected;
         chat.question = self.question.clone();
+        chat.sandbox_prompt = self.sandbox_prompt.clone();
+        chat.sandbox_consent = self.sandbox_consent;
         chat.messages = self.chat_messages();
         chat.context_used_pct = self.context_used_pct;
         chat.context_tokens = self.context_tokens;
@@ -2473,6 +2483,7 @@ impl ChatState {
             name: worker.to_string(),
             prompt: def.prompt.clone(),
             tools: def.tools.clone(),
+            profile: def.profile.clone(),
         });
         chat
     }
@@ -2577,6 +2588,7 @@ impl Board {
                         tools: Vec::new(),
                         worktree: false,
                         review: false,
+                        profile: None,
                     });
                 if def.model.is_none()
                     && let Some(id) = &step.model_id
@@ -6489,4 +6501,47 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn chat_state_round_trips_sandbox_prompt_and_consent() {
+        let dir = std::env::temp_dir().join(format!("dani-chat-sandbox-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (defs, _) = crate::agents::load(&dir, ProviderId::Claude);
+        let def = defs.iter().find(|def| def.name == "cyber").expect("cyber agent");
+        let mut chat = Conversation::new(
+            ProviderId::Claude,
+            crate::catalog::default_model(ProviderId::Claude).id,
+            "medium",
+        );
+        chat.agent = Some(crate::agents::AgentRole {
+            name: "cyber".into(),
+            prompt: def.prompt.clone(),
+            tools: def.tools.clone(),
+            profile: def.profile.clone(),
+        });
+        chat.sandbox_prompt = Some(crate::tools::ToolCall::Bash { command: "echo hi".into() });
+        chat.sandbox_consent = crate::sandbox::Consent::Stopped;
+
+        let state = ChatState::from_conversation(&chat);
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded: ChatState = serde_json::from_str(&encoded).unwrap();
+        let restored = decoded.into_conversation("cyber", def);
+        assert_eq!(
+            restored.sandbox_prompt.as_ref().map(|call| call.summary()),
+            Some("bash: echo hi".to_string())
+        );
+        assert_eq!(restored.sandbox_consent, crate::sandbox::Consent::Stopped);
+        assert!(restored.is_cyber_profile());
+
+        // A session written before the sandbox fields existed still loads.
+        let mut value = serde_json::to_value(&state).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("sandbox_prompt");
+        object.remove("sandbox_consent");
+        let old: ChatState = serde_json::from_value(value).unwrap();
+        assert!(old.sandbox_prompt.is_none());
+        assert_eq!(old.sandbox_consent, crate::sandbox::Consent::Unasked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
