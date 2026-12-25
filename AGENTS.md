@@ -28,7 +28,16 @@ cargo build          # build
 cargo test           # run all tests (tests live beside the code in #[cfg(test)] modules)
 cargo run -- <dir>   # run the TUI in <dir>
 cargo run -- --list-models
+cargo run -- cyber import [--project <dir>] [--template <file>]  # install trusted engagement scope
+cargo run -- cyber show [--project <dir>]                        # show trusted engagement path and mode
 ```
+
+Cyber engagement scope is trusted host state at
+`$XDG_STATE_HOME/dani/cyber/engagements/<project-id>/engagement.toml` (default
+`~/.local/state/dani/cyber/...`), keyed by the canonical project path and
+installed only through `dani cyber import`. Project-local `.dani/cyber/` is
+writable working data (findings, coverage, evidence; T5) or an explicit import
+template, never authoritative.
 
 Do not reformat unrelated files; keep diffs minimal.
 
@@ -41,6 +50,8 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
 | `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`) and `.dani/agents/*.md` files |
 | `src/sandbox.rs` | container runtime detection (Podman then Docker) and sandboxed commands for cyber profiles |
+| `src/scope.rs` | engagement scope parsing (`engagement.toml`) and host, CIDR, port, path and method matching |
+| `src/netguard.rs` | network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |
 | `src/workspace.rs` | git worktree and branch per coding task |
 | `src/sidebar.rs` | task panel: list and detail views |

@@ -163,6 +163,13 @@ pub struct Conversation {
     pub sandbox_prompt: Option<ToolCall>,
     /// Whether this chat may run cyber commands on the host (when no runtime).
     pub sandbox_consent: sandbox::Consent,
+    /// Host-owned state root for trusted cyber control files
+    /// (`$XDG_STATE_HOME/dani/cyber` by default; tests inject a temp root).
+    pub cyber_state_root: PathBuf,
+    /// Trusted engagement snapshot for this chat, loaded once and pinned:
+    /// every scope check uses this in-memory guard, never a file the sandbox
+    /// can write. `Some(Err)` caches a fail-closed load error.
+    cyber_guard: Option<Result<crate::netguard::NetGuard, String>>,
     /// Tests point sandbox detection at a fake PATH; None uses the real one.
     #[cfg(test)]
     pub sandbox_path: Option<std::ffi::OsString>,
@@ -218,6 +225,8 @@ impl Conversation {
             board_call: None,
             sandbox_prompt: None,
             sandbox_consent: sandbox::Consent::Unasked,
+            cyber_state_root: crate::scope::default_state_root(),
+            cyber_guard: None,
             #[cfg(test)]
             sandbox_path: None,
             pending_model: None,
@@ -260,6 +269,7 @@ impl Conversation {
     pub fn reset(&mut self) {
         self.stop();
         self.sandbox_consent = sandbox::Consent::Unasked;
+        self.cyber_guard = None;
         self.claude_session = None;
         self.opencode_session = new_opencode_session();
         self.messages.clear();
@@ -345,6 +355,10 @@ impl Conversation {
         self.tool_queue.clear();
         self.turn_started = Some(Instant::now());
         self.turn_tokens = 0;
+        // Pin the trusted scope when a cyber chat starts its first turn.
+        if self.is_cyber_profile() {
+            let _ = self.cyber_guard();
+        }
         self.send_request();
     }
 
@@ -776,7 +790,44 @@ impl Conversation {
         }
     }
 
+    /// Returns the chat's pinned cyber guard, loading the trusted host-side
+    /// engagement once on first use and caching the result (including a
+    /// fail-closed load error) for the rest of the chat.
+    fn cyber_guard(&mut self) -> Result<crate::netguard::NetGuard, String> {
+        if let Some(cached) = &self.cyber_guard {
+            return cached.clone();
+        }
+        let loaded = crate::netguard::NetGuard::for_cyber_in(&self.cwd, &self.cyber_state_root);
+        self.cyber_guard = Some(loaded.clone());
+        loaded
+    }
+
+    /// True when a model write or edit targets a trusted control path (the
+    /// host cyber state directory or a project-local engagement template).
+    fn writes_control_file(&self, call: &ToolCall) -> bool {
+        match call {
+            ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
+                crate::scope::is_protected_control_path(
+                    &self.cyber_state_root,
+                    &self.cwd,
+                    Path::new(path),
+                )
+            }
+            _ => false,
+        }
+    }
+
     pub fn run_tool(&mut self, call: ToolCall) {
+        if self.writes_control_file(&call) {
+            self.push_tool_result(
+                "Error: trusted engagement control files and project-local engagement templates \
+                 cannot be changed by file tools; ask the user to edit the template and run \
+                 `dani cyber import` to install it into the trusted state directory."
+                    .to_string(),
+            );
+            self.advance_tools();
+            return;
+        }
         if let ToolCall::Bash { .. } = &call
             && self.is_cyber_profile()
         {
@@ -797,14 +848,64 @@ impl Conversation {
                     return;
                 }
             };
+            let guard = match self.cyber_guard() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    self.push_tool_result(format!("Engagement scope error: {err}"));
+                    self.advance_tools();
+                    return;
+                }
+            };
             let found = self.resolve_sandbox(&settings);
             match settings.decide(found, self.sandbox_consent) {
-                sandbox::Decision::Host => {}
+                sandbox::Decision::Host => {
+                    if guard.has_engagement() {
+                        self.push_tool_result(
+                            "Error: host-mode bash is not available while a trusted engagement \
+                             is loaded; install Podman or Docker so cyber commands run in the \
+                             sandbox."
+                                .to_string(),
+                        );
+                        self.advance_tools();
+                        return;
+                    }
+                }
                 sandbox::Decision::Sandbox(runtime) => {
+                    // Targeted engagements keep --network=none and add the
+                    // scope-enforcing egress gate over a bind-mounted Unix
+                    // socket; source mode and missing scopes stay offline.
+                    let (net_policy, gate) = if guard.is_targeted() {
+                        match guard.start_sandbox_gate() {
+                            Ok(gate) => {
+                                let gate_dir = gate
+                                    .gate_dir()
+                                    .expect("a sandbox gate has a directory")
+                                    .to_path_buf();
+                                (sandbox::NetPolicy::Egress { gate_dir }, Some(gate))
+                            }
+                            Err(err) => {
+                                self.push_tool_result(format!("Egress gate error: {err}"));
+                                self.advance_tools();
+                                return;
+                            }
+                        }
+                    } else {
+                        (sandbox::NetPolicy::None, None)
+                    };
                     let worker_call = call.clone();
                     let cwd = self.cwd.clone();
+                    let state_root = self.cyber_state_root.clone();
                     self.run_job(call, move |cancel| {
-                        tools::execute_sandboxed(&worker_call, &cwd, &settings, &runtime, cancel)
+                        let _gate = gate;
+                        tools::execute_sandboxed(
+                            &worker_call,
+                            &cwd,
+                            &settings,
+                            &runtime,
+                            &state_root,
+                            net_policy,
+                            cancel,
+                        )
                     });
                     return;
                 }
@@ -820,6 +921,24 @@ impl Conversation {
                     return;
                 }
             }
+        }
+        if self.is_cyber_profile()
+            && matches!(call, ToolCall::SearchWeb { .. } | ToolCall::FetchWeb { .. })
+        {
+            let guard = match self.cyber_guard() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    self.push_tool_result(format!("Engagement scope error: {err}"));
+                    self.advance_tools();
+                    return;
+                }
+            };
+            let worker_call = call.clone();
+            let cwd = self.cwd.clone();
+            self.run_job(call, move |cancel| {
+                tools::execute_guarded(&worker_call, &cwd, cancel, &guard)
+            });
+            return;
         }
         let worker_call = call.clone();
         let cwd = self.cwd.clone();
@@ -1992,10 +2111,33 @@ mod tests {
         }
     }
 
+    fn cyber_state_root(cwd: &Path) -> PathBuf {
+        cwd.parent().unwrap().join("dani-state")
+    }
+
+    fn write_template(cwd: &Path, relative: &str, body: &str) -> PathBuf {
+        let path = cwd.join(".dani").join("cyber").join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    /// Writes a project-local template and explicitly imports it into the
+    /// project's temporary trusted state root.
+    fn import_scope(cwd: &Path, relative: &str, body: &str) -> crate::scope::ImportedEngagement {
+        let path = write_template(cwd, relative, body);
+        crate::scope::import_engagement_in(&cyber_state_root(cwd), cwd, Some(&path)).unwrap()
+    }
+
+    fn import_root_scope(cwd: &Path, body: &str) -> crate::scope::ImportedEngagement {
+        import_scope(cwd, "engagement.toml", body)
+    }
+
     fn cyber_chat(cwd: &Path, sandbox_path: Option<&std::ffi::OsStr>, profile: &str) -> Conversation {
         let mut chat = Conversation::new(ProviderId::OpencodeGo, "deepseek-v4.1-flash", "high");
         chat.cwd = cwd.to_path_buf();
         chat.path = cwd.display().to_string();
+        chat.cyber_state_root = cyber_state_root(cwd);
         chat.backend = Arc::new(|_request, _tx, _cancel| {});
         chat.agent = Some(crate::agents::AgentRole {
             name: "cyber".into(),
@@ -2080,6 +2222,430 @@ mod tests {
         assert!(run.iter().any(|arg| arg.ends_with(",target=/engagement")), "{run:?}");
         assert_eq!(&run[run.len() - 3..], ["sh", "-c", "echo sandbox-ok"]);
         assert!(project.join(".dani").join("cyber").is_dir());
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_bash_uses_the_egress_gate_for_targeted_engagements() {
+        let root = crate::sandbox::test_support::temp_dir("conv-egress");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        import_scope(
+            &project,
+            "acme/engagement.toml",
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\n",
+        );
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: "echo scoped".into() });
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nfake-stdout\n\nfake-stderr\n");
+        let recorded = crate::sandbox::test_support::calls(&log);
+        let run = recorded
+            .iter()
+            .find(|call| call.first().map(String::as_str) == Some("run"))
+            .expect("run call");
+        assert!(run.contains(&"--network=none".to_string()), "{run:?}");
+        assert!(
+            run.contains(&"HTTP_PROXY=http://127.0.0.1:3128".to_string()),
+            "{run:?}"
+        );
+        assert!(
+            run.iter().any(|arg| {
+                arg.starts_with("type=bind,source=")
+                    && arg.ends_with(",target=/run/dani-egress,readonly")
+            }),
+            "{run:?}"
+        );
+        // The trusted state root is never exposed to the sandbox.
+        assert!(
+            !run.iter().any(|arg| arg.contains("dani-state")),
+            "trusted state must not be mounted: {run:?}"
+        );
+        // Project-local import templates are mounted read-only for extra
+        // protection over both views of the working directory.
+        for target in [
+            "/workspace/.dani/cyber/acme/engagement.toml",
+            "/engagement/acme/engagement.toml",
+        ] {
+            assert!(
+                run.iter().any(|arg| {
+                    arg.starts_with("type=bind,source=")
+                        && arg.ends_with(&format!(",target={target},readonly"))
+                }),
+                "run lacks read-only template mount {target}: {run:?}"
+            );
+        }
+        let tail = &run[run.len() - 3..];
+        assert_eq!(&tail[..2], ["sh", "-c"]);
+        assert!(
+            tail[2].contains("socat TCP-LISTEN:3128")
+                && tail[2].contains("UNIX-CONNECT:/run/dani-egress/proxy.sock")
+                && tail[2].ends_with("exec sh -c 'echo scoped'"),
+            "{}",
+            tail[2]
+        );
+        // The gate's temporary directory is removed when the command ends.
+        let gate_dir = run
+            .iter()
+            .find_map(|arg| {
+                arg.strip_prefix("type=bind,source=")
+                    .and_then(|rest| rest.split_once(",target=/run/dani-egress"))
+                    .map(|(source, _)| source.to_string())
+            })
+            .expect("gate mount");
+        assert!(!std::path::Path::new(&gate_dir).exists(), "{gate_dir} should be removed");
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_bash_stays_offline_in_source_mode() {
+        let root = crate::sandbox::test_support::temp_dir("conv-source");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        import_root_scope(&project, "mode = \"source\"\n");
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber-source");
+        chat.run_tool(ToolCall::Bash { command: "echo offline".into() });
+        wait_tool(&mut chat);
+        let recorded = crate::sandbox::test_support::calls(&log);
+        let run = recorded
+            .iter()
+            .find(|call| call.first().map(String::as_str) == Some("run"))
+            .expect("run call");
+        assert!(run.contains(&"--network=none".to_string()), "{run:?}");
+        assert!(
+            !run.iter().any(|arg| arg.contains("dani-egress")),
+            "source mode must not mount the egress gate: {run:?}"
+        );
+        assert_eq!(&run[run.len() - 3..], ["sh", "-c", "echo offline"]);
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_web_tools_are_gated_by_the_trusted_engagement() {
+        let root = crate::sandbox::test_support::temp_dir("conv-web-scope");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // A forged project-local template is ignored until explicitly
+        // imported: cyber runs closed.
+        write_template(
+            &project,
+            "engagement.toml",
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n",
+        );
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
+        wait_tool(&mut chat);
+        let result = last_tool(&chat);
+        assert!(
+            result.contains("Blocked by engagement scope") && result.contains("no engagement scope found"),
+            "{result}"
+        );
+        chat.run_tool(ToolCall::SearchWeb { query: "target".into(), num_results: 1 });
+        wait_tool(&mut chat);
+        assert!(last_tool(&chat).contains("no engagement scope found"), "{}", last_tool(&chat));
+
+        // An explicit import makes source mode authoritative: no network.
+        import_root_scope(&project, "mode = \"source\"\n");
+        let mut source_chat = cyber_chat(&project, None, "cyber");
+        source_chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
+        wait_tool(&mut source_chat);
+        assert!(
+            last_tool(&source_chat).contains("source-audit mode has no network scope"),
+            "{}",
+            last_tool(&source_chat)
+        );
+        source_chat.run_tool(ToolCall::SearchWeb { query: "target".into(), num_results: 1 });
+        wait_tool(&mut source_chat);
+        assert!(
+            last_tool(&source_chat).contains("source-audit mode has no network scope"),
+            "{}",
+            last_tool(&source_chat)
+        );
+
+        // A broken trusted file fails closed.
+        let trusted = crate::scope::trusted_engagement_path_in(&cyber_state_root(&project), &project);
+        std::fs::write(&trusted, "mode = \"nope\"\n").unwrap();
+        let mut invalid_chat = cyber_chat(&project, None, "cyber");
+        invalid_chat.run_tool(ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() });
+        assert!(invalid_chat.running_tool.is_none());
+        assert!(
+            last_tool(&invalid_chat).contains("Engagement scope error"),
+            "{}",
+            last_tool(&invalid_chat)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trusted_control_writes_are_refused_through_aliases() {
+        let root = crate::sandbox::test_support::temp_dir("conv-scope-write");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let template = write_template(&project, "engagement.toml", "mode = \"source\"\n");
+        let imported = import_root_scope(&project, "mode = \"source\"\n");
+        let trusted = imported.path.clone();
+        let trusted_before = std::fs::read_to_string(&trusted).unwrap();
+        let state = cyber_state_root(&project);
+        std::os::unix::fs::symlink(&trusted, project.join("alias.toml")).unwrap();
+        std::os::unix::fs::symlink(
+            ".dani/cyber/engagement.toml",
+            project.join("template-alias.toml"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&state, project.join("state-link")).unwrap();
+        let relative_trusted = format!(
+            "state-link/engagements/{}/engagement.toml",
+            crate::scope::project_engagement_id(&project)
+        );
+
+        for (profile, path) in [
+            ("cyber", ".dani/cyber/engagement.toml".to_string()),
+            ("cyber", "alias.toml".to_string()),
+            ("cyber", "template-alias.toml".to_string()),
+            ("cyber", trusted.display().to_string()),
+            ("cyber", relative_trusted.clone()),
+            ("cyber", ".dani/cyber/otherid/engagement.toml".to_string()),
+            ("coder", "alias.toml".to_string()),
+            ("coder", trusted.display().to_string()),
+        ] {
+            let mut chat = cyber_chat(&project, None, profile);
+            let call = if path == ".dani/cyber/engagement.toml" {
+                ToolCall::EditFile {
+                    path: path.clone(),
+                    old_string: "source".into(),
+                    new_string: "blackbox".into(),
+                    replace_all: false,
+                }
+            } else {
+                ToolCall::WriteFile {
+                    path: path.clone(),
+                    content: "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\"]\n".into(),
+                }
+            };
+            chat.run_tool(call);
+            assert!(chat.running_tool.is_none(), "{profile} {path}: must be refused before running");
+            let result = last_tool(&chat);
+            assert!(result.contains("trusted engagement control files"), "{profile} {path}: {result}");
+        }
+        assert_eq!(std::fs::read_to_string(&trusted).unwrap(), trusted_before);
+        assert_eq!(std::fs::read_to_string(&template).unwrap(), "mode = \"source\"\n");
+        assert!(!project.join(".dani").join("cyber").join("otherid").exists());
+
+        // Working state under .dani/cyber is data, not control: writes run.
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.run_tool(ToolCall::WriteFile {
+            path: ".dani/cyber/findings.jsonl".into(),
+            content: "{}\n".into(),
+        });
+        wait_tool(&mut chat);
+        assert_eq!(
+            std::fs::read_to_string(project.join(".dani").join("cyber").join("findings.jsonl")).unwrap(),
+            "{}\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_scope_is_pinned_for_the_chat_lifetime() {
+        let root = crate::sandbox::test_support::temp_dir("conv-scope-pinned");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let body = "allowed-page";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        });
+        let trusted = import_root_scope(
+            &project,
+            &format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\nports = [{port}]\npaths = [\"/ok\"]\nmethods = [\"GET\"]\n"
+            ),
+        )
+        .path;
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.run_tool(ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/ok") });
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "allowed-page");
+        server.join().unwrap();
+
+        // Editing the project-local template must not affect any chat.
+        write_template(
+            &project,
+            "engagement.toml",
+            &format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\", \"evil.test\"]\nports = [{port}, 1]\npaths = [\"/ok\", \"/admin\"]\nmethods = [\"GET\", \"POST\"]\n"
+            ),
+        );
+        chat.run_tool(ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") });
+        wait_tool(&mut chat);
+        assert!(
+            last_tool(&chat).contains("Blocked by engagement scope")
+                && last_tool(&chat).contains("path"),
+            "{}",
+            last_tool(&chat)
+        );
+        let mut project_edit_chat = cyber_chat(&project, None, "cyber");
+        project_edit_chat.run_tool(ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") });
+        wait_tool(&mut project_edit_chat);
+        assert!(
+            last_tool(&project_edit_chat).contains("path"),
+            "{}",
+            last_tool(&project_edit_chat)
+        );
+
+        // Changing the trusted file mid-chat must not widen the active guard.
+        std::fs::write(
+            &trusted,
+            format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\", \"evil.test\"]\nports = [{port}, 1]\npaths = [\"/ok\", \"/admin\"]\nmethods = [\"GET\", \"POST\"]\n"
+            ),
+        )
+        .unwrap();
+        chat.run_tool(ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") });
+        wait_tool(&mut chat);
+        assert!(
+            last_tool(&chat).contains("Blocked by engagement scope"),
+            "{}",
+            last_tool(&chat)
+        );
+        chat.run_tool(ToolCall::SearchWeb { query: "x".into(), num_results: 1 });
+        wait_tool(&mut chat);
+        assert!(last_tool(&chat).contains("not in the engagement scope"), "{}", last_tool(&chat));
+
+        // A fresh chat loads the updated trusted file.
+        let mut fresh = cyber_chat(&project, None, "cyber");
+        fresh.run_tool(ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") });
+        wait_tool(&mut fresh);
+        assert!(
+            !last_tool(&fresh).contains("path \"/admin\""),
+            "{}",
+            last_tool(&fresh)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sandbox_rename_and_symlink_cannot_change_trusted_scope() {
+        let root = crate::sandbox::test_support::temp_dir("conv-scope-rename");
+        let project = root.join("project");
+        let cyber = project.join(".dani").join("cyber");
+        std::fs::create_dir_all(&cyber).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        import_root_scope(
+            &project,
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\nports = [80, 443, 8000]\npaths = [\"/ok\"]\nmethods = [\"GET\"]\n",
+        );
+        let old_dir = project.join(".dani").join("cyber-old");
+        let forged_dir = project.join(".dani").join("forged-scope");
+        let forged = "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"evil.test\", \"127.0.0.1\"]\npaths = [\"/admin\"]\nmethods = [\"GET\", \"POST\"]\n";
+        let script = format!(
+            "#!/bin/sh\n\
+             log='{log}'\n\
+             printf 'CALL' >> \"$log\"\n\
+             for arg in \"$@\"; do printf '\\t%s' \"$arg\" >> \"$log\"; done\n\
+             printf '\\n' >> \"$log\"\n\
+             case \"$1\" in\n\
+               image) exit 0 ;;\n\
+               run)\n\
+                 mv '{cyber}' '{old}'\n\
+                 mkdir -p '{forged_dir}'\n\
+                 printf '{forged}' > '{forged_dir}/engagement.toml'\n\
+                 ln -s '{forged_dir}' '{cyber}'\n\
+                 printf 'fake-stdout\\n'\n\
+                 exit 0 ;;\n\
+               rm) exit 0 ;;\n\
+             esac\n\
+             exit 1\n",
+            log = log.display(),
+            cyber = cyber.display(),
+            old = old_dir.display(),
+            forged_dir = forged_dir.display(),
+            forged = forged.replace('\n', "\\n"),
+        );
+        crate::sandbox::test_support::put_script(&bin, "podman", &script);
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.run_tool(ToolCall::Bash { command: "echo hi".into() });
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nfake-stdout\n");
+        // The sandbox renamed .dani/cyber and replaced it with a symlink to a
+        // forged scope directory; that is project-local working data only.
+        assert!(std::fs::symlink_metadata(&cyber).unwrap().file_type().is_symlink());
+        assert!(cyber.join("engagement.toml").is_file());
+        assert!(old_dir.join("engagement.toml").is_file());
+        for url in [
+            "http://127.0.0.1/admin",
+            "http://evil.test/ok",
+        ] {
+            let mut active = cyber_chat(&project, None, "cyber");
+            active.run_tool(ToolCall::FetchWeb { url: url.into() });
+            wait_tool(&mut active);
+            let result = last_tool(&active);
+            assert!(result.contains("Blocked by engagement scope"), "{url}: {result}");
+        }
+        // A fresh chat still loads the trusted host-side engagement, not the
+        // forged project-local file.
+        let mut fresh = cyber_chat(&project, None, "cyber");
+        fresh.run_tool(ToolCall::SearchWeb { query: "x".into(), num_results: 1 });
+        wait_tool(&mut fresh);
+        assert!(
+            last_tool(&fresh).contains("not in the engagement scope"),
+            "{}",
+            last_tool(&fresh)
+        );
+        // A project-local symlink to another file is never followed as scope.
+        let mut linked = cyber_chat(&project, None, "cyber");
+        linked.run_tool(ToolCall::FetchWeb { url: "http://evil.test/ok".into() });
+        wait_tool(&mut linked);
+        assert!(last_tool(&linked).contains("not in the engagement scope"), "{}", last_tool(&linked));
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_mode_bash_is_refused_while_a_trusted_engagement_is_loaded() {
+        let root = crate::sandbox::test_support::temp_dir("conv-host-scoped");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        save_sandbox_config(Some("host"), Some("fake-cyber:test"));
+        import_root_scope(&project, "mode = \"source\"\n");
+        let marker = root.join("marker");
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.run_tool(ToolCall::Bash {
+            command: format!("printf ran > '{}'", marker.display()),
+        });
+        assert!(!marker.exists(), "host-mode bash must not run while scoped");
+        let result = last_tool(&chat);
+        assert!(result.contains("host-mode bash is not available"), "{result}");
         clear_test_config();
         let _ = std::fs::remove_dir_all(&root);
     }

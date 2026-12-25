@@ -392,6 +392,100 @@ image = "localhost/dani-cyber:latest" # build from assets/cyber/Containerfile
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
 `light-colorblind`, `dark-ansi` and `light-ansi`, chosen with `/theme`.
 
+## Cyber engagement scope
+
+Cyber profiles enforce authorized scope at the tool and network layer. The
+authoritative scope lives in host-owned state outside the project and outside
+every sandbox mount:
+
+```text
+$XDG_STATE_HOME/dani/cyber/engagements/<project-id>/engagement.toml
+# default: ~/.local/state/dani/cyber/engagements/<project-id>/engagement.toml
+```
+
+The project id is derived from the canonical project path (for example
+`myapp-0123456789abcdef`). Project-local `.dani/cyber/engagement.toml` or
+`.dani/cyber/<id>/engagement.toml` files are only explicit import templates:
+they are never loaded automatically and carry no authority until imported.
+`dani cyber import [--project <dir>] [--template <file>]` validates a template
+and copies it host-side into the trusted state directory with private
+permissions; `dani cyber show [--project <dir>]` prints the trusted path and
+mode. Re-import after editing a template. Without a trusted engagement, cyber
+runs closed (fail closed); an invalid trusted file is an error.
+
+The template format:
+
+```toml
+id = "acme-web"         # optional
+name = "ACME web app"   # optional
+mode = "blackbox"       # source, blackbox or greybox
+
+[scope]
+allowed_hosts = ["app.example.com", "*.example.com", "203.0.113.10", "10.0.0.0/8", "2001:db8::/32"]
+allowed_domains = ["example.com"]          # apex and any subdomain
+excluded_hosts = ["staging.example.com", "*.internal.example.com", "10.0.0.5", "10.9.0.0/16"]
+ports = [80, 443, "8000-8100"]             # default: [80, 443]
+paths = ["/api/*", "/login"]               # empty = any path
+methods = ["GET", "POST"]                  # empty = any method
+max_rate = 5.0                             # requests/sec per host
+max_concurrency = 4                        # requests per host
+max_time = "1h30m"                         # seconds or s/m/h/d duration
+```
+
+- `source` mode has no network scope at all: `[scope]` fields are rejected and
+  `bash` runs with `--network=none`; `fetch_web` and `search_web` are blocked.
+- Project-local `.dani/cyber/` is writable working state only: findings,
+  coverage, notes, evidence, PoCs and run logs (`findings.jsonl`,
+  `coverage.jsonl`, `notes.md`, `evidence/`, `pocs/`, `runs/`). It has no scope
+  semantics and is safe for the sandbox to write; T5's engagement state lives
+  there, while scope control stays host-side.
+- The trusted scope is loaded once per chat into an in-memory `Scope` and
+  pinned for the chat's lifetime: every network check, egress-gate decision and
+  sandbox network policy uses that immutable copy. Editing files mid-chat does
+  not widen the active guard; start a new chat or `/clear` after re-importing
+  to pick up a new trusted file.
+- `blackbox` and `greybox` require at least one allowed host or domain. Every
+  exclusion wins over allows, for hostnames and for resolved IPs.
+- Host rules accept exact names, `*.suffix` wildcards (subdomains only),
+  IP literals and IPv4/IPv6 CIDRs. Matching is case-insensitive, ignores one
+  trailing dot, canonicalizes IPv4-mapped IPv6 and rejects bare wildcards,
+  ports in host entries and non-ASCII names (use punycode).
+- Paths are canonicalized before matching (percent-decoding up to 4 layers,
+  dot-segment resolution, duplicate-slash collapsing); `*` matches any
+  characters including `/`. Query strings and fragments are ignored.
+- `fetch_web` and `search_web` are checked per target and every redirect hop
+  is re-validated. DNS is resolved once, every address must pass, and the
+  validated addresses are pinned for the connection (no rebinding).
+- Trusted engagements are keyed by the canonical project path, so each git
+  worktree has its own project id and fails closed until a template is
+  imported for that worktree path (`dani cyber import --project <worktree>`).
+- IP policy: unspecified, multicast, broadcast, NAT64, 6to4, Teredo and other
+  reserved targets are always denied. Loopback, private, link-local, CGNAT,
+  unique-local and benchmarking ranges are denied unless an IP or CIDR rule in
+  `allowed_hosts` covers them. Cloud metadata IPs (`169.254.169.254`,
+  `fd00:ec2::254`, `100.100.100.200`) are denied unless that exact IP literal
+  is listed in `allowed_hosts`.
+- The sandbox never mounts the trusted scope directory; mounting a project
+  folder that overlaps the trusted state directory is refused. The workspace
+  (`/workspace`) and `/engagement` remain writable for code and working data
+  because control files live outside both mounts, so a sandboxed command
+  cannot change scope regardless of renames or symlinks inside `.dani/cyber`.
+  Existing project-local `engagement.toml` templates are also mounted
+  read-only over both views as extra protection.
+- `write_file` and `edit_file` refuse to modify trusted state files or
+  project-local engagement templates, resolving symlink aliases. Cyber
+  `bash` in host mode is refused while a trusted engagement is loaded; host
+  mode is only the T1 fallback for closed chats and has no container isolation.
+- Targeted `bash` inside the sandbox still runs with `--network=none`; the
+  only way out is the scope-enforcing egress proxy, exposed inside the
+  container over a read-only mounted Unix socket and pointed to by the proxy
+  environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` on
+  `127.0.0.1:3128`). Forwarded proxy connections carry exactly one checked
+  request (with validated `Content-Length` or chunked body framing;
+  `Expect: 100-continue` is answered with `100 Continue` and stripped before
+  forwarding); pipelined bytes are never relayed. Tools that ignore the proxy
+  variables cannot connect anywhere.
+
 CLI flags override the config for that run. The picker writes the new selection
 back to the config.
 
@@ -405,6 +499,8 @@ back to the config.
 | `src/conversation.rs` | One chat with a model: history, streaming, tool rounds |
 | `src/agents.rs` | Built-in agents and the ones from Markdown files |
 | `src/sandbox.rs` | Container runtime detection and sandboxed command execution for cyber profiles |
+| `src/scope.rs` | Engagement scope file parsing and host, CIDR, port, path and method matching |
+| `src/netguard.rs` | Network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
 | `src/tasks.rs` | Task board: steps, scheduling, reviews and notices |
 | `src/workspace.rs` | Git branch and worktree of each coding task |
 | `src/sidebar.rs` | Task panel: list and detail views |

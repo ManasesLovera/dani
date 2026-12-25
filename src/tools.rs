@@ -883,6 +883,24 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
     }
 }
 
+/// Runs a call for a cyber profile whose network targets must pass `guard`.
+/// `fetch_web` and `search_web` are checked per target (host, port, path,
+/// method, DNS and IP policy); other tools keep their normal behaviour.
+pub fn execute_guarded(
+    call: &ToolCall,
+    cwd: &Path,
+    cancel: &AtomicBool,
+    guard: &crate::netguard::NetGuard,
+) -> String {
+    match call {
+        ToolCall::FetchWeb { url } => run_fetch_guarded(url, guard),
+        ToolCall::SearchWeb { query, num_results } => {
+            run_search_guarded(query, *num_results, guard)
+        }
+        _ => execute(call, cwd, cancel),
+    }
+}
+
 fn opt_str(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -1074,10 +1092,14 @@ pub fn execute_sandboxed(
     cwd: &Path,
     settings: &crate::sandbox::Settings,
     runtime: &crate::sandbox::Runtime,
+    cyber_state_root: &Path,
+    net_policy: crate::sandbox::NetPolicy,
     cancel: &AtomicBool,
 ) -> String {
     match call {
-        ToolCall::Bash { command } => run_sandboxed(command, cwd, settings, runtime, cancel),
+        ToolCall::Bash { command } => {
+            run_sandboxed(command, cwd, settings, runtime, cyber_state_root, net_policy, cancel)
+        }
         _ => format!("{} is not available in the sandbox.", call.name()),
     }
 }
@@ -1092,12 +1114,14 @@ pub fn run_sandboxed(
     cwd: &Path,
     settings: &crate::sandbox::Settings,
     runtime: &crate::sandbox::Runtime,
+    cyber_state_root: &Path,
+    net_policy: crate::sandbox::NetPolicy,
     cancel: &AtomicBool,
 ) -> String {
     if let Err(refused) = crate::guard::check(command) {
         return format!("Error: {refused}");
     }
-    let mounts = match crate::sandbox::default_mounts(cwd) {
+    let mounts = match crate::sandbox::default_mounts_with_state(cwd, cyber_state_root) {
         Ok(mounts) => mounts,
         Err(err) => return format!("Sandbox setup error: {err}"),
     };
@@ -1105,7 +1129,7 @@ pub fn run_sandboxed(
     match sandbox.run(
         command,
         &mounts,
-        crate::sandbox::NetPolicy::None,
+        net_policy,
         &crate::sandbox::Limits::default(),
         cancel,
     ) {
@@ -1223,10 +1247,7 @@ fn run_edit(
 fn run_fetch(url: &str) -> String {
     let client = match Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent(format!(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) dani/{}",
-            env!("CARGO_PKG_VERSION")
-        ))
+        .user_agent(fetch_user_agent())
         .build()
     {
         Ok(client) => client,
@@ -1245,12 +1266,7 @@ fn run_fetch(url: &str) -> String {
         Err(err) => return format!("Fetch failed for {url}: {err}"),
     };
 
-    let status = response.status();
-    if !status.is_success() {
-        let detail = response.text().unwrap_or_default();
-        return format!("HTTP {status} for {url}: {}", snippet_text(&detail));
-    }
-
+    let status = response.status().as_u16();
     let content_type = response
         .headers()
         .get("content-type")
@@ -1263,15 +1279,43 @@ fn run_fetch(url: &str) -> String {
         Err(err) => return format!("Could not read {url}: {err}"),
     };
 
+    render_fetch(url, status, &content_type, &body)
+}
+
+fn fetch_user_agent() -> String {
+    format!(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) dani/{}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Fetches a page through the engagement scope gate: every redirect hop is
+/// re-validated and DNS-pinned, and IP policy is enforced on resolved
+/// addresses.
+fn run_fetch_guarded(url: &str, guard: &crate::netguard::NetGuard) -> String {
+    match guard.fetch(url, &fetch_user_agent()) {
+        Ok(page) => render_fetch(&page.final_url, page.status, &page.content_type, &page.body),
+        Err(err) => format!("Blocked by engagement scope: {err}"),
+    }
+}
+
+/// Formats a fetched page (plain or guarded) as markdown text.
+fn render_fetch(url: &str, status: u16, content_type: &str, body: &str) -> String {
+    if !(200..300).contains(&status) {
+        let status_text = reqwest::StatusCode::from_u16(status)
+            .map(|code| code.to_string())
+            .unwrap_or_else(|_| status.to_string());
+        return format!("HTTP {status_text} for {url}: {}", snippet_text(body));
+    }
     let trimmed = body.trim_start();
     let looks_html = content_type.contains("html")
         || trimmed.starts_with("<!doctype")
         || trimmed.starts_with("<html");
 
     let text = if looks_html {
-        html2md::parse_html(&body)
+        html2md::parse_html(body)
     } else {
-        body
+        body.to_string()
     };
 
     let text = text.trim();
@@ -1284,16 +1328,53 @@ fn run_fetch(url: &str) -> String {
 
 fn run_search(query: &str, num_results: usize) -> String {
     match std::env::var("EXA_API_KEY") {
-        Ok(key) if !key.trim().is_empty() => run_search_api(query, num_results, key.trim()),
-        _ => run_search_anonymous(query, num_results),
+        Ok(key) if !key.trim().is_empty() => run_search_api(query, num_results, key.trim(), None),
+        _ => run_search_anonymous(query, num_results, None),
+    }
+}
+
+/// Searches through the engagement scope gate: the fixed Exa endpoint has to
+/// be in scope (host, port, path, method) and resolve to validated IPs.
+fn run_search_guarded(
+    query: &str,
+    num_results: usize,
+    guard: &crate::netguard::NetGuard,
+) -> String {
+    match std::env::var("EXA_API_KEY") {
+        Ok(key) if !key.trim().is_empty() => {
+            run_search_api(query, num_results, key.trim(), Some(guard))
+        }
+        _ => run_search_anonymous(query, num_results, Some(guard)),
+    }
+}
+
+fn search_client(
+    url: &str,
+    guard: Option<&crate::netguard::NetGuard>,
+) -> Result<Client, String> {
+    match guard {
+        Some(guard) => guard
+            .client_for(url, "POST")
+            .map(|(client, _)| client)
+            .map_err(|err| format!("Blocked by engagement scope: {err}")),
+        None => Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|err| format!("Error building HTTP client: {err}")),
     }
 }
 
 /// Search through the paid Exa API, used when `EXA_API_KEY` is set.
-fn run_search_api(query: &str, num_results: usize, key: &str) -> String {
-    let client = match Client::builder().timeout(Duration::from_secs(30)).build() {
+fn run_search_api(
+    query: &str,
+    num_results: usize,
+    key: &str,
+    guard: Option<&crate::netguard::NetGuard>,
+) -> String {
+    let url = "https://api.exa.ai/search";
+    let client = match search_client(url, guard) {
         Ok(client) => client,
-        Err(err) => return format!("Error building HTTP client: {err}"),
+        Err(err) => return err,
     };
 
     let body = json!({
@@ -1304,7 +1385,7 @@ fn run_search_api(query: &str, num_results: usize, key: &str) -> String {
     });
 
     let response = match client
-        .post("https://api.exa.ai/search")
+        .post(url)
         .header("x-api-key", key)
         .header("content-type", "application/json")
         .json(&body)
@@ -1351,10 +1432,15 @@ fn run_search_api(query: &str, num_results: usize, key: &str) -> String {
 }
 
 /// Search through Exa's anonymous hosted MCP endpoint, used when no key is set.
-fn run_search_anonymous(query: &str, num_results: usize) -> String {
-    let client = match Client::builder().timeout(Duration::from_secs(30)).build() {
+fn run_search_anonymous(
+    query: &str,
+    num_results: usize,
+    guard: Option<&crate::netguard::NetGuard>,
+) -> String {
+    let url = "https://mcp.exa.ai/mcp";
+    let client = match search_client(url, guard) {
         Ok(client) => client,
-        Err(err) => return format!("Error building HTTP client: {err}"),
+        Err(err) => return err,
     };
 
     let body = json!({
@@ -1371,7 +1457,7 @@ fn run_search_anonymous(query: &str, num_results: usize) -> String {
     });
 
     let response = match client
-        .post("https://mcp.exa.ai/mcp")
+        .post(url)
         .header("accept", "application/json, text/event-stream")
         .header("content-type", "application/json")
         .json(&body)
@@ -2069,6 +2155,141 @@ mod tests {
         let text = format!("{}é tail", "a".repeat(MAX_OUTPUT - 1));
         assert!(truncate(text.clone()).contains("truncated"));
         assert!(page(&text, None, None).contains("line 1 is too long"));
+    }
+
+    #[test]
+    fn render_fetch_preserves_the_status_reason_phrase() {
+        assert_eq!(
+            render_fetch("http://example.test/x", 404, "", "missing"),
+            "HTTP 404 Not Found for http://example.test/x: missing"
+        );
+        assert_eq!(
+            render_fetch("http://example.test/x", 500, "text/plain", "oops"),
+            "HTTP 500 Internal Server Error for http://example.test/x: oops"
+        );
+        assert_eq!(
+            render_fetch("http://example.test/x", 200, "text/plain", "ok"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn guarded_web_tools_follow_the_trusted_engagement() {
+        let root = std::env::temp_dir().join(format!("dani-tools-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let state = root.join("state");
+        let cyber = project.join(".dani").join("cyber");
+        fs::create_dir_all(&cyber).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // No trusted engagement: closed, even with a project-local template.
+        fs::write(
+            cyber.join("engagement.toml"),
+            "mode = \"source\"\n",
+        )
+        .unwrap();
+        let guard = crate::netguard::NetGuard::for_cyber_in(&project, &state).unwrap();
+        let out = execute_guarded(
+            &ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() },
+            &project,
+            &cancel,
+            &guard,
+        );
+        assert!(out.contains("no engagement scope found"), "{out}");
+        let out = execute_guarded(
+            &ToolCall::SearchWeb { query: "x".into(), num_results: 1 },
+            &project,
+            &cancel,
+            &guard,
+        );
+        assert!(out.contains("no engagement scope found"), "{out}");
+
+        // Explicit import makes the template authoritative; source mode has
+        // no network scope at all.
+        crate::scope::import_engagement_in(&state, &project, None).unwrap();
+        let guard = crate::netguard::NetGuard::for_cyber_in(&project, &state).unwrap();
+        let out = execute_guarded(
+            &ToolCall::FetchWeb { url: "http://127.0.0.1:1/".into() },
+            &project,
+            &cancel,
+            &guard,
+        );
+        assert!(out.contains("source-audit mode has no network scope"), "{out}");
+        let out = execute_guarded(
+            &ToolCall::SearchWeb { query: "x".into(), num_results: 1 },
+            &project,
+            &cancel,
+            &guard,
+        );
+        assert!(out.contains("source-audit mode has no network scope"), "{out}");
+
+        // Targeted mode with a local target: the allowed page is fetched and
+        // other paths and the Exa search endpoints are blocked.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let body = "<html><body><h1>Scoped</h1></body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        });
+        fs::write(
+            cyber.join("engagement.toml"),
+            format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\nports = [{port}]\npaths = [\"/ok\"]\nmethods = [\"GET\"]\n"
+            ),
+        )
+        .unwrap();
+        crate::scope::import_engagement_in(&state, &project, None).unwrap();
+        let guard = crate::netguard::NetGuard::for_cyber_in(&project, &state).unwrap();
+        let out = execute_guarded(
+            &ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/ok") },
+            &project,
+            &cancel,
+            &guard,
+        );
+        assert!(out.contains("Scoped"), "{out}");
+        server.join().unwrap();
+        let out = execute_guarded(
+            &ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") },
+            &project,
+            &cancel,
+            &guard,
+        );
+        assert!(out.contains("Blocked by engagement scope") && out.contains("path"), "{out}");
+        let out = execute_guarded(
+            &ToolCall::SearchWeb { query: "x".into(), num_results: 1 },
+            &project,
+            &cancel,
+            &guard,
+        );
+        assert!(out.contains("Blocked by engagement scope"), "{out}");
+        assert!(out.contains("not in the engagement scope"), "{out}");
+
+        // Editing the project-local template after import does not widen the
+        // trusted engagement loaded for future chats.
+        fs::write(
+            cyber.join("engagement.toml"),
+            format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\", \"evil.test\"]\nports = [{port}, 1]\npaths = [\"/ok\", \"/admin\"]\nmethods = [\"GET\", \"POST\"]\n"
+            ),
+        )
+        .unwrap();
+        let fresh = crate::netguard::NetGuard::for_cyber_in(&project, &state).unwrap();
+        let out = execute_guarded(
+            &ToolCall::FetchWeb { url: format!("http://127.0.0.1:{port}/admin") },
+            &project,
+            &cancel,
+            &fresh,
+        );
+        assert!(out.contains("Blocked by engagement scope") && out.contains("path"), "{out}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

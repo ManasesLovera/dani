@@ -335,50 +335,158 @@ impl Mount {
     }
 
     fn new(source: &Path, target: &str, read_only: bool) -> Result<Mount, String> {
-        let source = fs::canonicalize(source)
-            .map_err(|err| format!("cannot mount {}: {err}", source.display()))?;
+        let (source, _) = checked_source(source)?;
         if !source.is_dir() {
             return Err(format!("cannot mount {}: not a directory", source.display()));
         }
-        let text = source
-            .to_str()
-            .ok_or_else(|| format!("cannot mount {}: path is not valid UTF-8", source.display()))?;
-        if text.contains(',') || text.contains('\n') || text.contains('\0') {
-            return Err(format!(
-                "cannot mount {text:?}: path contains a character the runtime's --mount \
-                 option cannot carry"
-            ));
-        }
         Ok(Mount { source, target: target.to_string(), read_only })
     }
+
+    fn file(source: &Path, target: &str) -> Result<Mount, String> {
+        let (source, _text) = checked_source(source)?;
+        if !source.is_file() {
+            return Err(format!("cannot mount {}: not a file", source.display()));
+        }
+        Ok(Mount { source, target: target.to_string(), read_only: true })
+    }
+}
+
+fn checked_source(source: &Path) -> Result<(PathBuf, String), String> {
+    let source = fs::canonicalize(source)
+        .map_err(|err| format!("cannot mount {}: {err}", source.display()))?;
+    let text = source
+        .to_str()
+        .ok_or_else(|| format!("cannot mount {}: path is not valid UTF-8", source.display()))?
+        .to_string();
+    if text.contains(',') || text.contains('\n') || text.contains('\0') {
+        return Err(format!(
+            "cannot mount {text:?}: path contains a character the runtime's --mount \
+             option cannot carry"
+        ));
+    }
+    Ok((source, text))
+}
+
+/// The default mounts with the default trusted state root.
+#[cfg(test)]
+pub fn default_mounts(cwd: &Path) -> Result<Vec<Mount>, String> {
+    default_mounts_with_state(cwd, &crate::scope::default_state_root())
 }
 
 /// The default mounts: the workspace read-write at `/workspace`, and
-/// `<cwd>/.dani/cyber` at `/engagement` (created when missing).
-pub fn default_mounts(cwd: &Path) -> Result<Vec<Mount>, String> {
-    let engagement = cwd.join(".dani").join("cyber");
-    fs::create_dir_all(&engagement).map_err(|err| {
-        format!("cannot create engagement directory {}: {err}", engagement.display())
+/// `<cwd>/.dani/cyber` at `/engagement` (created when missing) as writable
+/// working data for findings, coverage and evidence. The authoritative scope
+/// lives in the host cyber state directory and is never mounted; mounting a
+/// path that overlaps it is refused. Existing project-local import templates
+/// (`engagement.toml`) are mounted read-only over both views as extra
+/// protection, though they carry no authority until explicitly imported.
+pub fn default_mounts_with_state(cwd: &Path, state_root: &Path) -> Result<Vec<Mount>, String> {
+    let workspace = fs::canonicalize(cwd)
+        .map_err(|err| format!("cannot mount {}: {err}", cwd.display()))?;
+    if crate::scope::mount_overlaps_trusted_state(&workspace, state_root) {
+        return Err(format!(
+            "refusing to mount {} into the sandbox: it overlaps the trusted cyber state \
+             directory {}; choose a project folder outside the state directory",
+            workspace.display(),
+            state_root.display()
+        ));
+    }
+    let engagement_dir = workspace.join(".dani").join("cyber");
+    fs::create_dir_all(&engagement_dir).map_err(|err| {
+        format!("cannot create engagement directory {}: {err}", engagement_dir.display())
     })?;
-    let workspace = Mount::workspace(cwd, false)?;
-    let engagement = Mount::engagement(&engagement, false)?;
-    Ok(vec![workspace, engagement])
+    if crate::scope::mount_overlaps_trusted_state(&engagement_dir, state_root) {
+        return Err(format!(
+            "refusing to mount {} into the sandbox: it overlaps the trusted cyber state \
+             directory {}",
+            engagement_dir.display(),
+            state_root.display()
+        ));
+    }
+    let mut mounts = vec![
+        Mount::workspace(&workspace, false)?,
+        Mount::engagement(&engagement_dir, false)?,
+    ];
+    for (relative, source) in engagement_file_mounts(&engagement_dir)? {
+        let workspace_target = format!("{WORKSPACE_TARGET}/.dani/cyber/{relative}");
+        let engagement_target = format!("{ENGAGEMENT_TARGET}/{relative}");
+        mounts.push(Mount::file(&source, &workspace_target)?);
+        mounts.push(Mount::file(&source, &engagement_target)?);
+    }
+    Ok(mounts)
 }
 
-/// Network policy for a sandboxed command. T2 extends this with targeted
-/// egress controls; untargeted audits have no network at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Existing project-local engagement import templates under
+/// `<cwd>/.dani/cyber`: relative paths (`engagement.toml` or
+/// `<id>/engagement.toml`) and host paths, sorted.
+fn engagement_file_mounts(engagement_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let root = engagement_dir.join("engagement.toml");
+    if root.is_file() {
+        files.push(("engagement.toml".to_string(), root));
+    }
+    let entries = match fs::read_dir(engagement_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Err(format!(
+                "cannot list engagement directory {}: {err}",
+                engagement_dir.display()
+            ));
+        }
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let file = dir.join("engagement.toml");
+        if !file.is_file() {
+            continue;
+        }
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            return Err(format!(
+                "engagement directory {} is not valid UTF-8 and cannot be mounted read-only",
+                dir.display()
+            ));
+        };
+        if name.contains('/') || name.contains(',') || name.contains('\n') {
+            return Err(format!(
+                "engagement directory {name:?} contains a character that cannot be mounted \
+                 read-only"
+            ));
+        }
+        files.push((format!("{name}/engagement.toml"), file));
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Where a sandboxed container finds the egress gate directory and socket.
+pub const EGRESS_TARGET: &str = "/run/dani-egress";
+pub const EGRESS_SOCKET: &str = "/run/dani-egress/proxy.sock";
+/// Local proxy port inside the container's own loopback (linked to the
+/// mounted Unix socket with `socat`).
+pub const EGRESS_PORT: u16 = 3128;
+
+/// Network policy for a sandboxed command.
+///
+/// `None` is used for untargeted audits (source mode) and whenever no
+/// engagement scope exists: the container gets `--network=none` with no way
+/// out. `Egress` is used for targeted blackbox/greybox engagements: the
+/// container still has `--network=none`, so the only way out is a scope-
+/// enforcing proxy on the host, reached through a read-only bind-mounted Unix
+/// socket at `/run/dani-egress/proxy.sock`. Inside the container `socat`
+/// exposes that socket as the HTTP proxy on `127.0.0.1:3128` and the proxy
+/// environment variables point tools at it. Tools that ignore the proxy
+/// variables cannot connect anywhere (fail closed); the socket is served by
+/// `netguard::EgressGate`, which checks scope, DNS pinning and redirects.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum NetPolicy {
     #[default]
     None,
-}
-
-impl NetPolicy {
-    fn flag(self) -> &'static str {
-        match self {
-            NetPolicy::None => "--network=none",
-        }
-    }
+    Egress { gate_dir: PathBuf },
 }
 
 /// Resource limits applied to every sandboxed command.
@@ -528,7 +636,7 @@ impl Sandbox {
             TMPFS,
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            net_policy.flag(),
+            "--network=none",
         ] {
             argv.push(arg.to_string());
         }
@@ -542,6 +650,21 @@ impl Sandbox {
         ));
         for arg in ["--env", "HOME=/tmp", "--workdir", WORKSPACE_TARGET] {
             argv.push(arg.to_string());
+        }
+        if let NetPolicy::Egress { gate_dir } = &net_policy {
+            let proxy = format!("http://127.0.0.1:{EGRESS_PORT}");
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                argv.push("--env".to_string());
+                argv.push(format!("{key}={proxy}"));
+            }
+            let _ = gate_dir;
         }
         let mut targets: Vec<&str> = Vec::new();
         for mount in mounts {
@@ -574,10 +697,21 @@ impl Sandbox {
             argv.push("--mount".to_string());
             argv.push(option);
         }
+        if let NetPolicy::Egress { gate_dir } = &net_policy {
+            let source = validate_egress_gate_dir(gate_dir)?;
+            if targets.contains(&EGRESS_TARGET) {
+                return Err(format!("duplicate mount target {EGRESS_TARGET}"));
+            }
+            argv.push("--mount".to_string());
+            argv.push(format!("type=bind,source={source},target={EGRESS_TARGET},readonly"));
+        }
         argv.push(self.image.trim().to_string());
         argv.push("sh".to_string());
         argv.push("-c".to_string());
-        argv.push(command.to_string());
+        match &net_policy {
+            NetPolicy::None => argv.push(command.to_string()),
+            NetPolicy::Egress { .. } => argv.push(egress_command(command)),
+        }
         Ok(argv)
     }
 
@@ -588,6 +722,49 @@ impl Sandbox {
         let never = AtomicBool::new(false);
         let _ = process::output(&mut command, Duration::from_secs(10), &never);
     }
+}
+
+/// Validates the host directory that holds `proxy.sock` and returns its
+/// canonical path for the `--mount` option.
+fn validate_egress_gate_dir(gate_dir: &Path) -> Result<String, String> {
+    let canonical = fs::canonicalize(gate_dir).map_err(|err| {
+        format!("cannot mount egress gate directory {}: {err}", gate_dir.display())
+    })?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "cannot mount egress gate directory {}: not a directory",
+            gate_dir.display()
+        ));
+    }
+    let socket = canonical.join(crate::netguard::GATE_SOCKET_FILE);
+    if !socket.exists() {
+        return Err(format!("egress gate socket {} is missing", socket.display()));
+    }
+    let text = canonical.to_str().ok_or_else(|| {
+        format!("cannot mount {}: path is not valid UTF-8", canonical.display())
+    })?;
+    if text.contains(',') || text.contains('\n') || text.contains('\0') {
+        return Err(format!(
+            "cannot mount {text:?}: path contains a character the runtime's --mount option \
+             cannot carry"
+        ));
+    }
+    Ok(text.to_string())
+}
+
+/// The in-container entry command for targeted egress: start the `socat`
+/// loopback-to-Unix-socket bridge, then run the user command. If `socat` or
+/// the socket is missing, tools cannot use the proxy and fail closed.
+fn egress_command(command: &str) -> String {
+    format!(
+        "socat TCP-LISTEN:{EGRESS_PORT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:{EGRESS_SOCKET} \
+         >/dev/null 2>&1 & sleep 0.1; exec sh -c {}",
+        shell_quote(command)
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Runs as the calling user inside rootless Podman via `--userns=keep-id`
@@ -853,6 +1030,183 @@ mod tests {
         assert!(argv.contains(&"--read-only".to_string()));
         let image = argv.iter().position(|arg| arg == "my/image:1").expect("image");
         assert_eq!(&argv[image + 1..], strs(&["sh", "-c", "id"]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mounts_never_expose_the_trusted_state_directory() {
+        let root = temp_dir("state-overlap");
+        let state = root.join("state");
+        let project = root.join("project");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&project).unwrap();
+
+        // A project inside the state directory is refused.
+        let inside = state.join("engagements").join("proj");
+        fs::create_dir_all(&inside).unwrap();
+        let err = default_mounts_with_state(&inside, &state).unwrap_err();
+        assert!(err.contains("overlaps the trusted cyber state directory"), "{err}");
+
+        // A project that contains the state directory would expose it through
+        // the workspace mount, so it is refused too.
+        let err = default_mounts_with_state(&root, &state).unwrap_err();
+        assert!(err.contains("overlaps the trusted cyber state directory"), "{err}");
+
+        // Sibling project and state root work.
+        let mounts = default_mounts_with_state(&project, &state).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert!(!mounts.iter().any(|mount| mount.source.starts_with(&state)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_scope_files_are_mounted_read_only_in_both_views() {
+        let root = temp_dir("scope-file-mounts");
+        let project = root.join("project");
+        let cyber = project.join(".dani").join("cyber");
+        fs::create_dir_all(cyber.join("acme")).unwrap();
+        fs::write(cyber.join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("acme").join("engagement.toml"), "mode = \"source\"\n").unwrap();
+        fs::write(cyber.join("acme").join("notes.md"), "notes").unwrap();
+
+        let mounts = default_mounts(&project).unwrap();
+        let root_file = fs::canonicalize(cyber.join("engagement.toml")).unwrap();
+        let acme_file = fs::canonicalize(cyber.join("acme").join("engagement.toml")).unwrap();
+        for (source, target) in [
+            (&root_file, "/workspace/.dani/cyber/engagement.toml"),
+            (&root_file, "/engagement/engagement.toml"),
+            (&acme_file, "/workspace/.dani/cyber/acme/engagement.toml"),
+            (&acme_file, "/engagement/acme/engagement.toml"),
+        ] {
+            let mount = mounts
+                .iter()
+                .find(|mount| mount.target == target)
+                .unwrap_or_else(|| panic!("missing mount {target}: {mounts:?}"));
+            assert_eq!(&mount.source, source, "{target}");
+            assert!(mount.read_only, "{target} must be read-only");
+        }
+        // The directory mounts themselves remain writable for findings and
+        // evidence, and unrelated files are not mounted read-only.
+        assert_eq!(mounts.iter().filter(|m| m.target == WORKSPACE_TARGET).count(), 1);
+        assert!(!mounts.iter().any(|m| m.target.ends_with("notes.md")));
+        assert!(!mounts.iter().find(|m| m.target == ENGAGEMENT_TARGET).unwrap().read_only);
+
+        // With no engagement files there are no extra mounts.
+        let plain = root.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(default_mounts(&plain).unwrap().len(), 2);
+
+        // The argv carries the read-only mounts in both views as well.
+        let sandbox = Sandbox::new(runtime(RuntimeKind::Podman, "/usr/bin/podman"), DEFAULT_IMAGE);
+        let argv = sandbox
+            .argv("true", &mounts, NetPolicy::None, &Limits::default(), "scope-mounts")
+            .unwrap();
+        for target in [
+            "/workspace/.dani/cyber/engagement.toml",
+            "/engagement/engagement.toml",
+            "/workspace/.dani/cyber/acme/engagement.toml",
+            "/engagement/acme/engagement.toml",
+        ] {
+            assert!(
+                argv.iter()
+                    .any(|arg| arg.starts_with("type=bind,source=")
+                        && arg.ends_with(&format!(",target={target},readonly"))),
+                "argv lacks read-only {target}: {argv:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn egress_policy_mounts_the_gate_and_points_proxy_env_at_it() {
+        let root = temp_dir("argv-egress");
+        let workspace = root.join("project");
+        let gate_dir = root.join("gate");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&gate_dir).unwrap();
+        fs::write(gate_dir.join(crate::netguard::GATE_SOCKET_FILE), "").unwrap();
+        let mounts = vec![Mount::workspace(&workspace, false).unwrap()];
+        let sandbox = Sandbox::new(runtime(RuntimeKind::Podman, "/usr/bin/podman"), DEFAULT_IMAGE);
+        let argv = sandbox
+            .argv(
+                "echo it's",
+                &mounts,
+                NetPolicy::Egress { gate_dir: gate_dir.clone() },
+                &Limits::default(),
+                "dani-egress",
+            )
+            .unwrap();
+
+        // Egress keeps --network=none; the mounted gate is the only way out.
+        assert!(argv.contains(&"--network=none".to_string()), "{argv:?}");
+        assert!(!argv.iter().any(|arg| arg.starts_with("--network=") && arg != "--network=none"));
+        let canonical = fs::canonicalize(&gate_dir).unwrap();
+        assert!(
+            argv.contains(&format!(
+                "type=bind,source={},target={EGRESS_TARGET},readonly",
+                canonical.display()
+            )),
+            "{argv:?}"
+        );
+        let proxy = format!("http://127.0.0.1:{EGRESS_PORT}");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert!(
+                argv.contains(&format!("{key}={proxy}")),
+                "argv lacks {key}: {argv:?}"
+            );
+        }
+        let image = argv.iter().position(|arg| arg == DEFAULT_IMAGE).expect("image");
+        let tail = &argv[image + 1..];
+        assert_eq!(&tail[..2], ["sh", "-c"]);
+        let wrapper = &tail[2];
+        assert!(wrapper.contains("socat TCP-LISTEN:3128"), "{wrapper}");
+        assert!(wrapper.contains("UNIX-CONNECT:/run/dani-egress/proxy.sock"), "{wrapper}");
+        assert!(wrapper.ends_with("exec sh -c 'echo it'\\''s'"), "{wrapper}");
+
+        // Docker gets the same policy.
+        let docker = Sandbox::new(runtime(RuntimeKind::Docker, "/usr/bin/docker"), "my/image:1");
+        let argv = docker
+            .argv(
+                "id",
+                &mounts,
+                NetPolicy::Egress { gate_dir: gate_dir.clone() },
+                &Limits::default(),
+                "dani-docker-egress",
+            )
+            .unwrap();
+        assert!(argv.contains(&"--network=none".to_string()));
+        assert!(argv.iter().any(|arg| arg == &format!("HTTP_PROXY=http://127.0.0.1:{EGRESS_PORT}")));
+
+        // A missing socket fails closed instead of running without a gate.
+        let empty_gate = root.join("empty-gate");
+        fs::create_dir_all(&empty_gate).unwrap();
+        let err = sandbox
+            .argv(
+                "id",
+                &mounts,
+                NetPolicy::Egress { gate_dir: empty_gate },
+                &Limits::default(),
+                "n",
+            )
+            .unwrap_err();
+        assert!(err.contains("egress gate socket") && err.contains("missing"), "{err}");
+        let err = sandbox
+            .argv(
+                "id",
+                &mounts,
+                NetPolicy::Egress { gate_dir: root.join("missing-gate") },
+                &Limits::default(),
+                "n",
+            )
+            .unwrap_err();
+        assert!(err.contains("cannot mount egress gate directory"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 
