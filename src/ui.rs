@@ -2805,6 +2805,39 @@ mod layout_tests {
     }
 
     #[test]
+    fn copying_the_whole_wrapped_header_has_no_blank_lines() {
+        let long_path = "/home/mlovera/dev/worktrees/dani/a-long-header-path-that-wraps";
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.model = catalog::default_model(provider).id;
+            app.path = long_path.into();
+            let rows = screen(&mut app);
+            let (x, y) = find(&rows, "dani v");
+            let (_, path_y) = find(&rows, "/home/mlovera");
+            let blank = rows[path_y as usize..]
+                .iter()
+                .position(|row| row.trim().is_empty())
+                .expect("blank line after the header");
+            let last = path_y + blank as u16 - 1;
+            let text = drag(&mut app, (x, y), (39, last)).unwrap();
+            let expected = format!(
+                "dani v{}\n{} · {}\n{long_path}",
+                env!("CARGO_PKG_VERSION"),
+                model_short(&app),
+                provider.label(),
+            );
+            assert_eq!(text, expected, "{provider:?}: {rows:#?}");
+
+            // Real blank lines below the header stay in copied text.
+            let rows = screen(&mut app);
+            let (_, hi_y) = find(&rows, "hi");
+            let text = drag(&mut app, (x, y), (39, hi_y)).unwrap();
+            assert!(text.starts_with(&format!("{expected}\n\n")), "{provider:?}: {text:?}");
+            assert!(text.ends_with("\n\nhi"), "{provider:?}: {text:?}");
+        }
+    }
+
+    #[test]
     fn selecting_a_header_line_skips_the_logo() {
         for provider in ProviderId::ALL {
             let mut app = chat(provider, "hi");
