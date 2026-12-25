@@ -50,6 +50,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.screen_area = frame.area();
     app.overlay.set(Rect::default());
     app.mic_area = Rect::default();
+    app.jump_area.set(Rect::default());
     if let Some(settings) = &app.settings {
         settings.save_area.set(Rect::default());
     }
@@ -1237,10 +1238,12 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
     draw_jump_to_bottom(frame, app, area, theme);
 }
 
-const JUMP_TO_BOTTOM: &str = " Jump to bottom (ctrl+enter) ↓ ";
+const JUMP_TO_BOTTOM: &str = " Jump to bottom (alt+g) ↓ ";
 
-/// A Claude Code style pill over the bottom of the transcript while scrolled up.
+/// A clickable Claude Code style pill over the bottom of the transcript while
+/// scrolled up. `alt+g` and clicking it jump to the bottom.
 fn draw_jump_to_bottom(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
+    app.jump_area.set(Rect::default());
     if app.scroll == 0 || area.height == 0 {
         return;
     }
@@ -1250,7 +1253,11 @@ fn draw_jump_to_bottom(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
     }
     let x = area.x + (area.width - width) / 2;
     let pill = Rect::new(x, area.bottom() - 1, width, 1);
-    let style = Style::default().fg(theme.muted).bg(theme.panel);
+    app.jump_area.set(pill);
+    let style = Style::default()
+        .fg(theme.highlight_fg())
+        .bg(theme.accent)
+        .add_modifier(Modifier::BOLD);
     frame.render_widget(Clear, pill);
     frame.render_widget(Paragraph::new(Span::styled(JUMP_TO_BOTTOM, style)), pill);
 }
@@ -3604,15 +3611,19 @@ mod layout_tests {
                 !rows.iter().any(|row| row.contains("Jump to bottom")),
                 "{provider:?}: {rows:#?}"
             );
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
 
             app.scroll = 10;
             let rows = screen(&mut app);
             let pill = rows
                 .iter()
-                .position(|row| row.contains("Jump to bottom (ctrl+enter) ↓"))
+                .position(|row| row.contains("Jump to bottom (alt+g) ↓"))
                 .unwrap_or_else(|| panic!("{provider:?}: {rows:#?}"));
             // Near the bottom of the transcript, not over the input or footer.
             assert!(pill >= 10 && pill < 20, "{provider:?}: {pill}\n{rows:#?}");
+            let area = app.jump_area.get();
+            assert_eq!(area.y as usize, pill, "{provider:?}");
+            assert!(area.width > 0 && area.height == 1, "{provider:?}: {area:?}");
 
             app.scroll = 0;
             let rows = screen(&mut app);
@@ -3620,6 +3631,123 @@ mod layout_tests {
                 !rows.iter().any(|row| row.contains("Jump to bottom")),
                 "{provider:?}: {rows:#?}"
             );
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_the_jump_to_bottom_pill_jumps_and_clears_selection() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            for streaming in [false, true] {
+                let mut app = chat(provider, &text.join("\n"));
+                app.input = "draft".into();
+                app.scroll = 10;
+                app.streaming = streaming;
+                let rows = screen(&mut app);
+                let pill = app.jump_area.get();
+                assert!(!pill.is_empty(), "{provider:?}: {rows:#?}");
+
+                // Clicking transcript text starts a selection as before.
+                let (x, y) = find(&rows, "item");
+                assert!(!pill.contains((x, y).into()), "{provider:?}");
+                mouse(&mut app, MouseKind::Down, x, y);
+                assert!(app.selection.is_some(), "{provider:?}");
+                assert_eq!(app.scroll, 10, "{provider:?}");
+
+                // Clicking the pill jumps, clears that selection and starts
+                // no new one.
+                let (px, py) = (pill.x + 1, pill.y);
+                mouse(&mut app, MouseKind::Down, px, py);
+                assert_eq!(app.scroll, 0, "{provider:?} streaming={streaming}");
+                assert!(app.selection.is_none(), "{provider:?} streaming={streaming}");
+                assert_eq!(app.input, "draft", "{provider:?}");
+                assert_eq!(app.streaming, streaming, "{provider:?}");
+                assert!(app.queue.is_empty(), "{provider:?}");
+                mouse(&mut app, MouseKind::Up, px, py);
+                assert!(app.selection.is_none(), "{provider:?}");
+
+                let rows = screen(&mut app);
+                assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+                assert!(
+                    !rows.iter().any(|row| row.contains("Jump to bottom")),
+                    "{provider:?}: {rows:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_the_pill_under_an_overlay_does_not_jump() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            screen(&mut app);
+            app.settings = Some(Settings::new(None, None));
+            slash_screen(&mut app, 40, 20);
+            let pill = app.jump_area.get();
+            let overlay = app.overlay.get();
+            let (px, py) = (pill.x + pill.width / 2, pill.y);
+            assert!(!pill.is_empty(), "{provider:?}");
+            assert!(
+                overlay.contains((px, py).into()),
+                "{provider:?}: overlay {overlay:?} pill {pill:?}"
+            );
+
+            mouse(&mut app, MouseKind::Down, px, py);
+            assert_eq!(app.scroll, 10, "{provider:?}");
+            assert!(app.settings.is_some(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn jump_area_is_cleared_when_the_pill_is_not_drawn() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            screen(&mut app);
+            assert!(!app.jump_area.get().is_empty(), "{provider:?}");
+
+            // Back at the bottom the pill is gone.
+            app.scroll = 0;
+            screen(&mut app);
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+
+            // Too narrow for the label.
+            app.scroll = 10;
+            let mut terminal = Terminal::new(TestBackend::new(20, 20)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert!(app.scroll > 0, "{provider:?}");
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+
+            // Short transcripts clamp scroll to zero and hide the pill too.
+            let mut app = chat(provider, "hi");
+            app.scroll = 10;
+            screen(&mut app);
+            assert_eq!(app.scroll, 0, "{provider:?}");
+            assert_eq!(app.jump_area.get(), Rect::default(), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn jump_to_bottom_pill_looks_like_a_button() {
+        let text: Vec<String> = (0..60).map(|n| format!("- item{n:02}")).collect();
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, &text.join("\n"));
+            app.scroll = 10;
+            let theme = theme::active(provider, app.active_theme_choice());
+            let (_, buffer) = slash_screen(&mut app, 40, 20);
+            let pill = app.jump_area.get();
+            assert!(!pill.is_empty(), "{provider:?}");
+            let cell = &buffer[(pill.x + 1, pill.y)];
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (theme.highlight_fg(), theme.accent),
+                "{provider:?}"
+            );
+            assert!(cell.modifier.contains(Modifier::BOLD), "{provider:?}");
         }
     }
 

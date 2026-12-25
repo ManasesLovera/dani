@@ -69,7 +69,8 @@ Do not reformat unrelated files; keep diffs minimal.
 - **Keybindings** are handled in `App::handle_key` (`src/app.rs`) and in the
   per-popup handlers (`handle_slash_key`, `handle_picker_key`, ...). Raw bytes
   are parsed into `KeyEvent`s in `src/input.rs`. Ctrl+Enter only arrives
-  distinctly because `main.rs` enables the kitty keyboard protocol.
+  distinctly because `main.rs` enables the kitty keyboard protocol; Alt+G
+  (ESC + `g`) and clicking the Jump to bottom pill need no extended keys.
 - **Tests**: `cargo test`. Add tests in the `#[cfg(test)]` module next to the
   code you change. `cargo build` must stay clean.
 - Prefer minimal, idiomatic changes; match the style of the surrounding code.
