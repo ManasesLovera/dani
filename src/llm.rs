@@ -188,6 +188,7 @@ impl AgyProcess {
     ) -> Result<Self, LlmError> {
         let mut command = Command::new(program);
         command.current_dir(&request.cwd);
+        crate::herdr::detach(&mut command);
         for dir in extra_dirs {
             command.arg("--add-dir").arg(dir);
         }
@@ -1371,6 +1372,7 @@ fn claude(
     let system_prompt = SystemPromptFile::write(&request.system)?;
     let mut command = Command::new("claude");
     command.current_dir(&request.cwd);
+    crate::herdr::detach(&mut command);
 
     let (prompt, new_turns): (String, &[ChatTurn]) = match &request.claude {
         Some(session) => {
@@ -1672,6 +1674,7 @@ fn antigravity_oneshot(
 ) -> Result<(), LlmError> {
     let mut command = Command::new("agy");
     command.current_dir(&request.cwd);
+    crate::herdr::detach(&mut command);
     for dir in extra_dirs {
         command.arg("--add-dir").arg(dir);
     }

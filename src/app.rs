@@ -16,6 +16,7 @@ use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::compact::CompactPopup;
 use crate::config::{self, Config};
 use crate::conversation::Conversation;
+use crate::herdr;
 use crate::images::{self, ClipboardContent, ImageAttachment};
 use crate::input::{InputEvent, MouseInput, MouseKind};
 use crate::input_box::Input;
@@ -596,6 +597,8 @@ pub struct App {
     pub last_models: [&'static str; 3],
     /// Agents and what they work on.
     pub board: Board,
+    /// Reports dani's state to Herdr when it runs inside Herdr.
+    pub herdr: herdr::Reporter,
     /// The panel that shows them.
     pub sidebar: Sidebar,
     /// The task whose tool approval or question is on screen.
@@ -756,6 +759,7 @@ impl App {
                 board
             },
             sidebar: Sidebar::default(),
+            herdr: herdr::Reporter::default(),
             agent_prompt: None,
             runner: None,
             runner_enabled: false,
@@ -843,6 +847,29 @@ impl App {
     /// The main chat is still busy while the runner works out its board call.
     pub fn awaiting(&self) -> bool {
         self.chat.awaiting() || self.remote_pending.is_some()
+    }
+
+    /// What Herdr should show for dani right now.
+    pub fn herdr_status(&self) -> herdr::Status {
+        if self.chat.question.is_some() || self.board.tasks.iter().any(|task| task.needs_answer())
+        {
+            return (herdr::State::Blocked, Some("Waiting for your answer"));
+        }
+        if self.chat.pending_tool.is_some()
+            || self.board.tasks.iter().any(|task| task.needs_approval())
+        {
+            return (herdr::State::Blocked, Some("Waiting for tool approval"));
+        }
+        if self.awaiting() || !self.queue.is_empty() || self.board.working() {
+            return (herdr::State::Working, None);
+        }
+        (herdr::State::Idle, None)
+    }
+
+    /// Reports dani's current state to Herdr, if it runs inside a Herdr pane.
+    pub fn report_herdr(&mut self) {
+        let status = self.herdr_status();
+        self.herdr.report(status);
     }
 
     fn poll_runner(&mut self) {
@@ -4628,4 +4655,132 @@ mod settings_tests {
         assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::OpenRouter);
     }
 
+}
+
+#[cfg(test)]
+mod herdr_tests {
+    use super::*;
+    use crate::herdr::State as HerdrState;
+    use crate::tools::TaskSpec;
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        app.mode_index = [0; 3];
+        app.messages.clear();
+        app.cwd = std::env::temp_dir();
+        app.board = Board::new(crate::agents::load(&app.cwd, ProviderId::Claude).0, app.cwd.clone());
+        app.board.ready = |_| true;
+        app
+    }
+
+    fn create(app: &mut App, tasks: &[(&str, &[&str], Option<&str>)]) {
+        let tasks = tasks
+            .iter()
+            .map(|(title, steps, after)| TaskSpec {
+                title: title.to_string(),
+                prompt: format!("do {title}"),
+                steps: steps.iter().map(|step| step.to_string()).collect(),
+                after: after.map(str::to_string),
+            })
+            .collect();
+        let result = app.board.handle(&tools::ToolCall::CreateTasks { tasks }, &app.chat);
+        assert!(result.starts_with("Started"), "{result}");
+    }
+
+    fn question() -> question::Prompt {
+        question::Prompt::new(vec![question::Question {
+            header: "Q".into(),
+            text: "Which?".into(),
+            multi: false,
+            options: vec![question::Choice {
+                label: "A".into(),
+                description: String::new(),
+            }],
+        }])
+    }
+
+    #[test]
+    fn idle_when_nothing_is_happening() {
+        let mut app = app();
+        assert_eq!(app.herdr_status(), (HerdrState::Idle, None));
+        // Reporting outside Herdr is a no-op.
+        app.report_herdr();
+    }
+
+    #[test]
+    fn working_while_streaming_running_a_tool_or_queued() {
+        let mut app = app();
+        app.chat.streaming = true;
+        assert_eq!(app.herdr_status(), (HerdrState::Working, None));
+        app.chat.streaming = false;
+
+        app.chat.running_tool = Some(tools::ToolCall::Bash { command: "true".into() });
+        assert_eq!(app.herdr_status(), (HerdrState::Working, None));
+        app.chat.running_tool = None;
+
+        app.queue.push_back(QueuedPrompt {
+            text: "next".into(),
+            images: Vec::new(),
+            at: String::new(),
+        });
+        assert_eq!(app.herdr_status(), (HerdrState::Working, None));
+        app.queue.clear();
+
+        assert_eq!(app.herdr_status(), (HerdrState::Idle, None));
+    }
+
+    #[test]
+    fn blocked_when_waiting_for_an_answer_or_approval() {
+        let mut app = app();
+        app.chat.pending_tool = Some(tools::ToolCall::Bash { command: "echo hi".into() });
+        assert_eq!(
+            app.herdr_status(),
+            (HerdrState::Blocked, Some("Waiting for tool approval"))
+        );
+        app.chat.question = Some(question());
+        assert_eq!(
+            app.herdr_status(),
+            (HerdrState::Blocked, Some("Waiting for your answer"))
+        );
+        app.chat.pending_tool = None;
+        app.chat.question = None;
+        assert_eq!(app.herdr_status(), (HerdrState::Idle, None));
+    }
+
+    #[test]
+    fn background_tasks_drive_the_reported_state() {
+        let mut app = app();
+        create(&mut app, &[("one", &["general"], None)]);
+        // A queued task with nothing to wait for is work in progress.
+        assert_eq!(app.herdr_status(), (HerdrState::Working, None));
+
+        app.board.tasks[0].state = crate::tasks::State::Stopped;
+        assert_eq!(app.herdr_status(), (HerdrState::Idle, None));
+
+        app.board.tasks[0].state = crate::tasks::State::Running;
+        assert_eq!(app.herdr_status(), (HerdrState::Working, None));
+
+        let mut chat = Conversation::new(app.provider, app.model, "medium");
+        chat.question = Some(question());
+        app.board.tasks[0].steps[0].chat = Some(chat);
+        assert_eq!(
+            app.herdr_status(),
+            (HerdrState::Blocked, Some("Waiting for your answer"))
+        );
+
+        let mut chat = Conversation::new(app.provider, app.model, "medium");
+        chat.pending_tool = Some(tools::ToolCall::Bash { command: "echo hi".into() });
+        app.board.tasks[0].steps[0].chat = Some(chat);
+        assert_eq!(
+            app.herdr_status(),
+            (HerdrState::Blocked, Some("Waiting for tool approval"))
+        );
+
+        app.board.tasks[0].steps[0].chat = None;
+        assert_eq!(app.herdr_status(), (HerdrState::Working, None));
+        app.board.tasks[0].state = crate::tasks::State::NeedsYou;
+        assert_eq!(app.herdr_status(), (HerdrState::Idle, None));
+    }
 }

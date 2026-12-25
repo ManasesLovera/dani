@@ -48,6 +48,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/session_picker.rs` | the current session and the `/sessions` popup |
 | `src/viewer.rs` | the `dani sessions` screen |
 | `src/process.rs` | child processes that stop with their parent |
+| `src/herdr.rs` | Herdr pane state reporting when dani runs inside Herdr |
 | `src/ui.rs` | shared chat layout, `draw_transcript`, pickers, command palette |
 | `src/claude_view.rs` | Claude Code-style transcript, spinner and approval sheet |
 | `src/llm.rs` | streaming clients for OpenCode Go, Claude and Antigravity |
