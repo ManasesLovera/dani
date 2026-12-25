@@ -323,7 +323,19 @@ pub fn transcript_text(
             rows.push(Row::read(&buf, area, y).transcript(skip));
         }
     }
-    let wide: Vec<String> = wide.iter().map(Line::to_string).collect();
+    let wide: Vec<String> = wide
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let text = line.to_string();
+            match header_width {
+                // The wrapped rows start after the logo, so the unwrapped
+                // comparison must drop it too.
+                Some(width) if (1..=3).contains(&index) => text.chars().skip(width as usize).collect(),
+                _ => text,
+            }
+        })
+        .collect();
     join(&rows, 0, &wide, first, last)
 }
 

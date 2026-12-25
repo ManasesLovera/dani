@@ -2776,6 +2776,35 @@ mod layout_tests {
     }
 
     #[test]
+    fn copying_wrapped_header_lines_joins_them_without_breaks() {
+        let long_path = "/home/mlovera/dev/worktrees/dani/a-long-header-path-that-wraps";
+        let long_model = "a-very-long-model-name-for-wrapping-test";
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.model = long_model.into();
+            app.path = long_path.into();
+            let rows = screen(&mut app);
+            let (mx, my) = find(&rows, long_model);
+            let (_, py) = find(&rows, "/home/mlovera");
+            assert!(py > my, "{provider:?}: path should follow the model line: {rows:#?}");
+
+            let expected_model = format!("{long_model} · {}", provider.label());
+            let model = drag(&mut app, (mx, my), (39, py - 1)).unwrap();
+            assert_eq!(model, expected_model, "{provider:?}: {model:?}");
+
+            let rows = screen(&mut app);
+            let (px, py) = find(&rows, "/home/mlovera");
+            let blank = rows[py as usize..]
+                .iter()
+                .position(|row| row.trim().is_empty())
+                .expect("blank line after the header");
+            let last = py + blank as u16 - 1;
+            let path = drag(&mut app, (px, py), (39, last)).unwrap();
+            assert_eq!(path, long_path, "{provider:?}: {path:?}");
+        }
+    }
+
+    #[test]
     fn selecting_a_header_line_skips_the_logo() {
         for provider in ProviderId::ALL {
             let mut app = chat(provider, "hi");
