@@ -777,8 +777,16 @@ impl Board {
                 let stopped = step.chat.as_mut().is_some_and(|chat| chat.interrupt_work());
                 if stopped || retrying {
                     step.retries = 0;
+                    // Anything already queued for the turn came first, so it
+                    // goes out with the interrupting message, in order.
+                    step.inbox.push(text);
+                    let text = std::mem::take(&mut step.inbox).join("\n\n");
                     if let Some(chat) = step.chat.as_mut() {
-                        chat.send_prompt(text, Vec::new(), timestamp());
+                        if retrying && !stopped {
+                            chat.continue_prompt(text);
+                        } else {
+                            chat.send_prompt(text, Vec::new(), timestamp());
+                        }
                     }
                     return Ok(format!(
                         "Interrupted {} on task {id}; it gets the message now.",
@@ -3933,6 +3941,172 @@ pub mod tests {
             run_until(&mut app, settled);
             assert_eq!(app.board.tasks[0].state, State::Done, "{provider:?}");
             assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("on it now"), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn interrupt_keeps_queued_messages_in_order_before_the_new_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for provider in ProviderId::ALL {
+            let requests: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
+            let (mut app, _) = app(|_, _| Ok("noted".to_string()));
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            let log = requests.clone();
+            app.backend = Arc::new(move |request: ChatRequest, tx, cancel: Arc<AtomicBool>| {
+                if request.tools.is_none() {
+                    let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+                    let _ = tx.send(LlmEvent::Done);
+                    return;
+                }
+                let asked = request
+                    .messages
+                    .last()
+                    .is_some_and(|turn| turn.text.contains("newer instructions"));
+                log.lock().unwrap().push(request);
+                if asked {
+                    let _ = tx.send(LlmEvent::Delta("all done".to_string()));
+                    let _ = tx.send(LlmEvent::Done);
+                    return;
+                }
+                let _ = tx.send(LlmEvent::Delta("half way".to_string()));
+                for _ in 0..5000 {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let _ = tx.send(LlmEvent::Done);
+            });
+            create(&mut app, &[("one", &["general"], None)]);
+            run_until(&mut app, |app| {
+                app.board.tasks[0].steps[0].chat.as_ref().is_some_and(|chat| {
+                    chat.streaming
+                        && chat.messages.last().is_some_and(|message| message.text.contains("half way"))
+                })
+            });
+            let queued = app.board.deliver(1, None, "older instructions", false).unwrap();
+            assert!(queued.contains("when its current turn ends"), "{provider:?}: {queued}");
+            assert_eq!(app.board.tasks[0].steps[0].inbox.len(), 1, "{provider:?}");
+
+            let result = app.board.handle(
+                &ToolCall::MessageAgent {
+                    task: 1,
+                    agent: None,
+                    message: "newer instructions".into(),
+                    interrupt: true,
+                },
+                &app.chat,
+            );
+            assert!(result.contains("Interrupted general on task 1"), "{provider:?}: {result}");
+            assert!(app.board.tasks[0].steps[0].inbox.is_empty(), "{provider:?}");
+
+            let mut next = None;
+            for _ in 0..200 {
+                if let Some(found) = next_agent_request(&requests, "newer instructions") {
+                    next = Some(found);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let next = next.unwrap_or_else(|| panic!("{provider:?}: no request after the interrupt"));
+            assert!(calls_have_results(&next.messages), "{provider:?}: {:#?}", next.messages);
+            let last = next.messages.last().expect("last turn");
+            assert_eq!(last.role, crate::llm::TurnRole::User, "{provider:?}");
+            assert_eq!(
+                last.text,
+                "Message about this task:\nolder instructions\n\nMessage about this task:\nnewer instructions",
+                "{provider:?}"
+            );
+
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{provider:?}");
+            assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("all done"), "{provider:?}");
+            // The older message went with the interrupting one, not as a
+            // later turn that would override it.
+            let sent_by_agent = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.tools.is_some())
+                .count();
+            assert_eq!(sent_by_agent, 2, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn interrupt_during_retry_backoff_does_not_make_two_user_turns() {
+        for provider in ProviderId::ALL {
+            let requests: Arc<Mutex<Vec<ChatRequest>>> = Default::default();
+            let (mut app, _) = app(|_, _| Ok("noted".to_string()));
+            app.provider = provider;
+            app.model = catalog::default_model(provider).id;
+            let log = requests.clone();
+            app.backend = Arc::new(move |request: ChatRequest, tx, _| {
+                if request.tools.is_none() {
+                    let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+                    let _ = tx.send(LlmEvent::Done);
+                    return;
+                }
+                let last = request.messages.last().map(|turn| turn.text.clone()).unwrap_or_default();
+                log.lock().unwrap().push(request);
+                if last.contains("new instructions") {
+                    let _ = tx.send(LlmEvent::Delta("followed".to_string()));
+                } else {
+                    let _ = tx.send(LlmEvent::Error("429 Too Many Requests".to_string()));
+                }
+                let _ = tx.send(LlmEvent::Done);
+            });
+            create(&mut app, &[("one", &["general"], None)]);
+            run_until(&mut app, |app| app.board.tasks[0].steps[0].retry_at.is_some());
+
+            let result = app.board.handle(
+                &ToolCall::MessageAgent {
+                    task: 1,
+                    agent: None,
+                    message: "new instructions".into(),
+                    interrupt: true,
+                },
+                &app.chat,
+            );
+            assert!(result.contains("Interrupted general on task 1"), "{provider:?}: {result}");
+            let task = &app.board.tasks[0];
+            assert_eq!((task.state, task.current), (State::Running, 0), "{provider:?}");
+            assert!(task.steps[0].retry_at.is_none() && task.steps[0].retries == 0, "{provider:?}");
+            let chat = task.steps[0].chat.as_ref().unwrap();
+            assert!(chat.failure.is_none(), "{provider:?}");
+
+            let mut next = None;
+            for _ in 0..200 {
+                if let Some(found) = next_agent_request(&requests, "new instructions") {
+                    next = Some(found);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let next = next.unwrap_or_else(|| panic!("{provider:?}: no request after the interrupt"));
+            assert_eq!(next.messages.len(), 1, "{provider:?}: {:#?}", next.messages);
+            assert_eq!(next.messages[0].role, crate::llm::TurnRole::User, "{provider:?}");
+            assert_eq!(
+                next.messages[0].text,
+                "Task: one\n\ndo one\n\nMessage about this task:\nnew instructions",
+                "{provider:?}"
+            );
+            let consecutive_users = next
+                .messages
+                .windows(2)
+                .filter(|pair| {
+                    pair[0].role == crate::llm::TurnRole::User
+                        && pair[0].tool_call_id.is_none()
+                        && pair[1].role == crate::llm::TurnRole::User
+                        && pair[1].tool_call_id.is_none()
+                })
+                .count();
+            assert_eq!(consecutive_users, 0, "{provider:?}: {:#?}", next.messages);
+
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{provider:?}");
+            assert_eq!(app.board.tasks[0].steps[0].report.as_deref(), Some("followed"), "{provider:?}");
         }
     }
 

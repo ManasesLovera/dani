@@ -252,6 +252,21 @@ impl Conversation {
         self.begin_turn();
     }
 
+    /// Adds `text` to the last user turn and asks the model again, so a
+    /// retried or interrupted prompt does not send two user turns in a row.
+    /// Falls back to a new user message when the history does not end on one.
+    pub fn continue_prompt(&mut self, text: String) {
+        if let Some(message) = self.messages.last_mut()
+            && message.role == Role::User
+        {
+            message.text.push_str("\n\n");
+            message.text.push_str(&text);
+            self.begin_turn();
+            return;
+        }
+        self.send_prompt(text, Vec::new(), timestamp());
+    }
+
     /// Passes notices about tasks to the model as a turn of their own.
     pub fn send_notices(&mut self, notices: Vec<String>) {
         for text in notices {
