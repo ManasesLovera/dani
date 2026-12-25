@@ -1,8 +1,8 @@
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
+use ratatui::widgets::Widget;
 
 const W: usize = 64;
 const H: usize = 64;
@@ -102,17 +102,7 @@ impl Widget for Logo {
     }
 }
 
-/// The OpenCode wordmark: chunky lowercase letters built from pixel blocks,
-/// in light grays with a darker lower-right edge on each letter.
-pub struct OpencodeWordmark;
-
-const WORDMARK_WORD: &str = "opencode";
-const WORDMARK_GLYPH_W: usize = 5;
 const WORDMARK_GLYPH_H: usize = 7;
-const WORDMARK_GAP: usize = 1;
-const WORDMARK_W: usize = 47;
-/// Padded to an even row count so half blocks line up.
-const WORDMARK_H: usize = 8;
 
 fn wordmark_glyph(ch: char) -> [&'static str; WORDMARK_GLYPH_H] {
     match ch {
@@ -126,57 +116,8 @@ fn wordmark_glyph(ch: char) -> [&'static str; WORDMARK_GLYPH_H] {
     }
 }
 
-fn wordmark_pixel(x: usize, y: usize) -> Option<Color> {
-    if y >= WORDMARK_GLYPH_H {
-        return None;
-    }
-    let step = WORDMARK_GLYPH_W + WORDMARK_GAP;
-    let letter = x / step;
-    let col = x % step;
-    if col >= WORDMARK_GLYPH_W {
-        return None;
-    }
-    let ch = WORDMARK_WORD.chars().nth(letter)?;
-    if wordmark_glyph(ch)[y].as_bytes()[col] != b'#' {
-        return None;
-    }
-    let shade = 242 - col * 12 - y * 5;
-    Some(Color::Rgb(
-        (shade - 8) as u8,
-        (shade - 3) as u8,
-        (shade + 2) as u8,
-    ))
-}
-
-impl Widget for OpencodeWordmark {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        // Below the native grid size the pixel letters would lose columns or
-        // rows, so use a plain wordmark instead.
-        if area.width < WORDMARK_W as u16 || area.height < (WORDMARK_H / 2) as u16 {
-            let y = area.y + area.height.saturating_sub(1) / 2;
-            let row = Rect::new(area.x, y, area.width, 1);
-            let text = Line::from(Span::styled(
-                WORDMARK_WORD,
-                Style::default()
-                    .fg(Color::Rgb(235, 239, 244))
-                    .add_modifier(Modifier::BOLD),
-            ));
-            Paragraph::new(text)
-                .alignment(Alignment::Center)
-                .render(row, buf);
-            return;
-        }
-        paint_grid(buf, area, WORDMARK_W, WORDMARK_H, 2.0, wordmark_pixel);
-    }
-}
-
 /// The Antigravity peak: a triangular mountain with a small notch between two
 /// top peaks, filled with a green/yellow to red, purple and blue gradient.
-pub struct AntigravityLogo;
-
 const PEAK: usize = 32;
 
 type Rgb = (f32, f32, f32);
@@ -231,12 +172,6 @@ fn peak_pixel(x: usize, y: usize) -> Option<Color> {
     Some(peak_color(u, fy / (PEAK as f32 - 1.0)))
 }
 
-impl Widget for AntigravityLogo {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        paint_grid(buf, area, PEAK, PEAK, 2.0, peak_pixel);
-    }
-}
-
 /// Width in cells of the compact marks drawn in the chat headers.
 pub const HEADER_MARK_W: usize = 11;
 /// Height of those marks in pixel rows, so they take three terminal rows.
@@ -270,8 +205,8 @@ fn half_block_lines(
         .collect()
 }
 
-/// Compact OpenCode mark: the first two letters of the splash wordmark, in
-/// the same chunky pixel style.
+/// Compact OpenCode mark: the first two letters of the wordmark, in the
+/// same chunky pixel style.
 pub fn opencode_header_mark(color: Color) -> Vec<Line<'static>> {
     half_block_lines(HEADER_MARK_W, HEADER_MARK_H, |x, y| {
         let (ch, col) = match x {
@@ -285,7 +220,7 @@ pub fn opencode_header_mark(color: Color) -> Vec<Line<'static>> {
     })
 }
 
-/// Compact Antigravity mark: the splash peak resampled onto the header grid
+/// Compact Antigravity mark: the peak resampled onto the header grid
 /// and painted with the same green-yellow to red, purple and blue gradient.
 pub fn antigravity_header_mark() -> Vec<Line<'static>> {
     let inside = |x: usize, y: usize| {
@@ -320,112 +255,9 @@ pub fn antigravity_header_mark() -> Vec<Line<'static>> {
     half_block_lines(HEADER_MARK_W, HEADER_MARK_H, |x, y| pixels[y][x])
 }
 
-/// The largest rect inside `area` that fits a pixel grid, keeping square pixels
-/// (two grid rows per cell) and scaling by at most `max_scale`.
-fn fit_grid(area: Rect, grid_w: usize, grid_h: usize, max_scale: f32) -> Rect {
-    if area.width == 0 || area.height == 0 || grid_w == 0 || grid_h == 0 {
-        return Rect::new(area.x, area.y, 0, 0);
-    }
-    let grid_h_cells = (grid_h as f32 / 2.0).max(1.0);
-    let scale = (area.width as f32 / grid_w as f32)
-        .min(area.height as f32 / grid_h_cells)
-        .min(max_scale);
-    if scale <= 0.0 {
-        return Rect::new(area.x, area.y, 0, 0);
-    }
-    let width = ((grid_w as f32 * scale).round() as u16).clamp(1, area.width);
-    let height = ((grid_h_cells * scale).round() as u16).clamp(1, area.height);
-    Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    )
-}
-
-fn paint_grid(
-    buf: &mut Buffer,
-    area: Rect,
-    grid_w: usize,
-    grid_h: usize,
-    max_scale: f32,
-    pixel: impl Fn(usize, usize) -> Option<Color>,
-) {
-    let rect = fit_grid(area, grid_w, grid_h, max_scale);
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    let w = rect.width as usize;
-    let h = rect.height as usize;
-    for cell_y in 0..h {
-        for cell_x in 0..w {
-            let source_x = cell_x * grid_w / w;
-            let source_top = (cell_y * 2) * grid_h / (h * 2);
-            let source_bottom = (cell_y * 2 + 1) * grid_h / (h * 2);
-            let top = pixel(source_x, source_top);
-            let bottom = pixel(source_x, source_bottom);
-            let x = rect.x + cell_x as u16;
-            let y = rect.y + cell_y as u16;
-            let Some(cell) = buf.cell_mut((x, y)) else {
-                continue;
-            };
-            match (top, bottom) {
-                (Some(top), Some(bottom)) => {
-                    cell.set_symbol("▀");
-                    cell.set_fg(top);
-                    cell.set_bg(bottom);
-                }
-                (Some(top), None) => {
-                    cell.set_symbol("▀");
-                    cell.set_fg(top);
-                    cell.set_bg(BG);
-                }
-                (None, Some(bottom)) => {
-                    cell.set_symbol("▄");
-                    cell.set_fg(bottom);
-                    cell.set_bg(BG);
-                }
-                (None, None) => {
-                    cell.set_symbol(" ");
-                    cell.set_bg(BG);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wordmark_has_all_eight_letters_and_empty_gaps() {
-        let count = WORDMARK_WORD.chars().count();
-        assert_eq!(count, 8);
-        let step = WORDMARK_GLYPH_W + WORDMARK_GAP;
-        for index in 0..count {
-            let x0 = index * step;
-            let filled = (0..WORDMARK_GLYPH_H)
-                .any(|y| (0..WORDMARK_GLYPH_W).any(|x| wordmark_pixel(x0 + x, y).is_some()));
-            assert!(filled, "letter {index}");
-            let gap_x = x0 + WORDMARK_GLYPH_W;
-            assert!((0..WORDMARK_H).all(|y| wordmark_pixel(gap_x, y).is_none()));
-        }
-        assert_eq!(WORDMARK_W, count * WORDMARK_GLYPH_W + (count - 1) * WORDMARK_GAP);
-    }
-
-    #[test]
-    fn wordmark_falls_back_to_text_when_too_small() {
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 4));
-        OpencodeWordmark.render(Rect::new(0, 0, 40, 4), &mut buffer);
-        let shown: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-        assert!(shown.contains("opencode"), "{shown}");
-
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 3));
-        OpencodeWordmark.render(Rect::new(0, 0, 60, 3), &mut buffer);
-        let shown: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-        assert!(shown.contains("opencode"), "{shown}");
-    }
 
     #[test]
     fn peak_notches_at_the_top() {
@@ -436,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_header_marks_are_compact_and_keep_the_splash_colours() {
+    fn chat_header_marks_are_compact_and_keep_their_colours() {
         let accent = Color::Rgb(110, 180, 255);
         let opencode = opencode_header_mark(accent);
         assert_eq!(opencode.len(), 3);

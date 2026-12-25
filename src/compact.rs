@@ -253,7 +253,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::app::{ClaudeSession, Role, Screen};
+    use crate::app::{ClaudeSession, Role};
     use crate::input::{InputEvent, MouseInput, MouseKind};
     use crate::llm::{ChatRequest, LlmEvent, UsageUpdate};
     use crate::sessions::{self, tests::temp};
@@ -264,7 +264,6 @@ mod tests {
     /// `events`; an empty script never answers.
     fn chat(events: Vec<LlmEvent>) -> (App, Log) {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.board.ready = |_| true;
         app.chat.reset_model(ProviderId::OpencodeGo, "glm-5.3");
         app.messages.clear();

@@ -582,7 +582,6 @@ pub fn result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Screen;
     use crate::catalog;
     use crate::question::tests::{press, sample};
     use ratatui::Terminal;
@@ -602,7 +601,6 @@ mod tests {
 
     fn app(style: ProviderId, questions: Vec<Question>) -> App {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.provider = style;
         app.model = catalog::default_model(style).id;
         app.question = Some(Prompt::new(questions));

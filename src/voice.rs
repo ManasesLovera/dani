@@ -21,7 +21,7 @@ use tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
-use crate::app::{App, Screen};
+use crate::app::App;
 use crate::input_box::Input;
 use crate::{auth, images, llm, process};
 
@@ -515,8 +515,7 @@ impl App {
 
     /// True while something other than the prompt takes the screen or the keys.
     fn prompt_hidden(&self) -> bool {
-        self.screen != Screen::Chat
-            || self.open_question().is_some()
+        self.open_question().is_some()
             || self.approval().is_some()
             || self.settings.is_some()
             || self.sessions.is_some()
@@ -607,7 +606,6 @@ mod tests {
     /// An app that listens to a channel instead of a microphone and server.
     fn listening(typed: &str) -> (App, Sender<Event>) {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.input = typed.into();
         let (tx, rx) = channel();
         app.voice = Some(Voice::new(None, Arc::default(), rx));
@@ -747,7 +745,6 @@ mod tests {
                 .collect::<String>()
         };
         let (mut app, tx) = listening("go");
-        app.screen = Screen::Chat;
         app.voice_ready = true;
         hear(&mut app, &tx, done("Enter."), Instant::now());
         assert_eq!(shown(&mut app), "⏎2s╭╮ ");

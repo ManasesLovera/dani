@@ -44,14 +44,13 @@ Start with a provider and model directly:
 cargo run -- --provider claude --model claude-sonnet-5-6
 ```
 
-Press any key to leave the splash. Type to test the input. `Esc` or `Ctrl-C`
-interrupts a response while it is streaming; use `/quit` to exit.
+Type to test the input. `Esc` or `Ctrl-C` interrupts a response while it is
+streaming; use `/quit` to exit.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
-| Any key on splash | Enter the chat shell |
 | `Enter` | Send the current input |
 | `Ctrl+V` / `Alt+V` | Paste an image (or text) from the system clipboard |
 | Drag and drop | Drop image files (PNG, JPEG, GIF, WebP) into the terminal to attach them |

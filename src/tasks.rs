@@ -2695,7 +2695,7 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::app::{App, Screen};
+    use crate::app::App;
     use crate::catalog::ProviderId;
     use crate::llm::{ChatRequest, LlmEvent};
     use crate::tools::canonical_block;
@@ -2708,7 +2708,6 @@ pub mod tests {
     /// repository so that no worktree is made.
     fn app(script: impl Fn(&str, &str) -> Result<String, String> + Send + Sync + 'static) -> (App, Asked) {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.provider = ProviderId::Claude;
         app.mode_index = [0; 3];
         app.messages.clear();
@@ -3571,7 +3570,6 @@ pub mod tests {
         script: impl Fn(&crate::llm::ChatRequest) -> Result<String, String> + Send + Sync + 'static,
     ) -> (App, Arc<Mutex<Vec<(ProviderId, String, Vec<crate::llm::ChatTurn>)>>>) {
         let mut app = App::new();
-        app.screen = Screen::Chat;
         app.provider = ProviderId::Claude;
         app.model = crate::catalog::default_model(ProviderId::Claude).id;
         app.mode_index = [0; 3];
