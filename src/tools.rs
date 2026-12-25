@@ -728,11 +728,13 @@ fn all_schemas() -> Value {
             "Start an agent in the background on one piece of work. It cannot see this chat, so \
              the prompt must hold everything it needs. Agents use a default model for this \
              chat's provider unless you name one; any agent can run on any model of any \
-             provider. Coding agents get their own git worktree on a conventional branch \
+             provider. Use `planner` to research the repo, docs and alternatives and write an \
+             implementation plan before a `coder` implements it; `general` is for other work. \
+             Coding agents get their own git worktree on a conventional branch \
              (`type/slug`, chosen from the title's first word, e.g. `fix/...` or `feat/...`) \
              and commit with Conventional Commits. You get a notice when it ends.",
             json!({
-                "agent": {"type": "string"},
+                "agent": {"type": "string", "description": "Built-in agents are `planner`, `general`, `coder`, `reviewer` and `cyber`; use `planner` for research and planning before implementation."},
                 "title": {"type": "string", "description": "A few words."},
                 "prompt": {"type": "string"},
                 "model": {"type": "string", "description": "Any listed model, of any provider. Leave out for the default for this chat's provider."},
@@ -740,7 +742,9 @@ fn all_schemas() -> Value {
             &["agent", "title", "prompt"]),
         tool("create_tasks",
             "Queue several tasks, each passing through one or more agents in order, such as \
-             [\"coder\", \"reviewer\"]. An agent works on one task at a time and takes the next as \
+             [\"planner\", \"coder\", \"reviewer\"] or [\"coder\", \"reviewer\"]. Use `planner` \
+             when the task needs research and a plan before implementation, and `coder` to \
+             implement it. An agent works on one task at a time and takes the next as \
              soon as it hands one over; `coder#2` is a second coder, and \
              `coder@deepseek-v4.1-flash` one on that model. Agents use a default model for \
              this chat's provider unless a step names one. A reviewer sends a task \
@@ -756,7 +760,7 @@ fn all_schemas() -> Value {
                         "properties": {
                             "title": {"type": "string", "description": "A few words."},
                             "prompt": {"type": "string", "description": "Everything the agents need; they cannot see this chat."},
-                            "steps": {"type": "array", "items": {"type": "string"}, "description": "Agents, in order."},
+                            "steps": {"type": "array", "items": {"type": "string"}, "description": "Agents, in order, such as [\"planner\", \"coder\", \"reviewer\"]; planner researches and plans, coder implements, reviewer checks."},
                             "after": {"type": "string", "description": "Title or number of a task this one builds on. Leave out when independent."},
                         },
                         "required": ["title", "prompt", "steps"],
@@ -1605,6 +1609,56 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(required, ["task", "message"]);
+    }
+
+    #[test]
+    fn planner_is_suggested_for_planning_in_agent_tool_schemas() {
+        let call = build_call(
+            "spawn_agent",
+            &json!({"agent": "planner", "title": "plan it", "prompt": "plan the change"}),
+        )
+        .expect("spawn_agent with planner");
+        assert!(matches!(
+            call,
+            ToolCall::SpawnAgent { ref agent, ref title, .. } if agent == "planner" && title == "plan it"
+        ));
+
+        let call = build_call(
+            "create_tasks",
+            &json!({"tasks": [{"title": "t", "prompt": "p", "steps": ["planner", "coder", "reviewer"]}]}),
+        )
+        .expect("create_tasks with planner");
+        assert!(matches!(
+            call,
+            ToolCall::CreateTasks { ref tasks } if tasks[0].steps == ["planner", "coder", "reviewer"]
+        ));
+
+        let schema = schemas(None);
+        let find = |name: &str| {
+            schema
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some(name))
+                .expect("schema entry")
+        };
+        let spawn = find("spawn_agent");
+        let about = spawn.pointer("/function/description").and_then(Value::as_str).unwrap();
+        assert!(about.contains("planner") && about.contains("general"), "{about}");
+        let agent = spawn
+            .pointer("/function/parameters/properties/agent/description")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(agent.contains("planner") && agent.contains("general"), "{agent}");
+
+        let tasks = find("create_tasks");
+        let about = tasks.pointer("/function/description").and_then(Value::as_str).unwrap();
+        assert!(about.contains("planner") && about.contains("[\"planner\", \"coder\", \"reviewer\"]"), "{about}");
+        let steps = tasks
+            .pointer("/function/parameters/properties/tasks/items/properties/steps/description")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(steps.contains("planner"), "{steps}");
     }
 
     #[test]

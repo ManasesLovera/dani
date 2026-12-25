@@ -32,8 +32,8 @@ const TOOL_DOCS: [(&str, &str); 16] = [
     ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
     ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
-    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; you get a notice when it ends"),
-    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"coder\", \"reviewer\"]; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer and cyber, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
+    ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"planner\", \"coder\", \"reviewer\"] or [\"coder\", \"reviewer\"]; use planner for research and a plan before implementation and coder to implement; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string, \"interrupt\": bool?} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, or with interrupt true right away, stopping its current model stream or tool call (and its child processes) and continuing the same task on the same history with the message, its work so far kept; use interrupt when its current work must stop or its direction changes; a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
     ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
     ("list_tasks", "{} show every task and its status"),
@@ -1031,7 +1031,9 @@ impl Conversation {
              user: spawn_agent for one piece of work, create_tasks for several tasks or \
              ones that pass from agent to agent, and set_task_model to switch an agent's \
              model while it works. Use them when the user asks for agents or \
-             parallel work. {}\n",
+             parallel work. When a task needs research, a plan or a research-then-implement \
+             workflow, make its first step planner instead of general, then coder to \
+             implement; general stays for other work. {}\n",
             self.agent_catalog
         );
         let tags = "Messages carry internal [tags]: user turns name the model they were sent to \
@@ -1313,6 +1315,27 @@ mod tests {
             tools: vec!["bash"],
         });
         assert!(!agent.system_prompt().contains("set_task_model"));
+    }
+
+    #[test]
+    fn planner_is_suggested_to_every_provider() {
+        for provider in ProviderId::ALL {
+            let model = match provider {
+                ProviderId::OpencodeGo => "deepseek-v4.1-flash",
+                ProviderId::Claude => "claude-sonnet-5-6",
+                ProviderId::Antigravity => "gemini-helium",
+            };
+            let main = Conversation::new(provider, model, "high");
+            let prompt = main.system_prompt();
+            assert!(prompt.contains("make its first step planner instead of general"), "{provider:?}");
+        }
+        for (name, needle) in [
+            ("spawn_agent", "planner"),
+            ("create_tasks", "[\"planner\", \"coder\", \"reviewer\"]"),
+        ] {
+            let doc = TOOL_DOCS.iter().find(|(tool, _)| *tool == name).expect("tool docs").1;
+            assert!(doc.contains(needle), "{name}: {doc}");
+        }
     }
 
     #[test]

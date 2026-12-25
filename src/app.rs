@@ -740,8 +740,8 @@ impl App {
     fn show_tasks(&mut self) {
         if self.board.tasks.is_empty() {
             let text = format!(
-                "No tasks yet. Ask for one, such as \"use a coder and a reviewer for these \
-                 fixes\". Agents: {}. Any of them can use any model.",
+                "No tasks yet. Ask for one, such as \"use a planner, a coder and a \
+                 reviewer for these fixes\". Agents: {}. Any of them can use any model.",
                 self.board.defs.iter().map(|def| def.name.as_str()).collect::<Vec<_>>().join(", ")
             );
             // Pressing the key again should not repeat it.
