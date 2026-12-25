@@ -413,6 +413,7 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     let mut dirty = true;
     let mut shutdown = false;
     let mut was_active = false;
+    let mut had_client = false;
     loop {
         while let Ok((envelope, reply)) = requests_rx.try_recv() {
             process_request(&mut inner, envelope.request, &mut dirty, &mut shutdown, reply);
@@ -422,10 +423,15 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
         }
         let active;
         {
+            let connected = clients.load(Ordering::SeqCst) > 0;
+            if connected && !had_client {
+                inner.board.expedite_auto_checks();
+            }
+            had_client = connected;
             let main = inner.main.clone_settings();
-            inner.board.poll(&main);
+            inner.board.poll_checked(&main, connected);
             active = inner.board.active();
-            if active > 0 || inner.board.jobs_pending() || clients.load(Ordering::SeqCst) > 0 {
+            if active > 0 || inner.board.jobs_pending() || connected {
                 idle_since = None;
             } else {
                 let since = *idle_since.get_or_insert_with(Instant::now);
@@ -565,7 +571,7 @@ fn process_request(
 }
 
 fn apply_context(board: &mut Board, main: &mut Conversation, context: &MainContext) {
-    board.settings = context.tasks.clone();
+    board.set_settings(context.tasks.clone());
     let provider = ProviderId::from_slug(&context.provider).unwrap_or(main.provider);
     main.provider = provider;
     main.model = catalog::find_model(provider, &context.model)

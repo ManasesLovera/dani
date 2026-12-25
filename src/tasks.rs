@@ -40,6 +40,9 @@ const FALLBACK_MODELS: [(ProviderId, &str); 2] = [
 const MAX_RETRIES: u8 = 2;
 const RETRY_DELAY: Duration = Duration::from_millis(50);
 
+/// How often ended tasks with a PR are rechecked for an automatic cleanup.
+const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
 /// A model a step has failed on, with the reason for the notice/error.
 #[derive(Debug, Clone)]
 struct FailedModel {
@@ -324,6 +327,20 @@ impl Task {
         self.steps.iter().flat_map(|step| &step.chat).map(|chat| chat.session_cost_usd).sum()
     }
 
+    /// Puts a (new or remade) worktree in place and points every existing
+    /// step chat at it, so a resumed task never runs in a removed folder.
+    fn adopt_workspace(&mut self, space: Workspace) {
+        let cwd = space.cwd.clone();
+        let path = crate::display_path(&cwd);
+        self.workspace = Some(space);
+        for step in &mut self.steps {
+            if let Some(chat) = &mut step.chat {
+                chat.cwd = cwd.clone();
+                chat.path = path.clone();
+            }
+        }
+    }
+
     fn end(&mut self, state: State, note: String) {
         self.state = state;
         self.note = note;
@@ -576,13 +593,18 @@ fn first_line(text: &str) -> &str {
 enum AutoJob {
     Merge { task: usize, pr: u32, rx: Receiver<MergeOutcome> },
     Check { task: usize, pr: u32, rx: Receiver<Result<bool, String>> },
-    Clean { task: usize, rx: Receiver<String> },
+    Clean { task: usize, rx: Receiver<Result<String, String>> },
 }
 
 enum AutoDone {
     Merge { task: usize, pr: u32, outcome: MergeOutcome },
     Check { task: usize, pr: u32, state: Result<bool, String> },
-    Clean { notice: String },
+    Clean { task: usize, result: Result<String, String> },
+}
+
+/// Whether a task has stopped working and can be cleaned up.
+fn is_ended(task: &Task) -> bool {
+    !matches!(task.state, State::Queued | State::Running)
 }
 
 pub struct Board {
@@ -604,6 +626,14 @@ pub struct Board {
     pending_check: Vec<(usize, u32)>,
     /// Tasks whose PR is already known to be merged.
     auto_merged: HashSet<usize>,
+    /// Tasks whose automatic cleanup could not remove the worktree.
+    cleanup_failed: HashSet<usize>,
+    /// Tasks whose merge check error was already reported.
+    check_reported: HashSet<usize>,
+    /// When ended tasks were last checked for a merged PR.
+    last_auto_check: Option<Instant>,
+    /// How often ended tasks are rechecked for a merged PR.
+    pub check_interval: Duration,
     auto_jobs: Vec<AutoJob>,
 }
 
@@ -621,6 +651,10 @@ impl Board {
             pending_merge: Vec::new(),
             pending_check: Vec::new(),
             auto_merged: HashSet::new(),
+            cleanup_failed: HashSet::new(),
+            check_reported: HashSet::new(),
+            last_auto_check: None,
+            check_interval: AUTO_CHECK_INTERVAL,
             auto_jobs: Vec::new(),
         }
     }
@@ -634,6 +668,20 @@ impl Board {
 
     fn cleanup_in_progress(&self, id: usize) -> bool {
         self.auto_jobs.iter().any(|job| matches!(job, AutoJob::Clean { task, .. } if *task == id))
+    }
+
+    /// Replaces the task settings, checking ended tasks at once when automatic
+    /// cleanup is switched on.
+    pub fn set_settings(&mut self, settings: TaskSettings) {
+        if !self.settings.auto_clean_worktree && settings.auto_clean_worktree {
+            self.last_auto_check = None;
+        }
+        self.settings = settings;
+    }
+
+    /// Runs the next periodic merge check as soon as the board is polled.
+    pub fn expedite_auto_checks(&mut self) {
+        self.last_auto_check = None;
     }
 
     pub fn task(&self, id: usize) -> Option<&Task> {
@@ -870,6 +918,11 @@ impl Board {
         interrupt: bool,
     ) -> Result<String, String> {
         let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
+        if is_ended(&self.tasks[index]) && self.cleanup_in_progress(id) {
+            return Err(format!(
+                "task {id} is having its worktree cleaned up; try again in a moment"
+            ));
+        }
         let task = &mut self.tasks[index];
         let live = matches!(task.state, State::Running | State::Queued);
         let named = match agent {
@@ -1159,6 +1212,12 @@ impl Board {
 
     /// Moves every task along. Called on each turn of the event loop.
     pub fn poll(&mut self, main: &Conversation) {
+        self.poll_checked(main, true);
+    }
+
+    /// Like `poll`, with `watched` false when no interface is connected: the
+    /// periodic PR checks then wait for the next connection.
+    pub fn poll_checked(&mut self, main: &Conversation, watched: bool) {
         for index in 0..self.tasks.len() {
             if self.tasks[index].state == State::Running {
                 self.poll_task(index, main);
@@ -1167,8 +1226,62 @@ impl Board {
         while let Some(index) = self.next_to_start(main) {
             self.start(index, main);
         }
+        self.queue_periodic_checks(main, watched);
         self.start_auto_jobs(main);
         self.collect_auto_jobs(&main.cwd);
+    }
+
+    /// Queues PR state checks for ended tasks whose worktree is still there,
+    /// so a PR merged later still cleans up. Runs at most once per interval.
+    fn queue_periodic_checks(&mut self, main: &Conversation, watched: bool) {
+        if !watched || !self.settings.auto_clean_worktree {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_auto_check
+            && now.duration_since(last) < self.check_interval
+        {
+            return;
+        }
+        self.last_auto_check = Some(now);
+        let mut checks = Vec::new();
+        let mut clean = Vec::new();
+        for task in &self.tasks {
+            if !is_ended(task) {
+                continue;
+            }
+            let Some(pr) = task.pr else { continue };
+            let Some(space) = &task.workspace else { continue };
+            if !space.root.exists() {
+                continue;
+            }
+            let id = task.id;
+            if self.cleanup_failed.contains(&id) || self.cleanup_in_progress(id) {
+                continue;
+            }
+            if self.auto_merged.contains(&id) {
+                let busy = self.pending_check.iter().any(|(other, _)| *other == id)
+                    || self.pending_merge.iter().any(|(other, _)| *other == id);
+                if !busy {
+                    clean.push(id);
+                }
+                continue;
+            }
+            let busy = self.pending_check.iter().any(|(other, _)| *other == id)
+                || self.pending_merge.iter().any(|(other, _)| *other == id)
+                || self.auto_jobs.iter().any(|job| match job {
+                    AutoJob::Check { task, .. }
+                    | AutoJob::Merge { task, .. }
+                    | AutoJob::Clean { task, .. } => *task == id,
+                });
+            if !busy {
+                checks.push((id, pr));
+            }
+        }
+        self.pending_check.extend(checks);
+        for id in clean {
+            self.queue_cleanup(id, &main.cwd);
+        }
     }
 
     fn gh_dir(&self, task: &Task, main: &Conversation) -> PathBuf {
@@ -1248,7 +1361,7 @@ impl Board {
                     }),
                 },
                 AutoJob::Clean { task, rx } => match rx.try_recv() {
-                    Ok(notice) => done.push(AutoDone::Clean { notice }),
+                    Ok(result) => done.push(AutoDone::Clean { task, result }),
                     Err(TryRecvError::Empty) => running.push(AutoJob::Clean { task, rx }),
                     Err(TryRecvError::Disconnected) => {}
                 },
@@ -1285,26 +1398,37 @@ impl Board {
                     };
                     if merged {
                         self.auto_merged.insert(task);
-                        self.queue_cleanup(task, repo);
+                        // Never pull the worktree out from under a resumed task.
+                        if self.task(task).is_some_and(is_ended) {
+                            self.queue_cleanup(task, repo);
+                        }
                     }
                 }
                 AutoDone::Check { task, pr, state } => {
+                    let Some(ended) = self.task(task).map(is_ended) else {
+                        continue;
+                    };
                     let Some(title) = self.task(task).map(|task| task.title.clone()) else {
                         continue;
                     };
                     match state {
                         Ok(true) => {
                             self.auto_merged.insert(task);
-                            if self.settings.auto_clean_worktree {
+                            self.check_reported.remove(&task);
+                            if self.settings.auto_clean_worktree && ended {
                                 self.notices.push(format!(
                                     "Task {task} \"{title}\": PR #{pr} is merged."
                                 ));
                                 self.queue_cleanup(task, repo);
                             }
                         }
-                        Ok(false) => {}
+                        Ok(false) => {
+                            self.check_reported.remove(&task);
+                        }
                         Err(err) => {
-                            if self.settings.auto_clean_worktree {
+                            if self.settings.auto_clean_worktree
+                                && self.check_reported.insert(task)
+                            {
                                 self.notices.push(format!(
                                     "Task {task} \"{title}\": could not check whether PR #{pr} is \
                                      merged: {}",
@@ -1314,14 +1438,23 @@ impl Board {
                         }
                     }
                 }
-                AutoDone::Clean { notice } => self.notices.push(notice),
+                AutoDone::Clean { task, result } => match result {
+                    Ok(notice) => {
+                        self.cleanup_failed.remove(&task);
+                        self.notices.push(notice);
+                    }
+                    Err(notice) => {
+                        self.cleanup_failed.insert(task);
+                        self.notices.push(notice);
+                    }
+                },
             }
         }
     }
 
     /// Removes a finished task's worktree in the background, keeping its branch.
     fn queue_cleanup(&mut self, id: usize, repo: &Path) {
-        if !self.settings.auto_clean_worktree {
+        if !self.settings.auto_clean_worktree || self.cleanup_in_progress(id) {
             return;
         }
         let Some(space) = self.task(id).and_then(|task| task.workspace.clone()) else {
@@ -1330,19 +1463,19 @@ impl Board {
         let repo = repo.to_path_buf();
         let (tx, rx) = channel();
         thread::spawn(move || {
-            let notice = match space.remove(&repo) {
-                Ok(()) => format!(
+            let result = match space.remove(&repo) {
+                Ok(()) => Ok(format!(
                     "Task {id}: worktree in {} removed. Branch {} is kept.",
                     space.root.display(),
                     space.branch
-                ),
-                Err(why) => format!(
+                )),
+                Err(why) => Err(format!(
                     "Task {id}: worktree in {} kept: {why}. Branch {} is kept.",
                     space.root.display(),
                     space.branch
-                ),
+                )),
             };
-            let _ = tx.send(notice);
+            let _ = tx.send(result);
             crate::llm::wake();
         });
         self.auto_jobs.push(AutoJob::Clean { task: id, rx });
@@ -1385,10 +1518,41 @@ impl Board {
     }
 
     fn start(&mut self, index: usize, main: &Conversation) {
-        let from = self.tasks[index]
-            .after
-            .and_then(|id| self.task(id)?.workspace.as_ref())
+        // An ended task whose worktree was cleaned up gets a new worktree on
+        // its preserved branch instead of running in the removed folder.
+        let stale = self.tasks[index]
+            .workspace
+            .as_ref()
+            .filter(|space| !space.root.exists() || !space.cwd.exists())
             .map(|space| space.branch.clone());
+        let repo = workspace::available(&main.cwd);
+        if stale.is_some() && !repo {
+            let root = self.tasks[index]
+                .workspace
+                .as_ref()
+                .map(|space| space.root.display().to_string())
+                .unwrap_or_default();
+            self.tasks[index].state = State::Running;
+            self.finish(
+                index,
+                State::Failed,
+                format!(
+                    "its worktree in {root} is gone and {} is not a git repository to rebuild it",
+                    main.path
+                ),
+            );
+            return;
+        }
+        let from = match &stale {
+            Some(branch) if workspace::branch_exists(&main.cwd, branch) => {
+                Some(branch.clone())
+            }
+            _ => self.tasks[index]
+                .after
+                .and_then(|id| self.task(id)?.workspace.as_ref())
+                .map(|space| space.branch.clone())
+                .filter(|branch| workspace::branch_exists(&main.cwd, branch)),
+        };
         let home = self.home.clone();
         let (isolated, prepare) = {
             let task = &mut self.tasks[index];
@@ -1401,9 +1565,7 @@ impl Board {
             let current = task.current;
             task.steps[current].slot_provider = Some(provider);
             let isolated = task.steps.iter().any(|step| step.def.worktree);
-            let prepare = !(task.workspace.is_some()
-                || !isolated
-                || !workspace::available(&main.cwd));
+            let prepare = stale.is_some() || !(task.workspace.is_some() || !isolated || !repo);
             (isolated, prepare)
         };
         let _ = isolated;
@@ -1440,7 +1602,7 @@ impl Board {
             Phase::Idle => {}
             Phase::Preparing(rx) => match rx.try_recv() {
                 Ok(Ok(space)) => {
-                    task.workspace = Some(space);
+                    task.adopt_workspace(space);
                     return self.begin_task(index, main);
                 }
                 Ok(Err(err)) => self.finish(index, State::Failed, err),
@@ -1714,9 +1876,8 @@ impl Board {
         self.notices.push(text);
         if state == State::Done
             && let Some(pr) = pr
-            && !self.auto_merged.contains(&id)
         {
-            if self.settings.auto_squash_merge && approved {
+            if self.settings.auto_squash_merge && approved && !self.auto_merged.contains(&id) {
                 self.pending_merge.push((id, pr));
             } else if self.settings.auto_clean_worktree {
                 self.pending_check.push((id, pr));
@@ -5088,6 +5249,161 @@ pub mod tests {
         assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "view")), "{calls:?}");
         assert!(!calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "merge")), "{calls:?}");
         drop(calls);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resuming_a_cleaned_task_rebuilds_its_worktree_and_blocks_while_cleaning() {
+        let dir = crate::workspace::tests::repo("clean-resume");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board.set_settings(TaskSettings {
+            auto_squash_merge: true,
+            auto_clean_worktree: true,
+            ..TaskSettings::default()
+        });
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let old = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(!old.root.exists(), "{}", old.root.display());
+        assert!(crate::workspace::branch_exists(&app.cwd, &old.branch));
+
+        // Resuming while the cleanup job is still in flight is refused.
+        let (tx, rx) = channel();
+        app.board.auto_jobs.push(AutoJob::Clean { task: 1, rx });
+        let refused = app.board.message(1, None, "one more thing").unwrap_err();
+        assert!(refused.contains("worktree cleaned up"), "{refused}");
+        drop(tx);
+        app.board.auto_jobs.clear();
+
+        // Once the worktree is gone, the resume rebuilds it on the kept branch.
+        let started = app.board.message(1, None, "one more thing").unwrap();
+        assert!(started.contains("back with"), "{started}");
+        run_until(&mut app, |app| {
+            app.board.tasks[0]
+                .workspace
+                .as_ref()
+                .is_some_and(|space| space.root.exists() && space.root != old.root)
+        });
+        let space = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(space.root.exists(), "{}", space.root.display());
+        assert!(space.branch != old.branch, "{} == {}", space.branch, old.branch);
+        assert!(crate::workspace::branch_exists(&app.cwd, &space.branch));
+        let chat_cwd = app.board.tasks[0].steps[0].chat.as_ref().unwrap().cwd.clone();
+        assert!(chat_cwd.starts_with(&space.root), "{}", chat_cwd.display());
+
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].changes.problem, None);
+        assert!(!notices_text(&app).contains("not committed"), "{}", notices_text(&app));
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "merge")), "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_pr_merged_later_is_cleaned_up_by_the_periodic_check() {
+        let dir = crate::workspace::tests::repo("clean-later");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board
+            .set_settings(TaskSettings { auto_clean_worktree: true, ..TaskSettings::default() });
+        app.board.check_interval = Duration::from_millis(1);
+        let merged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let (log, flag) = (calls.clone(), merged.clone());
+        app.board.gh = Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            if args.contains(&"view") {
+                let state = if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    "MERGED"
+                } else {
+                    "OPEN"
+                };
+                Ok(format!("{{\"state\":\"{state}\"}}"))
+            } else {
+                Ok(String::new())
+            }
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, |app| {
+            app.board.tasks[0].state == State::Done
+                && calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|args| args.iter().any(|arg| arg == "view"))
+        });
+        let space = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(space.root.exists());
+        assert!(!calls.lock().unwrap().iter().any(|args| args.iter().any(|arg| arg == "merge")));
+
+        merged.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_until(&mut app, |app| {
+            !app.board.tasks[0].workspace.as_ref().unwrap().root.exists()
+                && app.board.notices.is_empty()
+                && !app.board.jobs_pending()
+        });
+        assert!(!space.root.exists(), "{}", space.root.display());
+        assert!(crate::workspace::branch_exists(&app.cwd, &space.branch));
+        let text = notices_text(&app);
+        assert!(text.contains("worktree in") && text.contains("removed"), "{text}");
+        let views = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "view"))
+            .count();
+        assert!(views >= 2, "expected retries, got {views}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_merge_check_is_reported_only_once() {
+        let dir = crate::workspace::tests::repo("clean-error");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board
+            .set_settings(TaskSettings { auto_clean_worktree: true, ..TaskSettings::default() });
+        app.board.check_interval = Duration::from_millis(1);
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let log = calls.clone();
+        app.board.gh = Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            if args.contains(&"view") {
+                Err("gh offline".to_string())
+            } else {
+                Ok(String::new())
+            }
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        let mut turns = 0;
+        while turns < 2000 && (app.board.active() > 0 || calls.lock().unwrap().len() < 3) {
+            turn(&mut app);
+            turns += 1;
+        }
+        for _ in 0..50 {
+            turn(&mut app);
+        }
+        let views = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "view"))
+            .count();
+        assert!(views >= 2, "expected retries, got {views}");
+        let text = notices_text(&app);
+        assert_eq!(
+            text.matches("could not check whether PR #7 is merged").count(),
+            1,
+            "{text}"
+        );
+        assert!(app.board.tasks[0].workspace.as_ref().unwrap().root.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -374,8 +374,9 @@ impl Settings {
         if self.section != section {
             self.section = section;
             self.result = None;
-            self.task_picker = None;
         }
+        // A sidebar click always leaves any open model picker.
+        self.task_picker = None;
     }
 
     fn move_section(&mut self, delta: isize) {
@@ -2071,7 +2072,7 @@ impl App {
             return;
         }
 
-        self.board.settings = tasks;
+        self.board.set_settings(tasks);
         // Send the new defaults to the task runner on the next poll.
         self.next_snapshot = 0;
         self.settings = None;
@@ -4275,6 +4276,22 @@ mod settings_tests {
         assert!(app.active_notice().is_some_and(|notice| notice.starts_with("Could not save task settings")));
         assert_eq!(app.board.settings, config::TaskSettings::default());
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "[broken");
+    }
+
+    #[test]
+    fn clicking_the_selected_sidebar_section_closes_the_model_picker() {
+        let (mut app, _, _) = tasks_app("picker-click", "provider = \"claude\"\n");
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.as_ref().unwrap().task_picker.is_some());
+        render(&mut app);
+        let tasks = app.settings.as_ref().unwrap().section_areas[0].get();
+        click(&mut app, tasks.x + 1, tasks.y);
+        let settings = app.settings.as_ref().unwrap();
+        assert!(settings.task_picker.is_none());
+        assert_eq!(settings.focus, SettingsFocus::Sidebar);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::OpenRouter);
     }
 
 }

@@ -80,7 +80,7 @@ interrupts a response while it is streaming; use `/quit` to exit.
 | `/effort` | Cycle effort through low, medium, high and xhigh |
 | `/theme` | Open the Claude theme picker |
 | `/sessions` | Switch to another session or a new one; `Ctrl+D` twice deletes one |
-| `/settings` | Task settings (default models per agent, auto squash merge, worktree cleanup) and the OpenRouter API key, saved in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
+| `/settings` | Task settings (default models per agent, auto squash merge, worktree cleanup) in `~/.config/dani/config.toml`, and the OpenRouter API key in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
 | Click the mic | Start or stop [voice input](#voice-input) |
 | `/commands` | Open the command palette |
 | `/help` | Show commands |
@@ -248,7 +248,8 @@ own start on the one the main chat uses.
   not included. A project's `AGENTS.md` overrides these defaults. dani never
   merges them by default: use `git merge`, then `git worktree remove` when you
   are done. `/settings` can enable automatic squash merge after the reviewer
-  approves and worktree cleanup once the PR is merged.
+  approves and worktree cleanup once the PR is merged; merged PRs are checked
+  when the task ends and periodically while dani is open.
   Outside a git repository, agents work directly in the folder.
 - Agents follow the permission mode of the main chat. Their approvals show up in
   the usual prompt, with the agent's name, once you stop typing. Leaving out the

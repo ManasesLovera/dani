@@ -2782,10 +2782,15 @@ fn draw_task_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme:
         Line::from(Span::styled(settings.section.description(), muted)),
         Line::from(""),
     ];
+    // Line ranges of every control, so the selected one can be scrolled into
+    // view on short terminals.
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(TaskControl::ALL.len());
     for (index, control) in TaskControl::ALL.iter().enumerate() {
         if *control == TaskControl::Save {
+            ranges.push((0, 0));
             continue;
         }
+        let start = lines.len();
         let selected = index == settings.task_control;
         let marker = if selected { "› " } else { "  " };
         let label_style = if selected && settings.focus == SettingsFocus::Pane {
@@ -2802,12 +2807,40 @@ fn draw_task_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme:
             Span::styled("    ", muted),
             Span::styled(settings.tasks.value(*control), value_style),
         ]));
+        ranges.push((start, lines.len()));
     }
     if let Some(result) = &settings.result {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(result.clone(), Style::default().fg(theme.accent2))));
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
+
+    let viewport = chunks[0].height as usize;
+    let measure = |count: usize| -> usize {
+        Paragraph::new(lines[..count].to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(chunks[0].width)
+    };
+    let total = measure(lines.len());
+    let selected = settings.task_control.min(TaskControl::ALL.len().saturating_sub(1));
+    let scroll = if TaskControl::ALL.get(selected) == Some(&TaskControl::Save) {
+        total.saturating_sub(viewport)
+    } else {
+        let (start, end) = ranges.get(selected).copied().unwrap_or((0, 0));
+        let start_row = measure(start);
+        let end_row = measure(end);
+        let mut scroll = end_row.saturating_sub(viewport);
+        if start_row < scroll {
+            scroll = start_row;
+        }
+        scroll
+    }
+    .min(total.saturating_sub(viewport));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        chunks[0],
+    );
 
     let label = "[ Save ]";
     let button = Rect {
@@ -3653,8 +3686,20 @@ mod layout_tests {
             assert!(rows.contains(text), "missing {text:?}:\n{rows}");
         }
         assert!(app.overlay.get().width > 0 && app.overlay.get().height > 0);
+
+        // On a short terminal the selected control scrolls into view.
+        {
+            let settings = app.settings.as_mut().unwrap();
+            settings.task_control = 4;
+            settings.focus = SettingsFocus::Pane;
+            settings.tasks.auto_clean_worktree = true;
+            let rows = screen_at(&mut app, 60, 12).join("\n");
+            assert!(rows.contains("Auto clean worktree"), "{rows}");
+            assert!(rows.contains("On"), "{rows}");
+            assert!(!rows.contains("[ Save ]") || rows.contains("ctrl+s save"), "{rows}");
+        }
         app.settings.as_mut().unwrap().open_task_picker(TaskControl::CoderModel);
-        for (width, height) in [(1, 1), (8, 4), (20, 6), (40, 20), (90, 24)] {
+        for (width, height) in [(1, 1), (8, 4), (20, 6), (40, 12), (40, 20), (90, 24)] {
             let _ = screen_at(&mut app, width, height);
         }
     }
