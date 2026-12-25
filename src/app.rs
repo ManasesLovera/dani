@@ -290,7 +290,7 @@ pub struct App {
     /// Prompts waiting for the current turn to finish, oldest first.
     pub queue: VecDeque<QueuedPrompt>,
     pub input_area: Rect,
-    /// Whether an OpenRouter key is configured, which shows the mic.
+    /// Whether an OpenRouter key is configured; the mic is muted without one.
     pub voice_ready: bool,
     /// The mic beside the prompt; empty when it is not on screen.
     pub mic_area: Rect,
@@ -3407,6 +3407,32 @@ mod settings_tests {
             );
             assert!(app.input.is_empty(), "{provider:?}");
             assert_eq!(app.messages.len(), messages, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn saving_and_clearing_the_key_unmutes_and_mutes_the_mic() {
+        let slashed = |app: &mut App| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            assert!(!app.mic_area.is_empty());
+            let buffer = terminal.backend().buffer();
+            let red = ratatui::style::Color::Rgb(255, 75, 62);
+            app.mic_area.positions().any(|at| buffer[at].fg == red || buffer[at].bg == red)
+        };
+        for provider in ProviderId::ALL {
+            let (mut app, path) = app(&format!("mic-{}", provider.slug()), "");
+            app.provider = provider;
+            assert!(slashed(&mut app), "{provider:?}");
+            app.handle_input(InputEvent::Paste("sk-or-v1-testnew000000wxyz".into()));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(!slashed(&mut app), "{provider:?}");
+            // Not `open_settings`, which would edit the user's own credentials.
+            app.settings = Some(Settings::new(Some(path.clone()), None));
+            app.settings.as_mut().unwrap().input = String::new().into();
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(slashed(&mut app), "{provider:?}");
         }
     }
 

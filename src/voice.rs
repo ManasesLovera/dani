@@ -496,7 +496,7 @@ impl App {
         if self.prompt_hidden() {
             return;
         }
-        let Some(key) = auth::openrouter_key() else {
+        let Some(key) = auth::openrouter_key().filter(|_| self.voice_ready) else {
             self.set_notice("Could not listen: no OpenRouter key; set one in /settings".to_string());
             return;
         };
