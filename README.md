@@ -129,12 +129,13 @@ re-authenticate the Antigravity CLI.
 
 ## Voice input
 
-With an OpenRouter key set (`/settings` or `OPENROUTER_API_KEY`), a pixel-art
-mic sits at the right of the prompt in every provider view. Click it to listen
-and click again to stop: recording ends at once, and the words still being
-transcribed follow a moment later (`⋯`) without ever sending the message.
-Moving bars show that dani is listening, and the transcript appears in the
-prompt as you speak, after anything already typed.
+A pixel-art mic sits at the right of the prompt in every provider view. A red
+slash means that no OpenRouter key is set (`/settings` or `OPENROUTER_API_KEY`).
+With one, click the mic to listen and click again to stop: recording ends at
+once, and the words still being transcribed follow a moment later (`⋯`) without
+ever sending the message. A green mic with pulsing waves shows that dani is
+listening, and the transcript appears in the prompt as you speak, after anything
+already typed.
 
 To send by voice, pause, say "enter" and stop talking. The message goes out
 about two seconds later, without the word. Speaking again, typing, any other

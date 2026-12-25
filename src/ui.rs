@@ -345,7 +345,7 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chat_width = sidebar::chat_width(app, width);
     let spinner = claude_view::spinner_lines(app, theme);
     let queued = queue_lines(app, theme, chat_width);
-    let mic_inset = if mic_width(app, width) > 0 { MIC_ICON_W } else { 0 };
+    let mic_inset = if mic_width(app, width) > 0 { MIC_WIDTH } else { 0 };
     let attached = attachment_lines(app, theme, width.saturating_sub(mic_inset));
     let [transcript, gap, spinner_rows, queue, top_rule, attach_row, input_row, rule, status, mode_row] =
         Layout::vertical([
@@ -428,7 +428,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chat_width = sidebar::chat_width(app, frame.area().width);
     let queued = queue_lines(app, theme, chat_width);
     let panel_width = frame.area().width.saturating_sub(1);
-    let attach_inset = if mic_width(app, panel_width) > 0 { MIC_ICON_W } else { 0 };
+    let attach_inset = if mic_width(app, panel_width) > 0 { MIC_WIDTH } else { 0 };
     let attached = attachment_lines(app, theme, panel_width.saturating_sub(attach_inset));
     let [transcript, gap, queue, _queue_gap, panel, path_row, footer] = Layout::vertical([
         Constraint::Min(0),
@@ -557,7 +557,7 @@ fn draw_opencode_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
 fn draw_antigravity_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     let chat_width = sidebar::chat_width(app, frame.area().width);
     let queued = queue_lines(app, theme, chat_width);
-    let mic_inset = if mic_width(app, frame.area().width) > 0 { MIC_ICON_W } else { 0 };
+    let mic_inset = if mic_width(app, frame.area().width) > 0 { MIC_WIDTH } else { 0 };
     let attached = attachment_lines(app, theme, frame.area().width.saturating_sub(mic_inset));
     let [transcript, gap, queue, hint_row, attach_row, input_row, rule, status_row, hints_row] =
         Layout::vertical([
@@ -1791,17 +1791,18 @@ fn input_height(app: &App, width: u16) -> u16 {
         .clamp(1, MAX_INPUT_LINES) as u16
 }
 
-/// Columns at the right of the prompt kept for the mic: a gap, three cells of
-/// animation and the five-cell pixel-art icon.
+/// Columns of the pixel-art mic itself, which is what can be clicked.
 const MIC_ICON_W: u16 = 5;
-/// Terminal rows the icon takes, centred on the prompt row.
+/// Terminal rows the icon takes, centred on the first prompt row.
 const MIC_ICON_H: u16 = 3;
-const MIC_WAVE_W: u16 = 3;
+/// Columns on each side of the mic for its sound waves, kept in every state.
+const MIC_ARC_W: u16 = 3;
 const MIC_GAP_W: u16 = 1;
-const MIC_WIDTH: u16 = MIC_GAP_W + MIC_WAVE_W + MIC_ICON_W;
+/// Columns at the right of the prompt kept for the mic.
+const MIC_WIDTH: u16 = MIC_GAP_W + MIC_ARC_W + MIC_ICON_W + MIC_ARC_W;
 
 fn mic_width(app: &App, width: u16) -> u16 {
-    if app.voice_ready && app.screen_area.height >= MIC_ICON_H + 2 && width >= MIC_WIDTH * 2 {
+    if app.screen_area.height >= MIC_ICON_H + 2 && width >= MIC_WIDTH * 2 {
         MIC_WIDTH
     } else {
         0
@@ -1815,10 +1816,10 @@ fn mic_icon_area(app: &App, area: Rect, mic: u16) -> Option<Rect> {
         return None;
     }
     let screen = app.screen_area;
-    let x = area.right().checked_sub(MIC_ICON_W)?;
+    let x = area.right().checked_sub(MIC_ICON_W + MIC_ARC_W)?;
     let y = area.y.checked_sub(1)?;
-    if x < screen.x
-        || x + MIC_ICON_W > screen.right()
+    if x < screen.x + MIC_ARC_W
+        || x + MIC_ICON_W + MIC_ARC_W > screen.right()
         || y < screen.y
         || y + MIC_ICON_H > screen.bottom()
     {
@@ -1828,7 +1829,7 @@ fn mic_icon_area(app: &App, area: Rect, mic: u16) -> Option<Rect> {
 }
 
 /// Splits the prompt's rows between the text and the mic. The clickable mic is
-/// only the icon's cells, not the animation beside it.
+/// only the icon's cells, not the sound waves beside it.
 fn place_input(app: &mut App, area: Rect) {
     let mic = mic_width(app, area.width);
     let icon = mic_icon_area(app, area, mic);
@@ -1837,133 +1838,125 @@ fn place_input(app: &mut App, area: Rect) {
     app.mic_area = icon.unwrap_or_default();
 }
 
-#[derive(Clone, Copy)]
-struct MicColors {
-    silver: Color,
-    mid: Color,
-    charcoal: Color,
-    outline: Color,
-}
+/// The mic and its sound waves, 2x3 pixels per cell: `#` body, `+` highlight,
+/// `i` and `o` inner and outer waves, `/` the muted slash. A cell can only show
+/// two colours, the empty background included.
+type MicSprite = [&'static str; MIC_ICON_H as usize * 3];
 
-/// Silver, mid-grey, charcoal and near-black, brightened on dark themes and
-/// darkened on light ones so the icon stays readable everywhere.
-fn mic_colors(theme: Theme, tint: Option<Color>) -> MicColors {
-    let light = theme::is_light(theme.bg);
-    let (charcoal, outline) = if light {
-        (Color::Rgb(52, 58, 66), Color::Rgb(16, 18, 22))
-    } else {
-        (Color::Rgb(72, 78, 86), Color::Rgb(20, 22, 26))
-    };
-    if let Some(color) = tint {
-        return MicColors { silver: color, mid: color, charcoal, outline };
-    }
-    if light {
-        MicColors {
-            silver: Color::Rgb(132, 140, 150),
-            mid: Color::Rgb(84, 92, 102),
-            charcoal,
-            outline,
+const MIC: MicSprite = [
+    ".o.......#++#.......o.",
+    "o...i...######...i...o",
+    "o..i....######....i..o",
+    "o..i..#.######.#..i..o",
+    "o..i..#.######.#..i..o",
+    "o...i.##......##.i...o",
+    ".o.....########.....o.",
+    "..........##..........",
+    "........######........",
+];
+
+const MIC_MUTED: MicSprite = [
+    ".........#++#...//....",
+    "........######.//.....",
+    "........######//......",
+    "......#.####//.#......",
+    "......#.###//..#......",
+    "......##..//..##......",
+    "........//#####.......",
+    ".......//.##..........",
+    ".....//...####........",
+];
+
+/// The block character with the given pixels of a 2x3 cell set, counted from
+/// the lowest bit left to right, top to bottom.
+fn sextant(mask: u32) -> char {
+    match mask {
+        0 => ' ',
+        0b010101 => '▌',
+        0b101010 => '▐',
+        0b111111 => '█',
+        // Unicode leaves out the four above, which existed already.
+        _ => {
+            let skipped = 1 + u32::from(mask > 0b010101) + u32::from(mask > 0b101010);
+            char::from_u32(0x1FB00 + mask - skipped).unwrap_or(' ')
         }
-    } else {
-        MicColors {
-            silver: Color::Rgb(224, 230, 234),
-            mid: Color::Rgb(150, 160, 168),
-            charcoal,
-            outline,
-        }
     }
 }
 
-/// A 5x6 pixel vintage desk microphone: checkered rounded head, dark band,
-/// charcoal lower half, silver yoke and base, and a dark stem.
-fn mic_pixel(x: usize, y: usize, colors: MicColors) -> Option<Color> {
-    const SPRITE: [&str; MIC_ICON_H as usize * 2] = [
-        ".SmS.",
-        ".mSm.",
-        "SKKKS",
-        "SCCCS",
-        ".SKS.",
-        "mSSSm",
-    ];
-    match SPRITE.get(y)?.as_bytes().get(x)? {
-        b'S' => Some(colors.silver),
-        b'm' => Some(colors.mid),
-        b'C' => Some(colors.charcoal),
-        b'K' => Some(colors.outline),
-        _ => None,
-    }
-}
-
-/// The mic, with moving bars while listening and a countdown before a send.
+/// The mic: light when idle, green between pulsing waves while listening,
+/// slashed without a key, and beside a countdown before a send.
 fn draw_mic(frame: &mut Frame, app: &App, theme: Theme) {
     if app.mic_area.is_empty() {
         return;
     }
-    const BARS: [&str; 4] = ["▁▃▅", "▃▅▇", "▅▇▃", "▇▃▁"];
-    let (wave, color, tint) = match &app.voice {
-        None => ("   ".to_string(), theme.muted, None),
-        Some(voice) if !voice.listening() => (" ⋯ ".to_string(), theme.muted, None),
-        Some(voice) => match voice.sending_in() {
-            Some(seconds) => (format!("⏎{seconds}s"), theme.warn, Some(theme.warn)),
-            None => (
-                BARS[(app.tick / 3 % 4) as usize].to_string(),
-                theme.accent,
-                Some(theme.accent),
-            ),
-        },
+    // Darker on light themes, to stand out from the background.
+    let light = theme::is_light(theme.bg);
+    let (body, highlight) = if light {
+        (Color::Rgb(107, 112, 133), Color::Rgb(138, 142, 163))
+    } else {
+        (Color::Rgb(225, 228, 238), Color::Rgb(255, 255, 255))
     };
-    let wave_area = Rect {
-        x: app.input_area.right(),
-        y: app.input_area.y,
-        width: MIC_WIDTH - MIC_ICON_W,
-        height: 1,
+    let (bright, dim) = if light {
+        (Color::Rgb(26, 148, 42), Color::Rgb(140, 205, 148))
+    } else {
+        (Color::Rgb(92, 245, 106), Color::Rgb(42, 145, 52))
     };
-    let line = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(wave, Style::default().fg(color)),
-    ]);
-    frame.render_widget(Paragraph::new(line), wave_area);
+    let red = Color::Rgb(255, 75, 62);
+
+    let listening = app.voice.as_ref().is_some_and(crate::voice::Voice::listening);
+    let sending = app.voice.as_ref().and_then(crate::voice::Voice::sending_in);
+    let (sprite, body, highlight, waves, label) = if !app.voice_ready {
+        (&MIC_MUTED, body, highlight, None, String::new())
+    } else if let Some(seconds) = sending {
+        (&MIC, theme.warn, theme.warn, None, format!("⏎{seconds}s"))
+    } else if listening {
+        // A pulse that travels outwards, then a pause.
+        let waves = match app.tick / 4 % 3 {
+            0 => (bright, dim),
+            1 => (dim, bright),
+            _ => (dim, dim),
+        };
+        (&MIC, bright, bright, Some(waves), String::new())
+    } else if app.voice.is_some() {
+        (&MIC, body, highlight, None, "  ⋯".to_string())
+    } else {
+        (&MIC, body, highlight, None, String::new())
+    };
+    let pixel = |x: usize, y: usize| match sprite[y].as_bytes()[x] {
+        b'#' => Some(body),
+        b'+' => Some(highlight),
+        b'i' => waves.map(|(inner, _)| inner),
+        b'o' => waves.map(|(_, outer)| outer),
+        b'/' => Some(red),
+        _ => None,
+    };
 
     let background = if app.provider == ProviderId::OpencodeGo {
         theme.panel
     } else {
         theme.bg
     };
-    let colors = mic_colors(theme, tint);
-    let area = app.mic_area;
+    let area = Rect {
+        x: app.mic_area.x - MIC_ARC_W,
+        width: MIC_ARC_W + MIC_ICON_W + MIC_ARC_W,
+        ..app.mic_area
+    };
     let buffer = frame.buffer_mut();
-    for cell_y in 0..area.height as usize {
-        for cell_x in 0..MIC_ICON_W as usize {
-            let top = mic_pixel(cell_x, cell_y * 2, colors);
-            let bottom = mic_pixel(cell_x, cell_y * 2 + 1, colors);
-            if top.is_none() && bottom.is_none() {
-                continue;
-            }
-            let x = area.x + cell_x as u16;
-            let y = area.y + cell_y as u16;
-            let Some(cell) = buffer.cell_mut((x, y)) else {
-                continue;
-            };
-            match (top, bottom) {
-                (Some(top), Some(bottom)) => {
-                    cell.set_symbol("▀");
-                    cell.set_fg(top);
-                    cell.set_bg(bottom);
-                }
-                (Some(top), None) => {
-                    cell.set_symbol("▀");
-                    cell.set_fg(top);
-                    cell.set_bg(background);
-                }
-                (None, Some(bottom)) => {
-                    cell.set_symbol("▄");
-                    cell.set_fg(bottom);
-                    cell.set_bg(background);
-                }
-                (None, None) => {}
-            }
-        }
+    for at in area.positions() {
+        let (left, top) = ((at.x - area.x) as usize * 2, (at.y - area.y) as usize * 3);
+        let pixels: [_; 6] = std::array::from_fn(|i| pixel(left + i % 2, top + i / 2));
+        let fg = pixels.iter().flatten().next().copied();
+        let bg = pixels.iter().flatten().find(|&&color| Some(color) != fg).copied();
+        let mask = (0..6).filter(|&i| fg.is_some() && pixels[i] == fg).map(|i| 1 << i).sum();
+        // Also clears the rule that some prompts draw behind the mic.
+        buffer[at]
+            .set_char(sextant(mask))
+            .set_fg(fg.unwrap_or(theme.fg))
+            .set_bg(bg.unwrap_or(background));
     }
+    let color = if sending.is_some() { theme.warn } else { theme.muted };
+    let at = (app.input_area.right(), app.input_area.y);
+    buffer.set_string(at.0, at.1, label, Style::default().fg(color));
 }
 
 /// Draws the prompt and places the terminal cursor where typing continues.
@@ -3563,75 +3556,148 @@ mod layout_tests {
     fn the_mic_sits_right_of_the_text_in_every_layout() {
         for provider in ProviderId::ALL {
             let mut app = chat(provider, "hi");
-            assert!(!screen(&mut app).concat().contains('🎤'), "no key, no mic");
-            assert!(app.mic_area.is_empty(), "{provider:?}");
-            let full = app.input_area;
-
             app.voice_ready = true;
-            app.input = "x".repeat(200).into();
+            app.input = "x".repeat(150).into();
             let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             let (text, mic) = (app.input_area, app.mic_area);
-            assert_eq!(text.width + MIC_WIDTH, full.width, "{provider:?}");
+            let full_right = app.screen_area.right();
+            assert_eq!(text.right() + MIC_WIDTH, full_right, "{provider:?}");
             assert_eq!((mic.width, mic.height), (MIC_ICON_W, MIC_ICON_H), "{provider:?}");
             assert_eq!(mic.y, text.y - 1, "{provider:?}");
-            assert_eq!(mic.right(), full.right(), "{provider:?}");
-            assert_eq!(mic.x, text.right() + MIC_WIDTH - MIC_ICON_W, "{provider:?}");
+            assert_eq!(mic.right() + MIC_ARC_W, full_right, "{provider:?}");
             let buffer = terminal.backend().buffer();
-            let line = |dy: u16| -> String {
-                (mic.x..mic.right()).map(|x| buffer[(x, mic.y + dy)].symbol()).collect()
-            };
-            assert!(
-                (0..MIC_ICON_W).all(|x| buffer[(mic.x + x, mic.y)].symbol() != "🎤"),
-                "{provider:?}"
-            );
-            for x in 1..MIC_ICON_W - 1 {
-                assert_eq!(buffer[(mic.x + x, mic.y)].symbol(), "▀", "{provider:?}");
-            }
-            assert_eq!(line(1), "▀▀▀▀▀", "{provider:?}");
-            assert_eq!(line(2), "▄▀▀▀▄", "{provider:?}");
             // Every typed character is still on screen, none under the mic or its animation strip.
             let typed = |area: Rect| {
                 area.positions().filter(|&at| buffer[at].symbol() == "x").count()
             };
-            assert_eq!(typed(text), 200, "{provider:?}");
+            assert_eq!(typed(text), 150, "{provider:?}");
             assert_eq!(typed(mic), 0, "{provider:?}");
             let strip = Rect { width: MIC_WIDTH, height: text.height, ..Rect { x: text.right(), ..text } };
             assert_eq!(typed(strip), 0, "{provider:?}");
         }
     }
 
-    #[test]
-    fn the_mic_colours_change_while_listening_on_every_theme() {
-        for provider in ProviderId::ALL {
-            for choice in [0, 2] {
-                let mut app = chat(provider, "hi");
-                app.voice_ready = true;
-                app.theme_choice = choice;
-                let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
-                terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-                let at = app.mic_area;
-                let cell = |buffer: &ratatui::buffer::Buffer, pos: (u16, u16)| {
-                    let cell = &buffer[pos];
-                    (cell.symbol().to_string(), cell.fg, cell.bg)
-                };
-                let idle: Vec<_> =
-                    at.positions().map(|pos| cell(terminal.backend().buffer(), pos.into())).collect();
-                let head = (at.x + 1, at.y);
-                let idle_head = cell(terminal.backend().buffer(), head);
-
-                app.voice = Some(crate::voice::Voice::idle());
-                terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-                let buffer = terminal.backend().buffer();
-                let accent = theme::active(provider, choice).accent;
-                assert_eq!(cell(buffer, head).1, accent, "{provider:?} {choice}");
-                assert_ne!(cell(buffer, head).1, idle_head.1, "{provider:?} {choice}");
-                assert!(
-                    at.positions().any(|pos| cell(buffer, pos.into()) != idle
-                        [(pos.y - at.y) as usize * at.width as usize + (pos.x - at.x) as usize]),
-                    "{provider:?} {choice}: icon did not change while listening"
-                );
+    /// The colour of every pixel of the mic and its waves, read off the screen.
+    fn mic_pixels(app: &mut App) -> Vec<Vec<Color>> {
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mic = app.mic_area;
+        let mut rows = Vec::new();
+        for y in 0..mic.height * 3 {
+            let mut row = Vec::new();
+            for x in 0..(MIC_ARC_W + MIC_ICON_W + MIC_ARC_W) * 2 {
+                let cell = &buffer[(mic.x - MIC_ARC_W + x / 2, mic.y + y / 3)];
+                let symbol = cell.symbol().chars().next().unwrap();
+                let mask = (0..64).find(|&mask| sextant(mask) == symbol).unwrap_or(0);
+                let on = mask >> (y % 3 * 2 + x % 2) & 1 == 1;
+                row.push(if on { cell.fg } else { cell.bg });
             }
+            rows.push(row);
+        }
+        rows
+    }
+
+    const MIC_GREEN: Color = Color::Rgb(92, 245, 106);
+    const MIC_RED: Color = Color::Rgb(255, 75, 62);
+
+    #[test]
+    fn sextants_match_their_unicode_names() {
+        let expected = [(0, ' '), (1, '🬀'), (20, '🬓'), (21, '▌'), (22, '🬔'), (41, '🬧'), (42, '▐'), (43, '🬨'), (62, '🬻'), (63, '█')];
+        for (mask, symbol) in expected {
+            assert_eq!(sextant(mask), symbol, "{mask}");
+        }
+    }
+
+    #[test]
+    fn the_mic_draws_each_state_pixel_by_pixel_on_every_theme() {
+        for provider in ProviderId::ALL {
+            for choice in 0..theme::THEMES.len() {
+                for (ready, listening) in [(true, false), (true, true), (false, false)] {
+                    let mut app = chat(provider, "hi");
+                    app.theme_choice = choice;
+                    app.voice_ready = ready;
+                    app.voice = listening.then(crate::voice::Voice::idle);
+                    let theme = theme::active(provider, choice);
+                    let background =
+                        if provider == ProviderId::OpencodeGo { theme.panel } else { theme.bg };
+                    let pixels = mic_pixels(&mut app);
+                    let sprite = if ready { MIC } else { MIC_MUTED };
+                    // Every pixel of a kind has one colour, unlike the background.
+                    let colour = |kind: char| {
+                        let mut found = sprite.iter().zip(&pixels).flat_map(|(row, colours)| {
+                            row.chars().zip(colours).filter(|(ch, _)| *ch == kind).map(|(_, c)| *c)
+                        });
+                        let first = found.next();
+                        assert!(found.all(|c| Some(c) == first), "{provider:?} {choice} {kind}");
+                        first
+                    };
+                    let label = format!("{provider:?} {choice} {ready} {listening}");
+                    assert_eq!(colour('.'), Some(background), "{label}");
+                    assert_ne!(colour('#'), Some(background), "{label}");
+                    assert_eq!(colour('o') != Some(background), listening || !ready, "{label}");
+                    assert_eq!(colour('i') != Some(background), listening || !ready, "{label}");
+                    assert_eq!(colour('/'), (!ready).then_some(MIC_RED), "{label}");
+                    if listening {
+                        let Some(Color::Rgb(r, g, b)) = colour('#') else { panic!("{label}") };
+                        assert!(g > 2 * r && g > 2 * b, "{label}: not green");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_waves_pulse_outwards_while_the_mic_stays_green() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.voice_ready = true;
+            app.voice = Some(crate::voice::Voice::idle());
+            let mut frames = Vec::new();
+            for _ in 0..3 {
+                let pixels = mic_pixels(&mut app);
+                // Mid-height: outer and inner wave on both sides, and the head.
+                let [outer, inner, head, right_inner, right_outer] =
+                    [0, 3, 10, 18, 21].map(|x| pixels[3][x]);
+                assert_eq!((outer, inner), (right_outer, right_inner), "{provider:?}");
+                assert_eq!(head, MIC_GREEN, "{provider:?}");
+                frames.push((inner == MIC_GREEN, outer == MIC_GREEN));
+                app.tick += 4;
+            }
+            assert_eq!(frames, [(true, false), (false, true), (false, false)], "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn the_layout_is_the_same_in_every_mic_state() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            app.input = "x".repeat(60).into();
+            screen(&mut app);
+            let muted = (app.input_area, app.mic_area, app.transcript_area);
+            assert!(!app.mic_area.is_empty(), "{provider:?}");
+            app.voice_ready = true;
+            screen(&mut app);
+            assert_eq!((app.input_area, app.mic_area, app.transcript_area), muted, "{provider:?}");
+            app.voice = Some(crate::voice::Voice::idle());
+            screen(&mut app);
+            assert_eq!((app.input_area, app.mic_area, app.transcript_area), muted, "{provider:?}");
+            app.toggle_voice();
+            assert!(screen(&mut app).concat().contains('⋯'), "{provider:?}");
+            assert_eq!((app.input_area, app.mic_area, app.transcript_area), muted, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_the_muted_mic_points_to_settings_without_recording() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "hi");
+            assert!(mic_pixels(&mut app).concat().contains(&MIC_RED), "{provider:?}");
+            let at = app.mic_area;
+            mouse(&mut app, MouseKind::Down, at.x + MIC_ICON_W / 2, at.y + 1);
+            assert!(app.voice.is_none(), "{provider:?}");
+            assert!(app.active_notice().is_some_and(|notice| notice.contains("/settings")), "{provider:?}");
         }
     }
 
@@ -3642,10 +3708,10 @@ mod layout_tests {
             app.voice_ready = true;
             app.voice = Some(crate::voice::Voice::idle());
             let first = screen(&mut app).concat();
-            app.tick += 3;
-            assert_ne!(first, screen(&mut app).concat(), "{provider:?}");
+            app.tick += 4;
+            assert_eq!(first, screen(&mut app).concat(), "{provider:?}: only colours change");
             let at = app.mic_area;
-            // The animation strip beside the icon is not part of the button.
+            // The waves beside the icon is not part of the button.
             mouse(&mut app, MouseKind::Down, at.x - 1, at.y + 1);
             assert!(app.voice.as_ref().is_some_and(crate::voice::Voice::listening), "{provider:?}");
             mouse(&mut app, MouseKind::Down, at.x + MIC_ICON_W / 2, at.y + 1);
@@ -3657,8 +3723,8 @@ mod layout_tests {
     fn the_mic_keeps_working_on_narrow_terminals() {
         for provider in ProviderId::ALL {
             let first = match provider {
-                ProviderId::OpencodeGo => 19,
-                _ => 18,
+                ProviderId::OpencodeGo => 25,
+                _ => 24,
             };
             for width in [2, 8, 12, first - 1, first, first + 4, 40] {
                 let mut app = chat(provider, "hi");
@@ -3673,7 +3739,7 @@ mod layout_tests {
                 if shown {
                     assert_eq!(app.mic_area.width, MIC_ICON_W, "{provider:?} width {width}");
                     assert_eq!(app.mic_area.height, MIC_ICON_H, "{provider:?} width {width}");
-                    assert_eq!(app.mic_area.right(), app.screen_area.right(), "{provider:?} width {width}");
+                    assert_eq!(app.mic_area.right() + MIC_ARC_W, app.screen_area.right(), "{provider:?} width {width}");
                     let frame_width = app.screen_area.width
                         - u16::from(provider == ProviderId::OpencodeGo);
                     assert_eq!(area.width + MIC_WIDTH, frame_width, "{provider:?} width {width}");
@@ -3704,9 +3770,8 @@ mod layout_tests {
                 "{provider:?}: overlay {overlay:?} covers mic {mic:?}"
             );
             let buffer = terminal.backend().buffer();
-            for x in mic.x + 1..mic.right() - 1 {
-                assert_eq!(buffer[(x, mic.y)].symbol(), "▀", "{provider:?}");
-            }
+            let head: String = (mic.x..mic.right()).map(|x| buffer[(x, mic.y)].symbol()).collect();
+            assert_eq!(head, " 🬻🬂🬺 ", "{provider:?}");
         }
     }
 
@@ -3735,9 +3800,9 @@ mod layout_tests {
                 let row = |dy: u16| -> String {
                     (mic.x..mic.right()).map(|x| buffer[(x, mic.y + dy)].symbol()).collect()
                 };
-                assert_eq!(row(0), " ▀▀▀ ", "{provider:?} notice={notice}");
-                assert_eq!(row(1), "▀▀▀▀▀", "{provider:?} notice={notice}");
-                assert_eq!(row(2), "▄▀▀▀▄", "{provider:?} notice={notice}");
+                assert_eq!(row(0), " 🬻🬂🬺 ", "{provider:?} notice={notice}");
+                assert_eq!(row(1), "🬲🬎🬎🬎🬷", "{provider:?} notice={notice}");
+                assert_eq!(row(2), "🬁🬰█🬰🬀", "{provider:?} notice={notice}");
                 let shown: String = (0..20u16)
                     .flat_map(|y| (0..40u16).map(move |x| (x, y)))
                     .map(|(x, y)| buffer[(x, y)].symbol())
@@ -3813,13 +3878,9 @@ mod layout_tests {
                             "{provider:?} h={height} long={long}"
                         );
                         let buffer = terminal.backend().buffer();
-                        for x in mic.x + 1..mic.right() - 1 {
-                            assert_eq!(
-                                buffer[(x, mic.y)].symbol(),
-                                "▀",
-                                "{provider:?} h={height} long={long}"
-                            );
-                        }
+                        let head: String =
+                            (mic.x..mic.right()).map(|x| buffer[(x, mic.y)].symbol()).collect();
+                        assert_eq!(head, " 🬻🬂🬺 ", "{provider:?} h={height} long={long}");
                     }
                 }
             }
@@ -3832,7 +3893,7 @@ mod layout_tests {
             let mut app = chat(provider, "hi");
             let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            let full = app.input_area.width;
+            let full = app.screen_area.right() - app.input_area.x;
 
             app.voice_ready = true;
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
@@ -4169,7 +4230,7 @@ mod layout_tests {
         for provider in ProviderId::ALL {
             let mut app = chat(provider, "hi");
             app.input = "!".into();
-            let rows = screen(&mut app);
+            let (rows, _) = slash_screen(&mut app, 100, 20);
             let all = rows.join("\n");
             match provider {
                 ProviderId::Claude => {
