@@ -7,6 +7,7 @@
 //! That yields the on-screen cell range of each link, which `apply_links`
 //! turns into OSC 8 terminal hyperlinks (Ctrl+click in most terminals).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroU16;
@@ -89,7 +90,14 @@ pub fn render(text: &str, theme: Theme, width: usize) -> Rendered {
 /// would only fill the cache with stale prefixes.
 pub fn render_uncached(text: &str, theme: Theme, width: usize) -> Rendered {
     let mut urls = Vec::new();
-    let marked = mark_links(text, &mut urls);
+    // Plain prose needs no marker pass: only backticks, links and bare URLs
+    // change the text the markdown parser sees.
+    let marked: Cow<'_, str> =
+        if text.contains('`') || text.contains('[') || text.contains("http") {
+            Cow::Owned(mark_links(text, &mut urls))
+        } else {
+            Cow::Borrowed(text)
+        };
 
     let config = ThemeConfig::new()
         .with_text_color(theme.fg)
@@ -318,8 +326,10 @@ fn markdown_link(chars: &[char], open: usize) -> Option<(usize, usize, usize)> {
 }
 
 fn bare_url_end(chars: &[char], start: usize) -> Option<usize> {
-    let head: String = chars[start..].iter().take(8).collect();
-    if !(head.starts_with("http://") || head.starts_with("https://")) {
+    const HTTP: &[char] = &['h', 't', 't', 'p', ':', '/', '/'];
+    const HTTPS: &[char] = &['h', 't', 't', 'p', 's', ':', '/', '/'];
+    let rest = chars.get(start..)?;
+    if !rest.starts_with(HTTPS) && !rest.starts_with(HTTP) {
         return None;
     }
     let mut end = start;
@@ -340,8 +350,18 @@ fn push_open(out: &mut String, id: usize) {
 }
 
 fn protect(url: &str) -> String {
-    url.replace('_', &UNDERSCORE.to_string())
-        .replace('*', &ASTERISK.to_string())
+    if !url.contains('_') && !url.contains('*') {
+        return url.to_string();
+    }
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        match ch {
+            '_' => out.push(UNDERSCORE),
+            '*' => out.push(ASTERISK),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------- extraction

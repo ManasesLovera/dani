@@ -824,6 +824,8 @@ pub struct CachedLink {
 pub struct TranscriptCache {
     pub key: TranscriptKey,
     pub lines: Vec<Line<'static>>,
+    /// Wrapped row count of each line.
+    pub counts: Vec<usize>,
     /// Transcript row where each line starts.
     pub row_starts: Vec<usize>,
     pub links: Vec<CachedLink>,
@@ -831,7 +833,14 @@ pub struct TranscriptCache {
 }
 
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
-    for &byte in bytes {
+    // Whole words at a time: fingerprints walk every line and message on each
+    // frame, so a byte loop is the wrong shape.
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        *hash ^= u64::from_le_bytes(word.try_into().unwrap());
+        *hash = hash.wrapping_mul(0x100000001b3).rotate_left(29);
+    }
+    for &byte in words.remainder() {
         *hash ^= byte as u64;
         *hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -840,6 +849,120 @@ fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
 fn hash_str(hash: &mut u64, text: &str) {
     hash_bytes(hash, text.as_bytes());
     hash_bytes(hash, &[0xff]);
+}
+
+/// Hashes the start of a possibly large string plus its length, hashing the
+/// same part the tool summary shows, without allocating that summary.
+fn hash_preview(hash: &mut u64, text: &str) {
+    hash_bytes(hash, &(text.len() as u64).to_le_bytes());
+    hash_bytes(hash, &text.as_bytes()[..text.len().min(64)]);
+}
+
+fn hash_opt_str(hash: &mut u64, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            hash_bytes(hash, &[1]);
+            hash_str(hash, text);
+        }
+        None => hash_bytes(hash, &[0]),
+    }
+}
+
+fn hash_opt_usize(hash: &mut u64, value: Option<usize>) {
+    match value {
+        Some(number) => {
+            hash_bytes(hash, &[1]);
+            hash_bytes(hash, &(number as u64).to_le_bytes());
+        }
+        None => hash_bytes(hash, &[0]),
+    }
+}
+
+fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
+    hash_str(hash, call.name());
+    match call {
+        ToolCall::Bash { command } => hash_str(hash, command),
+        ToolCall::ReadFile { path, offset, limit } => {
+            hash_str(hash, path);
+            hash_opt_usize(hash, *offset);
+            hash_opt_usize(hash, *limit);
+        }
+        ToolCall::WriteFile { path, content } => {
+            hash_str(hash, path);
+            hash_bytes(hash, &(content.len() as u64).to_le_bytes());
+        }
+        ToolCall::EditFile { path, old_string, new_string, replace_all } => {
+            hash_str(hash, path);
+            hash_preview(hash, old_string);
+            hash_preview(hash, new_string);
+            hash_bytes(hash, &[*replace_all as u8]);
+        }
+        ToolCall::SearchWeb { query, num_results } => {
+            hash_str(hash, query);
+            hash_bytes(hash, &(*num_results as u64).to_le_bytes());
+        }
+        ToolCall::FetchWeb { url } => hash_str(hash, url),
+        ToolCall::Glob { pattern, path } => {
+            hash_str(hash, pattern);
+            hash_opt_str(hash, path.as_deref());
+        }
+        ToolCall::Grep { pattern, path, glob, ignore_case } => {
+            hash_str(hash, pattern);
+            hash_opt_str(hash, path.as_deref());
+            hash_opt_str(hash, glob.as_deref());
+            hash_bytes(hash, &[*ignore_case as u8]);
+        }
+        ToolCall::AskUser { questions } => {
+            hash_bytes(hash, &(questions.len() as u64).to_le_bytes());
+            for question in questions {
+                hash_str(hash, &question.header);
+                hash_str(hash, &question.text);
+                hash_bytes(hash, &[question.multi as u8]);
+                hash_bytes(hash, &(question.options.len() as u64).to_le_bytes());
+                for option in &question.options {
+                    hash_str(hash, &option.label);
+                    hash_str(hash, &option.description);
+                }
+            }
+        }
+        ToolCall::SpawnAgent { agent, title, prompt, model } => {
+            hash_str(hash, agent);
+            hash_str(hash, title);
+            hash_bytes(hash, &(prompt.len() as u64).to_le_bytes());
+            hash_opt_str(hash, model.as_deref());
+        }
+        ToolCall::CreateTasks { tasks } => {
+            hash_bytes(hash, &(tasks.len() as u64).to_le_bytes());
+            for task in tasks {
+                hash_str(hash, &task.title);
+                hash_bytes(hash, &(task.prompt.len() as u64).to_le_bytes());
+                hash_bytes(hash, &(task.steps.len() as u64).to_le_bytes());
+                for step in &task.steps {
+                    hash_str(hash, step);
+                }
+                hash_opt_str(hash, task.after.as_deref());
+            }
+        }
+        ToolCall::MessageAgent { task, agent, message, interrupt } => {
+            hash_bytes(hash, &(*task as u64).to_le_bytes());
+            hash_opt_str(hash, agent.as_deref());
+            hash_bytes(hash, &(message.len() as u64).to_le_bytes());
+            hash_bytes(hash, &[*interrupt as u8]);
+        }
+        ToolCall::SetTaskModel { task, agent, model } => {
+            hash_bytes(hash, &(*task as u64).to_le_bytes());
+            hash_opt_str(hash, agent.as_deref());
+            hash_str(hash, model);
+        }
+        ToolCall::ListTasks => {}
+        ToolCall::StopTask { task } => hash_bytes(hash, &(*task as u64).to_le_bytes()),
+        ToolCall::DeleteTask { tasks } => {
+            hash_bytes(hash, &(tasks.len() as u64).to_le_bytes());
+            for &id in tasks {
+                hash_bytes(hash, &(id as u64).to_le_bytes());
+            }
+        }
+    }
 }
 
 fn messages_fingerprint(app: &App) -> u64 {
@@ -863,7 +986,7 @@ fn messages_fingerprint(app: &App) -> u64 {
         for block in &message.calls {
             hash_str(&mut hash, &block.name);
             if let Ok(call) = &block.call {
-                hash_str(&mut hash, &call.summary());
+                hash_tool_call(&mut hash, call);
             }
         }
         hash_bytes(&mut hash, &(message.images.len() as u64).to_le_bytes());
@@ -931,8 +1054,23 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
         let (lines, links) = provider_lines_marked(app, theme, area.width);
         // Scrolling counts screen rows, and a long line wraps into several.
         // Count them the way the paragraph wraps, or the newest lines end up
-        // off screen.
-        let counts = count_rows(app, &lines, area.width);
+        // off screen. A streaming reply only changes its tail, so rows of the
+        // unchanged line prefix are reused without hashing every line again.
+        let counts = {
+            let previous = app.transcript_cache.borrow();
+            // Row counts depend on the width as well as the line, and a line
+            // that compares equal still wraps differently at another width.
+            let old = previous.as_ref().filter(|old| old.key.width == area.width);
+            let shared = old.map_or(0, |old| {
+                old.lines.iter().zip(&lines).take_while(|(a, b)| a == b).count()
+            });
+            let mut counts = match old {
+                Some(old) if shared > 0 => old.counts[..shared].to_vec(),
+                _ => Vec::with_capacity(lines.len()),
+            };
+            counts.extend(count_rows(app, &lines[shared..], area.width));
+            counts
+        };
         let mut row_starts = Vec::with_capacity(lines.len());
         let mut rows = 0usize;
         let mut cached_links = Vec::with_capacity(links.len());
@@ -955,6 +1093,7 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
         *app.transcript_cache.borrow_mut() = Some(TranscriptCache {
             key,
             lines,
+            counts,
             row_starts,
             links: cached_links,
             rows,
@@ -1001,10 +1140,19 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
             .partition_point(|&row| row <= end_row)
             .min(cache.lines.len());
         let kept = copying.then(|| cache.lines.clone());
+        // Only links that land on screen are cloned; a long transcript can
+        // hold hundreds of them, and a frame needs a handful at most.
+        let end_row = scroll as usize + area.height as usize;
+        let links: Vec<CachedLink> = cache
+            .links
+            .iter()
+            .filter(|link| link.row >= scroll as usize && link.row < end_row)
+            .cloned()
+            .collect();
         (
             cache.lines[first..last].to_vec(),
             scroll as usize - cache.row_starts.get(first).copied().unwrap_or(0),
-            cache.links.clone(),
+            links,
             kept,
         )
     };
@@ -3461,6 +3609,79 @@ mod layout_tests {
     }
 
     #[test]
+    fn streaming_rebuild_reuses_row_counts_and_matches_a_cold_pass() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(
+                provider,
+                "first line\n\nsecond line that is long enough to wrap around forty columns",
+            );
+            app.streaming = true;
+            let _ = screen(&mut app);
+            app.messages
+                .last_mut()
+                .unwrap()
+                .text
+                .push_str("\n\nappended paragraph with more words to wrap");
+            let _ = screen(&mut app);
+            let (lines, counts, rows) = {
+                let cache = app.transcript_cache.borrow();
+                let cache = cache.as_ref().unwrap();
+                (cache.lines.clone(), cache.counts.clone(), cache.rows)
+            };
+            assert_eq!(counts.iter().sum::<usize>(), rows);
+
+            // The reused prefix must match what a cold pass computes.
+            app.transcript_cache.replace(None);
+            app.line_rows.borrow_mut().clear();
+            let _ = screen(&mut app);
+            let cache = app.transcript_cache.borrow();
+            let cache = cache.as_ref().unwrap();
+            assert_eq!(cache.lines, lines, "{provider:?}");
+            assert_eq!(cache.counts, counts, "{provider:?}");
+            assert_eq!(cache.rows, rows, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn row_counts_are_recounted_when_the_transcript_width_changes() {
+        for provider in ProviderId::ALL {
+            let mut app = chat(provider, "one line\n\nbottom marker line");
+            app.path = "/home/mlovera/very/long/project/path/that/wraps/in/narrow/terminals/dani".into();
+            let render = |app: &mut App, width: u16, height: u16| {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw(frame, app)).unwrap();
+            };
+            let cache_state = |app: &App| {
+                let cache = app.transcript_cache.borrow();
+                let cache = cache.as_ref().unwrap();
+                (cache.counts.clone(), cache.rows)
+            };
+
+            // Warm at a wide width, then narrow the terminal: header lines
+            // compare equal but wrap differently, so their counts must be
+            // recomputed.
+            render(&mut app, 100, 12);
+            let wide = cache_state(&app);
+            render(&mut app, 36, 12);
+            let narrow = cache_state(&app);
+            assert_ne!(wide, narrow, "{provider:?}");
+            app.transcript_cache.replace(None);
+            app.line_rows.borrow_mut().clear();
+            render(&mut app, 36, 12);
+            assert_eq!(narrow, cache_state(&app), "{provider:?}");
+
+            // And back to wide.
+            render(&mut app, 100, 12);
+            let wide_again = cache_state(&app);
+            app.transcript_cache.replace(None);
+            app.line_rows.borrow_mut().clear();
+            render(&mut app, 100, 12);
+            assert_eq!(wide_again, cache_state(&app), "{provider:?}");
+            assert_eq!(wide, wide_again, "{provider:?}");
+        }
+    }
+
+    #[test]
     fn theme_picker_previews_its_highlight_in_the_whole_ui() {
         for provider in ProviderId::ALL {
             let mut app = chat(provider, "hi");
@@ -3828,5 +4049,4 @@ mod splash_tests {
             "{rows:#?}"
         );
     }
-
 }

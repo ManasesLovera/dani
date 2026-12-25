@@ -323,14 +323,15 @@ fn user_message(lines: &mut Vec<Line<'static>>, message: &ChatMessage, theme: Th
     for line in message.text.lines() {
         rows.extend(wrap(line, room, room, usize::MAX));
     }
-    for (index, row) in rows.into_iter().enumerate() {
+    for (index, mut row) in rows.into_iter().enumerate() {
         let pad = room.saturating_sub(row.chars().map(char_width).sum());
+        row.extend(std::iter::repeat_n(' ', pad));
         lines.push(Line::from(vec![
             Span::styled(
                 if index == 0 { "❯ " } else { "  " },
                 Style::default().fg(theme.muted).bg(theme.panel),
             ),
-            Span::styled(format!("{row}{}", " ".repeat(pad)), text),
+            Span::styled(row, text),
         ]));
     }
     for badge in badges {
@@ -716,22 +717,29 @@ fn char_width(ch: char) -> usize {
 /// Clips to `room` columns. Tabs become spaces and control characters go,
 /// since the terminal buffer cannot hold either.
 pub fn fit(text: &str, room: usize) -> String {
-    let clean: String = text
-        .replace('\t', "    ")
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect();
-    if clean.chars().map(char_width).sum::<usize>() <= room {
+    let mut clean = String::with_capacity(text.len());
+    let mut width = 0usize;
+    for ch in text.chars() {
+        if ch == '\t' {
+            clean.push_str("    ");
+            width += 4;
+        } else if !ch.is_control() {
+            clean.push(ch);
+            width += char_width(ch);
+        }
+    }
+    if width <= room {
         return clean;
     }
+    let mut out = String::with_capacity(clean.len().min(room) + 1);
     let mut used = 1;
-    let mut out: String = clean
-        .chars()
-        .take_while(|ch| {
-            used += char_width(*ch);
-            used <= room
-        })
-        .collect();
+    for ch in clean.chars() {
+        used += char_width(ch);
+        if used > room {
+            break;
+        }
+        out.push(ch);
+    }
     out.push('…');
     out
 }
@@ -739,16 +747,18 @@ pub fn fit(text: &str, room: usize) -> String {
 /// Splits `text` into rows, at spaces where possible. The first row has `first`
 /// columns and the others `rest`; an ellipsis replaces what goes past `max` rows.
 pub fn wrap(text: &str, first: usize, rest: usize, max: usize) -> Vec<String> {
-    let width_of = |row: &str| row.chars().map(char_width).sum::<usize>();
     let mut rows = vec![String::new()];
     let mut room = first.max(1);
     let mut column = 0;
-    for ch in text.replace('\t', "    ").chars() {
+    for ch in expand_tabs(text) {
         let size = char_width(ch);
         if ch == '\n' || column + size > room {
             if rows.len() == max {
-                let row = &mut rows[max - 1];
-                while width_of(row) + 1 > room && row.pop().is_some() {}
+                let row = rows.last_mut().unwrap();
+                while column + 1 > room {
+                    let Some(popped) = row.pop() else { break };
+                    column = column.saturating_sub(char_width(popped));
+                }
                 row.push('…');
                 break;
             }
@@ -759,7 +769,7 @@ pub fn wrap(text: &str, first: usize, rest: usize, max: usize) -> Vec<String> {
                 }
                 _ => String::new(),
             };
-            column = width_of(&carried);
+            column = carried.chars().map(char_width).sum();
             rows.push(carried);
             room = rest.max(1);
         }
@@ -769,6 +779,20 @@ pub fn wrap(text: &str, first: usize, rest: usize, max: usize) -> Vec<String> {
         }
     }
     rows
+}
+
+/// Characters of `text` with tabs expanded to four spaces, without copying it.
+fn expand_tabs(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().flat_map(|ch| {
+        let mut buf = [' '; 4];
+        let len = if ch == '\t' {
+            4
+        } else {
+            buf[0] = ch;
+            1
+        };
+        buf.into_iter().take(len)
+    })
 }
 
 pub fn draw_tool_prompt(
@@ -872,6 +896,15 @@ mod tests {
         assert_eq!(wrap("abcdefghij", 4, 4, 9), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap("abcdefghij", 4, 4, 2), ["abcd", "efg…"]);
         assert_eq!(wrap("a\nb\nc", 9, 9, 2), ["a", "b…"]);
+    }
+
+    #[test]
+    fn tabs_expand_and_controls_are_dropped() {
+        assert_eq!(fit("a\tb", 8), "a    b");
+        assert_eq!(fit("abcd\tef", 5), "abcd…");
+        assert_eq!(fit("ab\u{7}cd", 8), "abcd");
+        assert_eq!(wrap("a\tb", 8, 8, 9), ["a    b"]);
+        assert_eq!(wrap("ab\tcd", 4, 4, 9), ["ab  ", "  cd"]);
     }
 
     #[test]
