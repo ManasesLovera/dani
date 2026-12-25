@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -207,8 +209,9 @@ impl AgyProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = process::spawn(&mut command)
-            .map_err(|err| format!("could not start {program}: {err}"))?;
+        let mut child = process::spawn(&mut command).map_err(|err| {
+            LlmError::new(ErrorKind::Spawn, format!("could not start {program}: {err}"))
+        })?;
         let stdin = child.stdin.take();
         let stdout = child
             .stdout
@@ -414,6 +417,8 @@ pub enum ErrorKind {
     Server,
     /// Provider endpoint/binary unavailable.
     Endpoint,
+    /// The provider process could not be started at all.
+    Spawn,
     /// Context length exceeded (request problem, never fall back).
     ContextLength,
     /// Invalid request body or rejected tool call (never fall back).
@@ -438,6 +443,7 @@ impl ErrorKind {
                 | ErrorKind::Timeout
                 | ErrorKind::Server
                 | ErrorKind::Endpoint
+                | ErrorKind::Spawn
         )
     }
 
@@ -450,6 +456,7 @@ impl ErrorKind {
                 | ErrorKind::Timeout
                 | ErrorKind::Server
                 | ErrorKind::Endpoint
+                | ErrorKind::Spawn
         )
     }
 
@@ -465,6 +472,7 @@ impl ErrorKind {
             ErrorKind::Timeout => "timed out",
             ErrorKind::Server => "provider server error",
             ErrorKind::Endpoint => "provider unavailable",
+            ErrorKind::Spawn => "provider could not start",
             ErrorKind::ContextLength => "context length exceeded",
             ErrorKind::InvalidRequest => "invalid request",
             ErrorKind::Cancelled => "cancelled",
@@ -1351,6 +1359,7 @@ fn claude(
     tx: &Sender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), LlmError> {
+    let system_prompt = SystemPromptFile::write(&request.system)?;
     let mut command = Command::new("claude");
     command.current_dir(&request.cwd);
 
@@ -1377,16 +1386,13 @@ fn claude(
         .flat_map(|turn| turn.images.iter())
         .collect();
 
-    let stdin_payload = if images.is_empty() {
-        command.arg("-p").arg(&prompt);
-        None
-    } else {
-        command
-            .arg("-p")
-            .arg("--input-format")
-            .arg("stream-json");
-        Some(claude_stream_json_input(&prompt, &images))
-    };
+    // Prompts can grow past Linux's 128 KiB argument limit, so they always
+    // travel through stdin instead of argv. Images use the same NDJSON input.
+    command
+        .arg("-p")
+        .arg("--input-format")
+        .arg("stream-json");
+    let stdin_payload = claude_stream_json_input(&prompt, &images);
 
     command
         .arg("--output-format")
@@ -1404,20 +1410,72 @@ fn claude(
         .arg("--tools")
         .arg("")
         .arg("--strict-mcp-config")
-        .arg("--system-prompt")
-        .arg(&request.system);
+        .arg("--system-prompt-file")
+        .arg(system_prompt.path());
 
     run_json_stream(
         &mut command,
-        stdin_payload.as_deref(),
+        Some(&stdin_payload),
         tx,
         cancel,
         &mut |value, tx, saw_text| parse_claude_event(value, tx, saw_text),
     )
 }
 
+static NEXT_SYSTEM_PROMPT_FILE: AtomicU64 = AtomicU64::new(0);
+
+/// The system prompt handed to `claude --system-prompt-file`, removed with it.
+struct SystemPromptFile {
+    path: PathBuf,
+}
+
+impl SystemPromptFile {
+    fn write(prompt: &str) -> Result<Self, LlmError> {
+        let dir = std::env::temp_dir();
+        for _ in 0..100 {
+            let id = NEXT_SYSTEM_PROMPT_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("dani-system-{}-{id}.md", std::process::id()));
+            let mut file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(LlmError::new(
+                        ErrorKind::Unknown,
+                        format!("could not write system prompt: {err}"),
+                    ));
+                }
+            };
+            if let Err(err) = file.write_all(prompt.as_bytes()) {
+                let _ = std::fs::remove_file(&path);
+                return Err(LlmError::new(
+                    ErrorKind::Unknown,
+                    format!("could not write system prompt: {err}"),
+                ));
+            }
+            return Ok(Self { path });
+        }
+        Err(LlmError::new(ErrorKind::Unknown, "could not create a system prompt file"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SystemPromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Builds a single NDJSON user message for `claude -p --input-format stream-json`
-/// carrying base64 image blocks before the text prompt.
+/// carrying base64 image blocks before the text prompt. The prompt lives in the
+/// message body so its size never reaches argv.
 fn claude_stream_json_input(prompt: &str, images: &[&ImageAttachment]) -> String {
     let mut content = Vec::with_capacity(images.len() + 1);
     for img in images {
@@ -1869,10 +1927,11 @@ fn run_json_stream(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = process::spawn(command)
-        .map_err(|err| format!("could not start {program}: {err}"))?;
+    let mut child = process::spawn(command).map_err(|err| {
+        LlmError::new(ErrorKind::Spawn, format!("could not start {program}: {err}"))
+    })?;
 
-    // Write large stream-json payloads (e.g. base64 images) on a dedicated
+    // Write large stream-json payloads (prompts and base64 images) on a dedicated
     // thread and close stdin immediately so the child cannot deadlock on pipe
     // buffers while producing stdout.
     let stdin_writer = stdin_payload.and_then(|payload| {
@@ -2273,6 +2332,34 @@ mod tests {
         push_turn(&mut agy_prompt, &turn, true);
         assert!(agy_prompt.contains("/tmp/shot.png"));
         assert!(agy_prompt.contains("read_file"));
+    }
+
+    #[test]
+    fn claude_stream_json_carries_text_without_images() {
+        let prompt = "x".repeat(200_000);
+        let value: Value = serde_json::from_str(&claude_stream_json_input(&prompt, &[])).unwrap();
+        assert_eq!(value["type"], "user");
+        assert_eq!(value["message"]["role"], "user");
+        let content = value["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], prompt);
+    }
+
+    #[test]
+    fn system_prompt_file_is_private_and_removed_on_drop() {
+        use std::os::unix::fs::MetadataExt;
+
+        let prompt = "system prompt ".repeat(20_000);
+        let path = {
+            let file = SystemPromptFile::write(&prompt).unwrap();
+            let path = file.path().to_path_buf();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text, prompt);
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+            path
+        };
+        assert!(!path.exists());
     }
 
     #[test]

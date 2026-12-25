@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::agents::{AgentDef, AgentRole};
-use crate::app::{ChatMessage, Role, timestamp};
+use crate::app::{ChatMessage, ClaudeSession, Role, timestamp};
 use crate::auth;
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::conversation::Conversation;
@@ -1493,6 +1493,8 @@ pub struct ChatState {
     pub context_tokens: Option<u64>,
     #[serde(default)]
     pub session_cost_usd: f64,
+    #[serde(default)]
+    pub claude_session: Option<ClaudeSession>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1563,6 +1565,7 @@ impl ChatState {
             context_used_pct: chat.context_used_pct,
             context_tokens: chat.context_tokens,
             session_cost_usd: chat.session_cost_usd,
+            claude_session: chat.claude_session.clone(),
         }
     }
 
@@ -1607,6 +1610,7 @@ impl ChatState {
         chat.context_used_pct = self.context_used_pct;
         chat.context_tokens = self.context_tokens;
         chat.session_cost_usd = self.session_cost_usd;
+        chat.claude_session = self.claude_session.clone();
         chat.agent = Some(crate::agents::AgentRole {
             name: worker.to_string(),
             prompt: def.prompt.clone(),
