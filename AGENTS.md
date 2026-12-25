@@ -76,6 +76,23 @@ Do not reformat unrelated files; keep diffs minimal.
 - Prefer minimal, idiomatic changes; match the style of the surrounding code.
 - Don't mention internal message `[tags]` unless asked.
 
+### Language
+
+- **The user may talk to the main chat in English or Spanish.** Spanish input
+  is addressed to the main chat only; the main chat may answer the user in the
+  language they used. This is the only layer allowed to use the user's
+  language.
+- **Every prompt or instruction sent to a sub-agent must be written in
+  English**, even when the user's message was in Spanish. This applies to
+  `planner`, `coder`, `reviewer`, `general`, `cyber`, any task spawned with
+  `spawn_agent` or `create_tasks`, and any follow-up sent with
+  `message_agent`. Sub-agents understand Spanish input, but they must never be
+  addressed in Spanish.
+- **Everything underneath happens in English**: sub-agent reports, task
+  titles, branch names, commit messages, PR titles and bodies, code comments,
+  docs and notices that sub-agents produce. Sub-agents always write all of
+  their output in English.
+
 ### Git workflow
 
 This workflow is specific to dani and is not the harness default.

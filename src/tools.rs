@@ -70,6 +70,14 @@ pub enum ToolCall {
         interrupt: bool,
     },
     SetTaskModel { task: usize, agent: Option<String>, model: String },
+    /// Changes which agents work on a task and in what order.
+    EditTask {
+        task: usize,
+        steps: Vec<String>,
+        /// Agent name or 0-based index where the task resumes; None uses the
+        /// default resume rule.
+        start: Option<String>,
+    },
     ListTasks,
     StopTask { task: usize },
     DeleteTask { tasks: Vec<usize> },
@@ -103,6 +111,7 @@ impl ToolCall {
             ToolCall::CreateTasks { .. } => "create_tasks",
             ToolCall::MessageAgent { .. } => "message_agent",
             ToolCall::SetTaskModel { .. } => "set_task_model",
+            ToolCall::EditTask { .. } => "edit_task",
             ToolCall::ListTasks => "list_tasks",
             ToolCall::StopTask { .. } => "stop_task",
             ToolCall::DeleteTask { .. } => "delete_task",
@@ -117,6 +126,7 @@ impl ToolCall {
                 | ToolCall::CreateTasks { .. }
                 | ToolCall::MessageAgent { .. }
                 | ToolCall::SetTaskModel { .. }
+                | ToolCall::EditTask { .. }
                 | ToolCall::ListTasks
                 | ToolCall::StopTask { .. }
                 | ToolCall::DeleteTask { .. }
@@ -197,6 +207,10 @@ impl ToolCall {
             ToolCall::SetTaskModel { task, agent, model } => {
                 let agent = agent.as_ref().map(|agent| format!(" {agent}")).unwrap_or_default();
                 format!("set_task_model: task {task}{agent} → {model}")
+            }
+            ToolCall::EditTask { task, steps, start } => {
+                let start = start.as_ref().map(|start| format!(" (start: {start})")).unwrap_or_default();
+                format!("edit_task: task {task}: {}{start}", steps.join(" → "))
             }
             ToolCall::ListTasks => "list_tasks".to_string(),
             ToolCall::StopTask { task } => format!("stop_task: {task}"),
@@ -609,6 +623,19 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             agent: opt_str(args, "agent"),
             model: line(args, "model")?,
         },
+        "edit_task" => ToolCall::EditTask {
+            task: opt_usize(args, "task")?,
+            steps: args
+                .get("steps")?
+                .as_array()?
+                .iter()
+                .map(|step| step.as_str().map(|step| step.trim().to_string()))
+                .collect::<Option<_>>()?,
+            start: match args.get("start") {
+                Some(Value::Number(index)) => Some(index.to_string()),
+                _ => line(args, "start"),
+            },
+        },
         "list_tasks" => ToolCall::ListTasks,
         "stop_task" => ToolCall::StopTask { task: opt_usize(args, "task")? },
         "delete_task" => ToolCall::DeleteTask {
@@ -795,7 +822,29 @@ fn all_schemas() -> Value {
                 "model": {"type": "string", "description": "Any listed model, of any provider."},
             }),
             &["task", "model"]),
-        tool("list_tasks", "Show every task and its status.", json!({}), &[]),
+        tool("edit_task",
+            "Replace a task's agents with a new ordered list, such as [\"general\", \"coder\", \
+             \"reviewer\"]; the list order is the order they work in. An agent that remains \
+             keeps its chat, reports and model; a new one starts fresh. Works on any task: a \
+             step that is working keeps running at its new place (it cannot be removed), steps \
+             added or moved after it run when it finishes, and a task that has ended is queued \
+             again. Use it when the user asks to add, remove, reorder or swap the agents of a \
+             task. Steps use the same syntax as create_tasks (`coder#2` is a second coder, \
+             `coder@model` one on that model).",
+            json!({
+                "task": {"type": "integer"},
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string"},
+                    "description": "The complete new list of agents, in order, such as `general`, `coder`, `coder#2` or `coder@deepseek-v4.1-flash`.",
+                },
+                "start": {"type": "string", "description": "Where the task resumes when queued again: an agent name or a 0-based step index. Leave out to resume at the first step that has not run yet."},
+            }),
+            &["task", "steps"]),
+        tool("list_tasks",
+            "Show every task, its status, its agents in order and which one it is at.",
+            json!({}), &[]),
         tool("stop_task", "Stop a task. Its work so far is kept.",
             json!({"task": {"type": "integer"}}), &["task"]),
         tool("delete_task",
@@ -1554,6 +1603,94 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(required, ["task", "model"]);
+    }
+
+    #[test]
+    fn edit_task_parses_and_describes_itself() {
+        let text = canonical_block(
+            "edit_task",
+            &json!({
+                "task": 2,
+                "steps": ["general", " coder@deepseek-v4.1-flash#2 ", "reviewer"],
+                "start": "coder#2",
+            }),
+        );
+        let parsed = parse(&text).expect("parses");
+        match first(parsed) {
+            call @ ToolCall::EditTask { .. } => {
+                let ToolCall::EditTask { task, steps, start } = &call else { unreachable!() };
+                assert_eq!(*task, 2);
+                assert_eq!(steps, &["general", "coder@deepseek-v4.1-flash#2", "reviewer"]);
+                assert_eq!(start.as_deref(), Some("coder#2"));
+                assert_eq!(call.name(), "edit_task");
+                assert!(call.for_board());
+                assert_eq!(
+                    call.summary(),
+                    "edit_task: task 2: general → coder@deepseek-v4.1-flash#2 → reviewer (start: coder#2)"
+                );
+                for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+                    assert_eq!(
+                        decision(mode, &call),
+                        decision(mode, &ToolCall::ListTasks),
+                        "{mode}"
+                    );
+                }
+            }
+            other => panic!("expected edit_task, got {other:?}"),
+        }
+
+        // A number for start is accepted too, and leaving start out is fine.
+        let call = first(parse(&canonical_block(
+            "edit_task",
+            &json!({"task": "3", "steps": ["general"], "start": 1}),
+        ))
+        .unwrap());
+        match call {
+            ToolCall::EditTask { task: 3, steps, start } => {
+                assert_eq!(steps, ["general"]);
+                assert_eq!(start.as_deref(), Some("1"));
+            }
+            other => panic!("expected edit_task, got {other:?}"),
+        }
+        let call = first(parse(&canonical_block(
+            "edit_task",
+            &json!({"task": 1, "steps": ["general"]}),
+        ))
+        .unwrap());
+        assert_eq!(call.summary(), "edit_task: task 1: general");
+        assert!(build_call("edit_task", &json!({"task": 1})).is_none());
+        assert!(build_call("edit_task", &json!({"steps": ["general"]})).is_none());
+
+        let schema = schemas(None);
+        let tool = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("edit_task"))
+            .expect("schema entry");
+        let description = tool.pointer("/function/description").and_then(Value::as_str).unwrap();
+        assert!(description.contains("ordered") && description.contains("running"), "{description}");
+        let required: Vec<&str> = tool
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["task", "steps"]);
+        let steps = tool.pointer("/function/parameters/properties/steps").unwrap();
+        assert_eq!(steps.get("type").and_then(Value::as_str), Some("array"));
+        assert_eq!(steps.pointer("/items/type").and_then(Value::as_str), Some("string"));
+        let start = tool.pointer("/function/parameters/properties/start").unwrap();
+        assert_eq!(start.get("type").and_then(Value::as_str), Some("string"));
+        let list = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("list_tasks"))
+            .expect("list_tasks schema");
+        let about = list.pointer("/function/description").and_then(Value::as_str).unwrap();
+        assert!(about.contains("in order") && about.contains("which one"), "{about}");
     }
 
     #[test]

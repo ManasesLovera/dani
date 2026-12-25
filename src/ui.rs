@@ -8,8 +8,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Screen, Settings, SlashCommand,
-    ThemePicker,
+    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Screen, Settings, SettingsFocus,
+    SettingsSection, SlashCommand, TaskControl, TaskModelPicker, ThemePicker,
 };
 use crate::catalog::{self, ProviderId};
 use crate::claude_view;
@@ -53,6 +53,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.jump_area.set(Rect::default());
     if let Some(settings) = &app.settings {
         settings.save_area.set(Rect::default());
+        for area in &settings.section_areas {
+            area.set(Rect::default());
+        }
     }
 
     match app.screen {
@@ -1006,6 +1009,14 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             hash_bytes(hash, &(*task as u64).to_le_bytes());
             hash_opt_str(hash, agent.as_deref());
             hash_str(hash, model);
+        }
+        ToolCall::EditTask { task, steps, start } => {
+            hash_bytes(hash, &(*task as u64).to_le_bytes());
+            hash_bytes(hash, &(steps.len() as u64).to_le_bytes());
+            for step in steps {
+                hash_str(hash, step);
+            }
+            hash_opt_str(hash, start.as_deref());
         }
         ToolCall::ListTasks => {}
         ToolCall::StopTask { task } => hash_bytes(hash, &(*task as u64).to_le_bytes()),
@@ -2814,8 +2825,8 @@ fn field_line(
 
 fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme) {
     let screen = frame.area();
-    let width = screen.width.min(72);
-    let height = screen.height.min(15);
+    let width = screen.width.min(88);
+    let height = screen.height.min(20);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
@@ -2833,11 +2844,59 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
         .style(Style::default().bg(theme.panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
+    // Left sidebar with the sections, right pane with the selected one.
+    let sidebar_width = (inner.width / 3).clamp(10, 26).min(inner.width);
+    let columns =
+        Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)]).split(inner);
+    let sidebar_block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(theme.border));
+    let sidebar = sidebar_block.inner(columns[0]);
+    frame.render_widget(sidebar_block, columns[0]);
+    let pane = columns[1];
+
+    for (index, section) in SettingsSection::ALL.iter().enumerate() {
+        if index as u16 >= sidebar.height {
+            break;
+        }
+        let row = Rect::new(sidebar.x, sidebar.y + index as u16, sidebar.width, 1);
+        settings.section_areas[index].set(row);
+        let selected = *section == settings.section;
+        let marker = if selected { "› " } else { "  " };
+        let style = if selected && settings.focus == SettingsFocus::Sidebar {
+            Style::default()
+                .fg(theme.highlight_fg())
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if selected {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(format!("{marker}{}", section.title()), style))),
+            row,
+        );
+    }
+
+    match settings.section {
+        SettingsSection::Tasks => draw_task_settings(frame, settings, pane, theme),
+        SettingsSection::OpenRouter => draw_openrouter_settings(frame, settings, pane, theme),
+    }
+}
+
+fn draw_openrouter_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme: Theme) {
+    if pane.width == 0 || pane.height == 0 {
+        return;
+    }
     // One bullet per character, scrolled so that the cursor stays in view.
     let count = settings.input.chars().count();
     let cursor = settings.input[..settings.input.cursor()].chars().count();
-    let room = (inner.width as usize).saturating_sub(3).max(1);
+    let room = (pane.width as usize).saturating_sub(3).max(1);
     let start = (cursor + 1).saturating_sub(room);
     let bullets = |from: usize, to: usize| "•".repeat(to.saturating_sub(from));
     let end = count.min(start + room);
@@ -2861,7 +2920,7 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
         Constraint::Length(1),
         Constraint::Length(2),
     ])
-    .split(inner);
+    .split(pane);
     let lines = vec![
         Line::from(Span::styled(
             "OpenRouter API key",
@@ -2899,10 +2958,221 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
         button,
     );
     let hints = vec![
-        Line::from(Span::styled("enter save · esc cancel", muted)),
+        Line::from(Span::styled("enter save · tab sidebar · esc cancel", muted)),
         Line::from(Span::styled("ctrl+u clear · ctrl+t test", muted)),
     ];
     frame.render_widget(Paragraph::new(hints), chunks[2]);
+}
+
+fn draw_task_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme: Theme) {
+    if pane.width == 0 || pane.height == 0 {
+        return;
+    }
+    if let Some(picker) = &settings.task_picker {
+        draw_task_model_picker(frame, settings, picker, pane, theme);
+        return;
+    }
+    if pane.width < 2 {
+        return;
+    }
+    let inner = Rect {
+        x: pane.x + 1,
+        width: pane.width - 1,
+        ..pane
+    };
+    let muted = Style::default().fg(theme.muted);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .split(inner);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            settings.section.title(),
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(settings.section.description(), muted)),
+        Line::from(""),
+    ];
+    // Line ranges of every control, so the selected one can be scrolled into
+    // view on short terminals.
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(TaskControl::ALL.len());
+    for (index, control) in TaskControl::ALL.iter().enumerate() {
+        if *control == TaskControl::Save {
+            ranges.push((0, 0));
+            continue;
+        }
+        let start = lines.len();
+        let selected = index == settings.task_control;
+        let marker = if selected { "› " } else { "  " };
+        let label_style = if selected && settings.focus == SettingsFocus::Pane {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::default().fg(theme.accent)),
+            Span::styled(control.label(), label_style),
+        ]));
+        let value_style = if selected { Style::default().fg(theme.accent2) } else { muted };
+        lines.push(Line::from(vec![
+            Span::styled("    ", muted),
+            Span::styled(settings.tasks.value(*control), value_style),
+        ]));
+        ranges.push((start, lines.len()));
+    }
+    if let Some(result) = &settings.result {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(result.clone(), Style::default().fg(theme.accent2))));
+    }
+
+    let viewport = chunks[0].height as usize;
+    let measure = |count: usize| -> usize {
+        Paragraph::new(lines[..count].to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(chunks[0].width)
+    };
+    let total = measure(lines.len());
+    let selected = settings.task_control.min(TaskControl::ALL.len().saturating_sub(1));
+    let scroll = if TaskControl::ALL.get(selected) == Some(&TaskControl::Save) {
+        total.saturating_sub(viewport)
+    } else {
+        let (start, end) = ranges.get(selected).copied().unwrap_or((0, 0));
+        let start_row = measure(start);
+        let end_row = measure(end);
+        let mut scroll = end_row.saturating_sub(viewport);
+        if start_row < scroll {
+            scroll = start_row;
+        }
+        scroll
+    }
+    .min(total.saturating_sub(viewport));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        chunks[0],
+    );
+
+    let label = "[ Save ]";
+    let button = Rect {
+        width: (label.chars().count() as u16).min(chunks[1].width),
+        ..chunks[1]
+    };
+    settings.save_area.set(button);
+    let save_selected =
+        settings.focus == SettingsFocus::Pane && settings.current_task_control() == TaskControl::Save;
+    let save_style = if save_selected {
+        Style::default()
+            .fg(theme.highlight_fg())
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default()
+            .fg(theme.highlight_fg())
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(label, save_style))),
+        button,
+    );
+    let hints = if settings.focus == SettingsFocus::Sidebar {
+        vec![
+            Line::from(Span::styled("↑/↓ section · → pane", muted)),
+            Line::from(Span::styled("ctrl+s save · esc cancel", muted)),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled("↑/↓ select · enter change", muted)),
+            Line::from(Span::styled("ctrl+s save · esc cancel", muted)),
+        ]
+    };
+    frame.render_widget(Paragraph::new(hints), chunks[2]);
+}
+
+fn draw_task_model_picker(
+    frame: &mut Frame,
+    settings: &Settings,
+    picker: &TaskModelPicker,
+    pane: Rect,
+    theme: Theme,
+) {
+    if pane.width < 3 || pane.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, pane);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(format!(" {} ", picker.control.label()))
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.panel));
+    let inner = block.inner(pane);
+    frame.render_widget(block, pane);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let muted = Style::default().fg(theme.muted);
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let search = Line::from(vec![
+        Span::styled("Search: ", muted),
+        Span::styled(picker.query.clone(), Style::default().fg(theme.fg)),
+        Span::styled("▌", Style::default().fg(theme.accent)),
+    ]);
+    frame.render_widget(Paragraph::new(search), chunks[0]);
+
+    let entries = picker.entries();
+    let current = settings.tasks.model(picker.control);
+    let items: Vec<ListItem> = entries
+        .iter()
+        .map(|entry| match entry {
+            None => ListItem::new(Line::from(Span::styled(
+                "default (provider default)",
+                Style::default().fg(theme.fg),
+            ))),
+            Some(model) => {
+                let is_current = current.is_some_and(|current| {
+                    current.provider == model.provider && current.id == model.id
+                });
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{}/{}", model.provider.slug(), model.id),
+                        Style::default().fg(theme.fg),
+                    ),
+                    Span::styled(format!("  {}", model.blurb), muted),
+                ];
+                if is_current {
+                    spans.push(Span::styled("  ✓", Style::default().fg(theme.ok)));
+                }
+                ListItem::new(Line::from(spans))
+            }
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .bg(theme.accent)
+                .fg(theme.highlight_fg())
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default();
+    if !entries.is_empty() {
+        state.select(Some(picker.selected.min(entries.len() - 1)));
+    }
+    frame.render_stateful_widget(list, chunks[1], &mut state);
+
+    let hint = Line::from(Span::styled("type to filter · enter pick · esc back", muted));
+    frame.render_widget(Paragraph::new(hint), chunks[2]);
 }
 
 fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette, theme: Theme) {
@@ -3208,11 +3478,15 @@ mod layout_tests {
     use ratatui::backend::TestBackend;
 
     fn screen(app: &mut App) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        screen_at(app, 40, 20)
+    }
+
+    fn screen_at(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, app)).unwrap();
         let buffer = terminal.backend().buffer();
-        (0..20)
-            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
     }
 
@@ -3570,9 +3844,11 @@ mod layout_tests {
             let mut app = chat(provider, "hi");
             let env = Some("sk-or-v1-testsecret0000wxyz".to_string());
             let mut settings = Settings::new(None, env);
+            settings.section = SettingsSection::OpenRouter;
+            settings.focus = SettingsFocus::Pane;
             settings.input = "sk-or-v1-testdraft".into();
             app.settings = Some(settings);
-            let rows = screen(&mut app).join("\n");
+            let rows = screen_at(&mut app, 80, 24).join("\n");
             assert!(rows.contains("env (sk-or-v1-…wxyz)"), "{rows}");
             assert!(rows.contains(&"•".repeat(18)), "{rows}");
             assert!(rows.contains("[ Save ]"), "{rows}");
@@ -3590,14 +3866,56 @@ mod layout_tests {
                 )),
                 None,
             );
+            settings.section = SettingsSection::OpenRouter;
+            settings.focus = SettingsFocus::Pane;
             settings.input = "sk-or-v1-testdraft".into();
             settings.result =
                 Some("Could not save the OpenRouter key: invalid TOML file".to_string());
             app.settings = Some(settings);
-            let rows = screen(&mut app).join("\n");
+            let rows = screen_at(&mut app, 80, 24).join("\n");
             assert!(rows.contains("[ Save ]"), "{provider:?}: {rows}");
             assert!(rows.contains("Could not save"), "{provider:?}: {rows}");
             assert!(rows.contains("invalid TOML"), "{provider:?}: {rows}");
+        }
+    }
+
+    #[test]
+    fn settings_task_section_lists_options_and_survives_tiny_terminals() {
+        let mut app = chat(ProviderId::Claude, "hi");
+        let settings =
+            Settings::with_config(None, None, None, crate::config::TaskSettings::default());
+        app.settings = Some(settings);
+        let rows = screen_at(&mut app, 90, 24).join("\n");
+        for text in [
+            "Task settings",
+            "OpenRouter API key",
+            "Default model for general",
+            "Default model for coder",
+            "Default model for reviewer",
+            "default (provider default)",
+            "Auto squash merge after reviewer approval",
+            "Auto clean worktree after PR is merged",
+            "Off",
+            "[ Save ]",
+        ] {
+            assert!(rows.contains(text), "missing {text:?}:\n{rows}");
+        }
+        assert!(app.overlay.get().width > 0 && app.overlay.get().height > 0);
+
+        // On a short terminal the selected control scrolls into view.
+        {
+            let settings = app.settings.as_mut().unwrap();
+            settings.task_control = 4;
+            settings.focus = SettingsFocus::Pane;
+            settings.tasks.auto_clean_worktree = true;
+            let rows = screen_at(&mut app, 60, 12).join("\n");
+            assert!(rows.contains("Auto clean worktree"), "{rows}");
+            assert!(rows.contains("On"), "{rows}");
+            assert!(!rows.contains("[ Save ]") || rows.contains("ctrl+s save"), "{rows}");
+        }
+        app.settings.as_mut().unwrap().open_task_picker(TaskControl::CoderModel);
+        for (width, height) in [(1, 1), (8, 4), (20, 6), (40, 12), (40, 20), (90, 24)] {
+            let _ = screen_at(&mut app, width, height);
         }
     }
 

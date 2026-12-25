@@ -103,6 +103,7 @@ pub enum BoardCall {
         interrupt: bool,
     },
     SetTaskModel { task: usize, agent: Option<String>, model: String },
+    EditTask { task: usize, steps: Vec<String>, start: Option<String> },
     ListTasks,
     StopTask { task: usize },
     DeleteTask { tasks: Vec<usize> },
@@ -129,6 +130,11 @@ impl BoardCall {
                 agent: agent.clone(),
                 model: model.clone(),
             },
+            ToolCall::EditTask { task, steps, start } => BoardCall::EditTask {
+                task: *task,
+                steps: steps.clone(),
+                start: start.clone(),
+            },
             ToolCall::ListTasks => BoardCall::ListTasks,
             ToolCall::StopTask { task } => BoardCall::StopTask { task: *task },
             ToolCall::DeleteTask { tasks } => BoardCall::DeleteTask { tasks: tasks.clone() },
@@ -148,6 +154,7 @@ impl BoardCall {
             BoardCall::SetTaskModel { task, agent, model } => {
                 ToolCall::SetTaskModel { task, agent, model }
             }
+            BoardCall::EditTask { task, steps, start } => ToolCall::EditTask { task, steps, start },
             BoardCall::ListTasks => ToolCall::ListTasks,
             BoardCall::StopTask { task } => ToolCall::StopTask { task },
             BoardCall::DeleteTask { tasks } => ToolCall::DeleteTask { tasks },
@@ -163,6 +170,9 @@ pub struct MainContext {
     pub mode_index: [usize; 3],
     pub cwd: PathBuf,
     pub path: String,
+    /// Settings saved in `/settings`, applied to the runner's board.
+    #[serde(default)]
+    pub tasks: config::TaskSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,6 +369,7 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
 
     let (defs, _problems) = agents::load(&cwd, provider);
     let mut board = Board::new(defs, saved_config.worktree_home());
+    board.settings = saved_config.tasks.clone();
     let sessions_dir = sessions::base_dir();
     let id = state_dir.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     if let Some(session) = sessions::load(&sessions_dir, id) {
@@ -409,6 +420,7 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     let mut dirty = true;
     let mut shutdown = false;
     let mut was_active = false;
+    let mut had_client = false;
     loop {
         while let Ok((envelope, reply)) = requests_rx.try_recv() {
             process_request(&mut inner, envelope.request, &mut dirty, &mut shutdown, reply);
@@ -418,10 +430,15 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
         }
         let active;
         {
+            let connected = clients.load(Ordering::SeqCst) > 0;
+            if connected && !had_client {
+                inner.board.expedite_auto_checks();
+            }
+            had_client = connected;
             let main = inner.main.clone_settings();
-            inner.board.poll(&main);
+            inner.board.poll_checked(&main, connected);
             active = inner.board.active();
-            if active > 0 || clients.load(Ordering::SeqCst) > 0 {
+            if active > 0 || inner.board.jobs_pending() || connected {
                 idle_since = None;
             } else {
                 let since = *idle_since.get_or_insert_with(Instant::now);
@@ -493,7 +510,7 @@ fn process_request(
     let kind = match request {
         Request::Snapshot { context } => {
             if let Some(context) = &context {
-                apply_context(&mut inner.main, context);
+                apply_context(&mut inner.board, &mut inner.main, context);
             }
             let state = inner.board.to_state();
             let notices = std::mem::take(&mut inner.board.notices);
@@ -501,7 +518,7 @@ fn process_request(
             ReplyKind::Snapshot { state, notices, active }
         }
         Request::Handle { call, context } => {
-            apply_context(&mut inner.main, &context);
+            apply_context(&mut inner.board, &mut inner.main, &context);
             *dirty = true;
             if let BoardCall::DeleteTask { tasks } = call {
                 let dir = inner.main.cwd.clone();
@@ -560,7 +577,8 @@ fn process_request(
     let _ = reply.send(kind);
 }
 
-fn apply_context(main: &mut Conversation, context: &MainContext) {
+fn apply_context(board: &mut Board, main: &mut Conversation, context: &MainContext) {
+    board.set_settings(context.tasks.clone());
     let provider = ProviderId::from_slug(&context.provider).unwrap_or(main.provider);
     main.provider = provider;
     main.model = catalog::find_model(provider, &context.model)
@@ -825,6 +843,69 @@ mod tests {
     }
 
     #[test]
+    fn edit_task_round_trips_through_board_calls_and_the_supervisor() {
+        let call = ToolCall::EditTask {
+            task: 2,
+            steps: vec!["general".into(), "coder#2".into()],
+            start: Some("coder#2".into()),
+        };
+        let board_call = BoardCall::from_tool(&call).expect("board call");
+        let encoded = serde_json::to_string(&board_call).unwrap();
+        assert!(encoded.contains("\"call\":\"edit_task\""), "{encoded}");
+        let decoded: BoardCall = serde_json::from_str(&encoded).unwrap();
+        match decoded.into_tool() {
+            ToolCall::EditTask { task: 2, steps, start } => {
+                assert_eq!(steps, ["general", "coder#2"]);
+                assert_eq!(start.as_deref(), Some("coder#2"));
+            }
+            other => panic!("expected edit_task, got {other:?}"),
+        }
+
+        let dir = temp_dir("edit");
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let main = main_chat(&project);
+        let mut board = board_for(&project);
+        board.handle(&ToolCall::CreateTasks { tasks: vec![task_spec("one")] }, &main);
+        let mut inner = Inner { board, main };
+        let (mut dirty, mut shutdown) = (false, false);
+        let (reply, replies) = mpsc::channel();
+        process_request(
+            &mut inner,
+            Request::Handle {
+                call: BoardCall::EditTask {
+                    task: 1,
+                    steps: vec!["general".into(), "reviewer".into()],
+                    start: Some("reviewer".into()),
+                },
+                context: MainContext::default(),
+            },
+            &mut dirty,
+            &mut shutdown,
+            reply,
+        );
+        match replies.recv().unwrap() {
+            ReplyKind::Result { result } => {
+                let result = result.unwrap();
+                assert!(result.contains("queued at step 1 (reviewer)"), "{result}");
+            }
+            _ => panic!("expected a result"),
+        }
+        assert!(dirty);
+        let task = inner.board.task(1).unwrap();
+        assert_eq!(
+            task.steps.iter().map(|step| step.worker.as_str()).collect::<Vec<_>>(),
+            ["general", "reviewer"]
+        );
+        assert_eq!(task.current, 1);
+        // The snapshot mirrors the edit back to the TUI.
+        let state = inner.board.to_state();
+        assert_eq!(state.tasks[0].current, 1);
+        assert_eq!(state.tasks[0].steps[1].worker, "reviewer");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn supervisor_deletes_and_switches_models_through_requests() {
         let dir = temp_dir("requests");
         let project = dir.join("project");
@@ -857,6 +938,7 @@ mod tests {
                     mode_index: [0; 3],
                     cwd: project.clone(),
                     path: crate::display_path(&project),
+                    tasks: config::TaskSettings::default(),
                 },
             },
             &mut dirty,
@@ -891,4 +973,81 @@ mod tests {
         assert!(inner.board.task(2).is_some());
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn task_settings_from_the_tui_reach_the_runner_board() {
+        let dir = temp_dir("settings-sync");
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let main = main_chat(&project);
+        let board = board_for(&project);
+        let mut inner = Inner { board, main };
+        let mut dirty = false;
+        let mut shutdown = false;
+        // A task created before the settings change keeps its own model.
+        let before = inner.board.handle(
+            &ToolCall::CreateTasks {
+                tasks: vec![TaskSpec {
+                    title: "before".into(),
+                    prompt: "do it".into(),
+                    steps: vec!["coder".into()],
+                    after: None,
+                }],
+            },
+            &inner.main,
+        );
+        assert!(before.starts_with("Started"), "{before}");
+        let old_model = inner.board.tasks[0].steps[0].model().unwrap().id;
+        assert_eq!(old_model, "claude-sonnet-5-6");
+        let tasks = config::TaskSettings {
+            default_general: Some("opencode-go/glm-5.4".into()),
+            default_coder: Some("antigravity/gemini-helium".into()),
+            auto_squash_merge: true,
+            ..config::TaskSettings::default()
+        };
+
+        let (reply, replies) = mpsc::channel();
+        process_request(
+            &mut inner,
+            Request::Snapshot {
+                context: Some(MainContext {
+                    provider: "claude".into(),
+                    model: "claude-sonnet-5-6".into(),
+                    effort: "medium".into(),
+                    mode_index: [0; 3],
+                    cwd: project.clone(),
+                    path: crate::display_path(&project),
+                    tasks: tasks.clone(),
+                }),
+            },
+            &mut dirty,
+            &mut shutdown,
+            reply,
+        );
+        assert!(matches!(replies.recv().unwrap(), ReplyKind::Snapshot { .. }));
+        assert_eq!(inner.board.settings, tasks);
+
+        // A task created afterwards defaults each role to the saved model.
+        let result = inner.board.handle(
+            &ToolCall::CreateTasks {
+                tasks: vec![TaskSpec {
+                    title: "configured".into(),
+                    prompt: "do it".into(),
+                    steps: vec!["general".into(), "coder".into(), "reviewer".into()],
+                    after: None,
+                }],
+            },
+            &inner.main,
+        );
+        assert!(result.starts_with("Started"), "{result}");
+        assert_eq!(inner.board.tasks[0].steps[0].model().unwrap().id, old_model);
+        let step_model = |step: usize| {
+            let model = inner.board.tasks[1].steps[step].model().unwrap();
+            (model.provider, model.id)
+        };
+        assert_eq!(step_model(0), (ProviderId::OpencodeGo, "glm-5.4"));
+        assert_eq!(step_model(1), (ProviderId::Antigravity, "gemini-helium"));
+        assert_eq!(step_model(2), (ProviderId::Claude, "claude-sonnet-5-6"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

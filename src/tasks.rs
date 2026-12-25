@@ -1,9 +1,12 @@
 //! The task board: which agent works on what. dani moves tasks from step to
 //! step itself, so hand-offs are immediate and need no model.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +17,9 @@ use crate::agents::{AgentDef, AgentRole};
 use crate::app::{ChatMessage, ClaudeSession, Role, timestamp};
 use crate::auth;
 use crate::catalog::{self, ModelInfo, ProviderId};
+use crate::config::TaskSettings;
 use crate::conversation::Conversation;
+use crate::process;
 use crate::question::Prompt;
 use crate::tools::{self, TaskSpec, ToolCall};
 use crate::workspace::{self, Changes, Workspace};
@@ -34,6 +39,9 @@ const FALLBACK_MODELS: [(ProviderId, &str); 2] = [
 /// How many times a transient provider error is retried before switching.
 const MAX_RETRIES: u8 = 2;
 const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// How often ended tasks with a PR are rechecked for an automatic cleanup.
+const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A model a step has failed on, with the reason for the notice/error.
 #[derive(Debug, Clone)]
@@ -108,6 +116,8 @@ pub struct Task {
     /// What to tell the agent when the current step starts again.
     outbox: Option<String>,
     asked_verdict: bool,
+    /// True once a reviewer approved it and no later reviewer rejected it.
+    review_approved: bool,
     started: Option<Instant>,
     ended: Option<Instant>,
 }
@@ -317,6 +327,20 @@ impl Task {
         self.steps.iter().flat_map(|step| &step.chat).map(|chat| chat.session_cost_usd).sum()
     }
 
+    /// Puts a (new or remade) worktree in place and points every existing
+    /// step chat at it, so a resumed task never runs in a removed folder.
+    fn adopt_workspace(&mut self, space: Workspace) {
+        let cwd = space.cwd.clone();
+        let path = crate::display_path(&cwd);
+        self.workspace = Some(space);
+        for step in &mut self.steps {
+            if let Some(chat) = &mut step.chat {
+                chat.cwd = cwd.clone();
+                chat.path = path.clone();
+            }
+        }
+    }
+
     fn end(&mut self, state: State, note: String) {
         self.state = state;
         self.note = note;
@@ -498,6 +522,241 @@ fn verdict(report: &str) -> Option<bool> {
     })
 }
 
+/// Matches each new step to the old one it can reuse, never using an old
+/// step twice: an exact worker first (the same number and model: a named
+/// model against the old step's current or origin model, or a plain worker
+/// against an old step whose name carries no model), then the same worker
+/// key, then the same agent definition. Stronger matches across the whole
+/// list come first, so a plain entry cannot take a model-specific step's
+/// place before that step's own entry is matched.
+fn plan_matches(old: &[Step], fresh: &[Step], explicit: &[bool]) -> Vec<Option<usize>> {
+    let mut used = vec![false; old.len()];
+    let mut mapping = vec![None; fresh.len()];
+    for pass in 0..3 {
+        for (at, new) in fresh.iter().enumerate() {
+            if mapping[at].is_some() {
+                continue;
+            }
+            let wanted = explicit[at]
+                .then_some(new.def.model)
+                .flatten()
+                .map(|model| (model.provider, model.id));
+            let found = (0..old.len()).find(|&index| {
+                if used[index] {
+                    return false;
+                }
+                match pass {
+                    0 => {
+                        if worker_key(&old[index].worker) != worker_key(&new.worker) {
+                            return false;
+                        }
+                        match wanted {
+                            Some(wanted) => {
+                                old[index].current_model() == Some(wanted)
+                                    || old[index].origin.map(|model| (model.provider, model.id))
+                                        == Some(wanted)
+                            }
+                            None => parse_worker(&old[index].worker).1.is_none(),
+                        }
+                    }
+                    1 => worker_key(&old[index].worker) == worker_key(&new.worker),
+                    _ => old[index].def.name == new.def.name,
+                }
+            });
+            if let Some(index) = found {
+                used[index] = true;
+                mapping[at] = Some(index);
+            }
+        }
+    }
+    mapping
+}
+
+/// The model a reused step keeps or takes.
+fn merged_model(old: &Step, fresh: &Step, explicit: bool) -> Option<&'static ModelInfo> {
+    if explicit {
+        fresh.def.model
+    } else {
+        old.model().or(old.def.model).or(fresh.def.model)
+    }
+}
+
+/// The worker name a reused step gets: the new one when the edit names a
+/// model, the old one when it is the same worker (keeping its override), or
+/// the new one carrying the old model when that changed.
+fn merged_worker(old: &Step, fresh: &Step, explicit: bool) -> String {
+    if explicit {
+        return fresh.worker.clone();
+    }
+    if worker_key(&old.worker) == worker_key(&fresh.worker) {
+        return old.worker.clone();
+    }
+    let old_model = old.model().or(old.def.model);
+    let differs =
+        old_model.map(|model| (model.provider, model.id)) != fresh.def.model.map(|model| (model.provider, model.id));
+    match old_model {
+        Some(model) if differs => worker_with_model(&fresh.worker, model),
+        _ => fresh.worker.clone(),
+    }
+}
+
+/// Folds a freshly built step's spec into the old step matched to it,
+/// keeping its chat, report, inbox, failure history and model override.
+fn reuse_step(mut old: Step, fresh: Step, explicit: bool) -> Step {
+    let model = merged_model(&old, &fresh, explicit);
+    let worker = merged_worker(&old, &fresh, explicit);
+    let Step { mut def, origin, .. } = fresh;
+    def.model = model;
+    if explicit
+        && let (Some(chat), Some(next)) = (&mut old.chat, model)
+        && (chat.provider, chat.model) != (next.provider, next.id)
+    {
+        chat.switch_model(next);
+        old.retries = 0;
+        old.retry_at = None;
+    }
+    old.worker = worker;
+    old.def = def;
+    if explicit {
+        old.origin = origin;
+    }
+    if let Some(chat) = &mut old.chat {
+        chat.agent = Some(AgentRole {
+            name: old.worker.clone(),
+            prompt: old.def.prompt.clone(),
+            tools: old.def.tools.clone(),
+        });
+    }
+    old
+}
+
+/// Where an edited task picks up by default: the first step in the new order
+/// that has no report yet, or else the first one whose place changed.
+fn resume_point(old: &[Step], mapping: &[Option<usize>]) -> usize {
+    let unrun = (0..mapping.len()).find(|&at| match mapping[at] {
+        Some(old_at) => old[old_at].report.is_none(),
+        None => true,
+    });
+    unrun
+        .or_else(|| (0..mapping.len()).find(|&at| mapping[at] != Some(at)))
+        .unwrap_or(0)
+}
+
+/// The step an explicit edit `start` names: a 0-based index, a worker name
+/// or an agent name.
+fn resolve_start(steps: &[(&str, &str)], start: &str) -> Result<usize, String> {
+    let start = start.trim();
+    if let Ok(index) = start.parse::<usize>() {
+        if index < steps.len() {
+            return Ok(index);
+        }
+        let count = steps.len();
+        return Err(format!(
+            "start {index} is out of range: the task has {count} {} (0 to {})",
+            if count == 1 { "step" } else { "steps" },
+            count - 1
+        ));
+    }
+    let key = worker_key(start);
+    steps
+        .iter()
+        .position(|(worker, _)| *worker == start)
+        .or_else(|| steps.iter().position(|(worker, _)| worker_key(worker) == key))
+        .or_else(|| {
+            let name = parse_worker(start).0;
+            steps.iter().position(|(_, agent)| *agent == name)
+        })
+        .ok_or_else(|| {
+            let names: Vec<&str> = steps.iter().map(|(worker, _)| *worker).collect();
+            format!("start {start:?} is not one of the task's steps: {}", names.join(", "))
+        })
+}
+
+/// Runs the GitHub CLI in a folder. Tests replace it so that no network is
+/// needed and no real PR can be touched.
+pub type GhRunner = Arc<dyn Fn(&Path, &[&str]) -> Result<String, String> + Send + Sync>;
+
+fn run_gh(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new("gh");
+    command.current_dir(dir).args(args).env("GH_PROMPT_DISABLED", "1");
+    let done = process::output(&mut command, Duration::from_secs(120), &AtomicBool::new(false))
+        .map_err(|err| format!("could not run gh: {err}"))?;
+    let stdout = String::from_utf8_lossy(&done.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&done.stderr).trim().to_string();
+    if done.code == Some(0) {
+        Ok(stdout)
+    } else if !stderr.is_empty() {
+        Err(stderr)
+    } else if !stdout.is_empty() {
+        Err(stdout)
+    } else {
+        Err(format!(
+            "gh {} exited with {}",
+            args.first().copied().unwrap_or("command"),
+            done.code.map_or_else(|| "a signal".to_string(), |code| code.to_string())
+        ))
+    }
+}
+
+fn gh_state(output: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(state) = value.get("state").and_then(|state| state.as_str())
+    {
+        return Some(state.trim().to_uppercase());
+    }
+    let word = trimmed.trim_matches(|ch: char| !ch.is_ascii_alphanumeric()).to_uppercase();
+    (!word.is_empty() && !word.contains(' ')).then_some(word)
+}
+
+fn gh_merged(gh: &GhRunner, dir: &Path, pr: u32) -> Result<bool, String> {
+    let output = gh(dir, &["pr", "view", &pr.to_string(), "--json", "state"])?;
+    Ok(gh_state(&output).is_some_and(|state| state == "MERGED"))
+}
+
+enum MergeOutcome {
+    Merged,
+    AlreadyMerged,
+    Failed(String),
+}
+
+/// Merges the PR with a squash, or finds out why not. A PR merged in the
+/// meantime counts as merged rather than as an error.
+fn run_merge(gh: &GhRunner, dir: &Path, pr: u32) -> MergeOutcome {
+    match gh(dir, &["pr", "merge", &pr.to_string(), "--squash"]) {
+        Ok(_) => MergeOutcome::Merged,
+        Err(err) => {
+            let already = err.to_lowercase().contains("already merged");
+            if already || gh_merged(gh, dir, pr).unwrap_or(false) {
+                MergeOutcome::AlreadyMerged
+            } else {
+                MergeOutcome::Failed(err)
+            }
+        }
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(text.trim())
+}
+
+enum AutoJob {
+    Merge { task: usize, pr: u32, rx: Receiver<MergeOutcome> },
+    Check { task: usize, pr: u32, rx: Receiver<Result<bool, String>> },
+    Clean { task: usize, rx: Receiver<Result<String, String>> },
+}
+
+enum AutoDone {
+    Merge { task: usize, pr: u32, outcome: MergeOutcome },
+    Check { task: usize, pr: u32, state: Result<bool, String> },
+    Clean { task: usize, result: Result<String, String> },
+}
+
+/// Whether a task has stopped working and can be cleaned up.
+fn is_ended(task: &Task) -> bool {
+    !matches!(task.state, State::Queued | State::Running)
+}
+
 pub struct Board {
     pub tasks: Vec<Task>,
     pub defs: Vec<AgentDef>,
@@ -508,11 +767,71 @@ pub struct Board {
     pub home: PathBuf,
     /// Whether the user is signed in to a provider.
     pub ready: fn(ProviderId) -> bool,
+    /// Defaults saved in `/settings`.
+    pub settings: TaskSettings,
+    /// The GitHub CLI runner; tests replace it with a fake.
+    pub gh: GhRunner,
+    /// Finished tasks whose PRs have to be merged when no one is on the UI.
+    pending_merge: Vec<(usize, u32)>,
+    pending_check: Vec<(usize, u32)>,
+    /// Tasks whose PR is already known to be merged.
+    auto_merged: HashSet<usize>,
+    /// Tasks whose automatic cleanup could not remove the worktree.
+    cleanup_failed: HashSet<usize>,
+    /// Tasks whose merge check error was already reported.
+    check_reported: HashSet<usize>,
+    /// When ended tasks were last checked for a merged PR.
+    last_auto_check: Option<Instant>,
+    /// How often ended tasks are rechecked for a merged PR.
+    pub check_interval: Duration,
+    auto_jobs: Vec<AutoJob>,
 }
 
 impl Board {
     pub fn new(defs: Vec<AgentDef>, home: PathBuf) -> Self {
-        Self { tasks: Vec::new(), defs, notices: Vec::new(), next_id: 1, home, ready: |provider| auth::check(provider).is_ok() }
+        Self {
+            tasks: Vec::new(),
+            defs,
+            notices: Vec::new(),
+            next_id: 1,
+            home,
+            ready: |provider| auth::check(provider).is_ok(),
+            settings: TaskSettings::default(),
+            gh: Arc::new(run_gh),
+            pending_merge: Vec::new(),
+            pending_check: Vec::new(),
+            auto_merged: HashSet::new(),
+            cleanup_failed: HashSet::new(),
+            check_reported: HashSet::new(),
+            last_auto_check: None,
+            check_interval: AUTO_CHECK_INTERVAL,
+            auto_jobs: Vec::new(),
+        }
+    }
+
+    /// True while an automatic merge or worktree cleanup is still running.
+    pub fn jobs_pending(&self) -> bool {
+        !self.auto_jobs.is_empty()
+            || !self.pending_merge.is_empty()
+            || !self.pending_check.is_empty()
+    }
+
+    fn cleanup_in_progress(&self, id: usize) -> bool {
+        self.auto_jobs.iter().any(|job| matches!(job, AutoJob::Clean { task, .. } if *task == id))
+    }
+
+    /// Replaces the task settings, checking ended tasks at once when automatic
+    /// cleanup is switched on.
+    pub fn set_settings(&mut self, settings: TaskSettings) {
+        if !self.settings.auto_clean_worktree && settings.auto_clean_worktree {
+            self.last_auto_check = None;
+        }
+        self.settings = settings;
+    }
+
+    /// Runs the next periodic merge check as soon as the board is polled.
+    pub fn expedite_auto_checks(&mut self) {
+        self.last_auto_check = None;
     }
 
     pub fn task(&self, id: usize) -> Option<&Task> {
@@ -568,8 +887,8 @@ impl Board {
              alternatives and writes a concrete implementation plan a coder can follow. They \
              use a default model for this chat's provider unless they name one, but any of \
              them can run on any model of any provider, whichever this chat uses; choose one \
-             when the user asks for it, and use set_task_model to switch a task's agent \
-             while it works. Models: {}.",
+             when the user asks for it, use set_task_model to switch a task's agent while it \
+             works, and edit_task to add, remove or reorder a task's agents. Models: {}.",
             agents.join("; "),
             catalog::list(self.ready)
         )
@@ -603,11 +922,72 @@ impl Board {
             ToolCall::SetTaskModel { task, agent, model } => {
                 self.set_model(*task, agent.as_deref(), model, main)
             }
+            ToolCall::EditTask { task, steps, start } => {
+                self.edit(*task, steps, start.as_deref(), main)
+            }
             ToolCall::ListTasks => Ok(self.list()),
             ToolCall::StopTask { task } => self.stop(*task),
             _ => Err("this call is not about tasks".to_string()),
         };
         done.unwrap_or_else(|err| format!("Error: {err}"))
+    }
+
+    /// Builds a new step from a worker spec such as
+    /// `coder@deepseek-v4.1-flash#2`, fixing its default model now so a later
+    /// switch of the main chat does not change it. Also says whether the spec
+    /// named a model itself.
+    fn build_step(&self, worker: &str, main: &Conversation) -> Result<(Step, bool), String> {
+        let (name, model) = parse_worker(worker);
+        let mut def = self.defs.iter().find(|def| def.name == name).cloned().ok_or_else(|| {
+            let names: Vec<&str> = self.defs.iter().map(|def| def.name.as_str()).collect();
+            format!("there is no agent {name:?}; available: {}", names.join(", "))
+        })?;
+        let explicit = model.is_some();
+        let mut worker = worker.to_string();
+        if let Some(model) = model {
+            let model = catalog::resolve(model, main.provider)?;
+            def.model = Some(model);
+            // However it was written, the same model is the same worker.
+            worker = worker_with_model(&worker, model);
+        }
+        if def.model.is_none() {
+            def.model = self
+                .settings
+                .resolve_role_model(&def.name)
+                .or_else(|| catalog::agent_default_model(main.provider))
+                .or_else(|| catalog::find_model(main.provider, main.model));
+        }
+        let origin = def.model;
+        Ok((
+            Step {
+                worker,
+                def,
+                chat: None,
+                report: None,
+                origin,
+                inbox: Vec::new(),
+                failed: Vec::new(),
+                retries: 0,
+                retry_at: None,
+                slot_provider: None,
+            },
+            explicit,
+        ))
+    }
+
+    /// Whether a model is signed in, or a fallback model is.
+    fn check_ready(&self, model: Option<&'static ModelInfo>) -> Result<(), String> {
+        if let Some(model) = model
+            && !(self.ready)(model.provider)
+            && !fallback_available(model, self.ready)
+        {
+            return Err(format!(
+                "{} needs {}, and the user is not signed in to it",
+                model.id,
+                model.provider.label()
+            ));
+        }
+        Ok(())
     }
 
     fn create(&mut self, specs: &[TaskSpec], main: &Conversation) -> Result<String, String> {
@@ -624,48 +1004,9 @@ impl Board {
                 .steps
                 .iter()
                 .map(|worker| {
-                    let (name, model) = parse_worker(worker);
-                    let mut def =
-                        self.defs.iter().find(|def| def.name == name).cloned().ok_or_else(|| {
-                            let names: Vec<&str> = self.defs.iter().map(|def| def.name.as_str()).collect();
-                            format!("there is no agent {name:?}; available: {}", names.join(", "))
-                        })?;
-                    let mut worker = worker.clone();
-                    if let Some(model) = model {
-                        let model = catalog::resolve(model, main.provider)?;
-                        def.model = Some(model);
-                        // However it was written, the same model is the same worker.
-                        worker = worker_with_model(&worker, model);
-                    }
-                    // Fix the default when the task is created, so a later
-                    // switch of the main chat does not change it.
-                    if def.model.is_none() {
-                        def.model = catalog::agent_default_model(main.provider)
-                            .or_else(|| catalog::find_model(main.provider, main.model));
-                    }
-                    if let Some(model) = def.model
-                        && !(self.ready)(model.provider)
-                        && !fallback_available(model, self.ready)
-                    {
-                        return Err(format!(
-                            "{} needs {}, and the user is not signed in to it",
-                            model.id,
-                            model.provider.label()
-                        ));
-                    }
-                    let origin = def.model;
-                    Ok(Step {
-                        worker,
-                        def,
-                        chat: None,
-                        report: None,
-                        origin,
-                        inbox: Vec::new(),
-                        failed: Vec::new(),
-                        retries: 0,
-                        retry_at: None,
-                        slot_provider: None,
-                    })
+                    let (step, _) = self.build_step(worker, main)?;
+                    self.check_ready(step.def.model)?;
+                    Ok(step)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             let after = match &spec.after {
@@ -698,6 +1039,7 @@ impl Board {
                 urgent: false,
                 outbox: None,
                 asked_verdict: false,
+                review_approved: false,
                 started: None,
                 ended: None,
             });
@@ -748,6 +1090,11 @@ impl Board {
         interrupt: bool,
     ) -> Result<String, String> {
         let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
+        if is_ended(&self.tasks[index]) && self.cleanup_in_progress(id) {
+            return Err(format!(
+                "task {id} is having its worktree cleaned up; try again in a moment"
+            ));
+        }
         let task = &mut self.tasks[index];
         let live = matches!(task.state, State::Running | State::Queued);
         let named = match agent {
@@ -907,6 +1254,183 @@ impl Board {
         })
     }
 
+    /// Replaces a task's steps with a new ordered list. Steps that still
+    /// name the same agent keep their chat, reports and model; the task may
+    /// be queued, running or ended.
+    fn edit(
+        &mut self,
+        id: usize,
+        specs: &[String],
+        start: Option<&str>,
+        main: &Conversation,
+    ) -> Result<String, String> {
+        let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
+        if specs.is_empty() {
+            return Err(format!("task {id} needs at least one step"));
+        }
+        // Check every new entry and work out which old step each reuses
+        // before touching the task, so a mistake changes nothing.
+        let mut fresh = Vec::with_capacity(specs.len());
+        let mut explicit = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let (step, named) = self.build_step(spec, main)?;
+            fresh.push(step);
+            explicit.push(named);
+        }
+        let task = &self.tasks[index];
+        let mapping = plan_matches(&task.steps, &fresh, &explicit);
+        let mut reverse = vec![None; task.steps.len()];
+        for (at, old_at) in mapping.iter().enumerate() {
+            if let Some(old_at) = old_at {
+                reverse[*old_at] = Some(at);
+            }
+        }
+        let (title, running, queued) = (
+            task.title.clone(),
+            task.state == State::Running,
+            task.state == State::Queued,
+        );
+        let old_current = task.current;
+        if running && reverse[old_current].is_none() {
+            let worker = &task.steps[old_current].worker;
+            return Err(format!(
+                "task {id} is running {worker}; a running step cannot be removed from its \
+                 steps. Stop the task first, or keep {worker} in the new list."
+            ));
+        }
+        let planned: Vec<(String, String, Option<&'static ModelInfo>)> = fresh
+            .iter()
+            .enumerate()
+            .map(|(at, step)| match mapping[at] {
+                Some(old_at) => {
+                    let old = &task.steps[old_at];
+                    (
+                        merged_worker(old, step, explicit[at]),
+                        step.def.name.clone(),
+                        merged_model(old, step, explicit[at]),
+                    )
+                }
+                None => (step.worker.clone(), step.def.name.clone(), step.def.model),
+            })
+            .collect();
+        if main.mode() == "plan" && fresh.iter().any(|step| step.def.worktree) {
+            return Err("plan mode does not allow changes, so no agent can write code; plan with \
+                        the user until they switch mode"
+                .to_string());
+        }
+        for (_, _, model) in &planned {
+            self.check_ready(*model)?;
+        }
+        let chosen = match start {
+            Some(start) => {
+                let names: Vec<(&str, &str)> = planned
+                    .iter()
+                    .map(|(worker, agent, _)| (worker.as_str(), agent.as_str()))
+                    .collect();
+                Some(resolve_start(&names, start)?)
+            }
+            None => None,
+        };
+        let new_current = if running {
+            reverse[old_current].unwrap_or(0)
+        } else if queued {
+            chosen.or(reverse[old_current]).unwrap_or_else(|| resume_point(&task.steps, &mapping))
+        } else {
+            chosen.unwrap_or_else(|| resume_point(&task.steps, &mapping))
+        };
+        let old_order: Vec<String> = task.steps.iter().map(|step| step.worker.clone()).collect();
+        let new_order: Vec<String> = planned.iter().map(|(worker, _, _)| worker.clone()).collect();
+        let added: Vec<&str> = mapping
+            .iter()
+            .enumerate()
+            .filter(|(_, old_at)| old_at.is_none())
+            .map(|(at, _)| new_order[at].as_str())
+            .collect();
+        let removed: Vec<&str> = (0..old_order.len())
+            .filter(|&at| reverse[at].is_none())
+            .map(|at| old_order[at].as_str())
+            .collect();
+        let reordered: Vec<String> = mapping
+            .iter()
+            .enumerate()
+            .filter_map(|(at, old_at)| match old_at {
+                Some(old_at) if *old_at != at => Some(format!("{} ({old_at} → {at})", new_order[at])),
+                _ => None,
+            })
+            .collect();
+        let kept: Vec<&str> = mapping
+            .iter()
+            .enumerate()
+            .filter(|(at, old_at)| **old_at == Some(*at))
+            .map(|(at, _)| new_order[at].as_str())
+            .collect();
+
+        // Everything checks out: apply the edit.
+        let task = &mut self.tasks[index];
+        let old_steps = std::mem::take(&mut task.steps);
+        let mut old_steps: Vec<Option<Step>> = old_steps.into_iter().map(Some).collect();
+        let mut steps = Vec::with_capacity(fresh.len());
+        for (at, step) in fresh.into_iter().enumerate() {
+            match mapping[at].and_then(|old_at| old_steps[old_at].take()) {
+                Some(old) => steps.push(reuse_step(old, step, explicit[at])),
+                None => steps.push(step),
+            }
+        }
+        task.steps = steps;
+        task.current = new_current;
+        if queued && reverse[old_current] != Some(new_current) {
+            // The step that was queued is gone or moved aside, so a hand-off
+            // note written for it would go to the wrong agent.
+            task.outbox = None;
+        }
+        if !running && !queued {
+            task.state = State::Queued;
+            task.phase = Phase::Idle;
+            task.note.clear();
+            task.rounds = 0;
+            task.asked_verdict = false;
+            task.urgent = true;
+            task.outbox = None;
+            task.ended = None;
+            task.review_approved = false;
+        }
+
+        let mut text = format!(
+            "Edited task {id} \"{title}\": {} → {}.",
+            old_order.join(" → "),
+            new_order.join(" → ")
+        );
+        let mut changes = Vec::new();
+        if !added.is_empty() {
+            changes.push(format!("added {}", added.join(", ")));
+        }
+        if !removed.is_empty() {
+            changes.push(format!("removed {}", removed.join(", ")));
+        }
+        if !reordered.is_empty() {
+            changes.push(format!("reordered {}", reordered.join(", ")));
+        }
+        if !kept.is_empty() {
+            changes.push(format!("kept {}", kept.join(", ")));
+        }
+        if !changes.is_empty() {
+            text.push_str(&format!("\nSteps: {}.", changes.join("; ")));
+        }
+        let worker = &new_order[new_current];
+        if running {
+            text.push_str(&format!(
+                "\nTask {id} is still running at step {new_current} ({worker})."
+            ));
+        } else if queued {
+            text.push_str(&format!("\nTask {id} is queued at step {new_current} ({worker})."));
+        } else {
+            text.push_str(&format!(
+                "\nTask {id} is queued again at step {new_current} ({worker})."
+            ));
+        }
+        Ok(text)
+    }
+
     pub fn stop(&mut self, id: usize) -> Result<String, String> {
         let index = self.index(id).ok_or_else(|| format!("there is no task {id}"))?;
         let task = &mut self.tasks[index];
@@ -914,9 +1438,13 @@ impl Board {
             return Err(format!("task {id} has already ended"));
         }
         task.stop();
+        let pr = self.settings.auto_clean_worktree.then_some(task.pr).flatten();
         let mut text = format!("Stopped task {id}.");
         if let Some(space) = &task.workspace {
             text.push_str(&format!(" Its work so far is in {}.", space.root.display()));
+        }
+        if let Some(pr) = pr {
+            self.pending_check.push((id, pr));
         }
         Ok(text + &self.waiting_on(id))
     }
@@ -977,7 +1505,12 @@ impl Board {
                 other.id
             ));
         }
-        Ok(self.tasks.remove(index).workspace)
+        let workspace = self.tasks.remove(index).workspace;
+        // A background cleanup already owns the worktree removal.
+        if self.cleanup_in_progress(id) {
+            return Ok(None);
+        }
+        Ok(workspace)
     }
 
     pub fn stop_all(&mut self) {
@@ -1021,13 +1554,26 @@ impl Board {
                 State::Stopped => "stopped".to_string(),
             };
             let branch = task.workspace.as_ref().map(|space| format!(" [{}]", space.branch)).unwrap_or_default();
-            lines.push(format!("{}. {}: {state}{branch}", task.id, task.title));
+            let steps: Vec<&str> = task.steps.iter().map(|step| step.worker.as_str()).collect();
+            lines.push(format!(
+                "{}. {}: {state}{branch} · steps: {} (at step {})",
+                task.id,
+                task.title,
+                steps.join(" → "),
+                task.current
+            ));
         }
         lines.join("\n")
     }
 
     /// Moves every task along. Called on each turn of the event loop.
     pub fn poll(&mut self, main: &Conversation) {
+        self.poll_checked(main, true);
+    }
+
+    /// Like `poll`, with `watched` false when no interface is connected: the
+    /// periodic PR checks then wait for the next connection.
+    pub fn poll_checked(&mut self, main: &Conversation, watched: bool) {
         for index in 0..self.tasks.len() {
             if self.tasks[index].state == State::Running {
                 self.poll_task(index, main);
@@ -1036,6 +1582,259 @@ impl Board {
         while let Some(index) = self.next_to_start(main) {
             self.start(index, main);
         }
+        self.queue_periodic_checks(main, watched);
+        self.start_auto_jobs(main);
+        self.collect_auto_jobs(&main.cwd);
+    }
+
+    /// Queues PR state checks for ended tasks whose worktree is still there,
+    /// so a PR merged later still cleans up. Runs at most once per interval.
+    fn queue_periodic_checks(&mut self, main: &Conversation, watched: bool) {
+        if !watched || !self.settings.auto_clean_worktree {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_auto_check
+            && now.duration_since(last) < self.check_interval
+        {
+            return;
+        }
+        self.last_auto_check = Some(now);
+        let mut checks = Vec::new();
+        let mut clean = Vec::new();
+        for task in &self.tasks {
+            if !is_ended(task) {
+                continue;
+            }
+            let Some(pr) = task.pr else { continue };
+            let Some(space) = &task.workspace else { continue };
+            if !space.root.exists() {
+                continue;
+            }
+            let id = task.id;
+            if self.cleanup_failed.contains(&id) || self.cleanup_in_progress(id) {
+                continue;
+            }
+            if self.auto_merged.contains(&id) {
+                let busy = self.pending_check.iter().any(|(other, _)| *other == id)
+                    || self.pending_merge.iter().any(|(other, _)| *other == id);
+                if !busy {
+                    clean.push(id);
+                }
+                continue;
+            }
+            let busy = self.pending_check.iter().any(|(other, _)| *other == id)
+                || self.pending_merge.iter().any(|(other, _)| *other == id)
+                || self.auto_jobs.iter().any(|job| match job {
+                    AutoJob::Check { task, .. }
+                    | AutoJob::Merge { task, .. }
+                    | AutoJob::Clean { task, .. } => *task == id,
+                });
+            if !busy {
+                checks.push((id, pr));
+            }
+        }
+        self.pending_check.extend(checks);
+        for id in clean {
+            self.queue_cleanup(id, &main.cwd);
+        }
+    }
+
+    fn gh_dir(&self, task: &Task, main: &Conversation) -> PathBuf {
+        match &task.workspace {
+            Some(space) if space.cwd.exists() => space.cwd.clone(),
+            Some(space) if space.root.exists() => space.root.clone(),
+            _ => main.cwd.clone(),
+        }
+    }
+
+    /// Starts the background `gh` calls queued when a task finished.
+    fn start_auto_jobs(&mut self, main: &Conversation) {
+        for (id, pr) in std::mem::take(&mut self.pending_merge) {
+            if !self.settings.auto_squash_merge {
+                continue;
+            }
+            let Some(task) = self.task(id) else { continue };
+            if task.pr != Some(pr) {
+                continue;
+            }
+            let dir = self.gh_dir(task, main);
+            let gh = self.gh.clone();
+            let (tx, rx) = channel();
+            thread::spawn(move || {
+                let outcome = run_merge(&gh, &dir, pr);
+                let _ = tx.send(outcome);
+                crate::llm::wake();
+            });
+            self.auto_jobs.push(AutoJob::Merge { task: id, pr, rx });
+        }
+        for (id, pr) in std::mem::take(&mut self.pending_check) {
+            if !self.settings.auto_clean_worktree {
+                continue;
+            }
+            let Some(task) = self.task(id) else { continue };
+            if task.pr != Some(pr) || task.workspace.is_none() {
+                continue;
+            }
+            let dir = self.gh_dir(task, main);
+            let gh = self.gh.clone();
+            let (tx, rx) = channel();
+            thread::spawn(move || {
+                let state = gh_merged(&gh, &dir, pr);
+                let _ = tx.send(state);
+                crate::llm::wake();
+            });
+            self.auto_jobs.push(AutoJob::Check { task: id, pr, rx });
+        }
+    }
+
+    /// Collects finished `gh` calls and removes worktrees of merged PRs.
+    fn collect_auto_jobs(&mut self, repo: &Path) {
+        let mut done = Vec::new();
+        let mut running = Vec::new();
+        for job in std::mem::take(&mut self.auto_jobs) {
+            match job {
+                AutoJob::Merge { task, pr, rx } => match rx.try_recv() {
+                    Ok(outcome) => done.push(AutoDone::Merge { task, pr, outcome }),
+                    Err(TryRecvError::Empty) => {
+                        running.push(AutoJob::Merge { task, pr, rx });
+                    }
+                    Err(TryRecvError::Disconnected) => done.push(AutoDone::Merge {
+                        task,
+                        pr,
+                        outcome: MergeOutcome::Failed("the merge job stopped".to_string()),
+                    }),
+                },
+                AutoJob::Check { task, pr, rx } => match rx.try_recv() {
+                    Ok(state) => done.push(AutoDone::Check { task, pr, state }),
+                    Err(TryRecvError::Empty) => {
+                        running.push(AutoJob::Check { task, pr, rx });
+                    }
+                    Err(TryRecvError::Disconnected) => done.push(AutoDone::Check {
+                        task,
+                        pr,
+                        state: Err("the check job stopped".to_string()),
+                    }),
+                },
+                AutoJob::Clean { task, rx } => match rx.try_recv() {
+                    Ok(result) => done.push(AutoDone::Clean { task, result }),
+                    Err(TryRecvError::Empty) => running.push(AutoJob::Clean { task, rx }),
+                    Err(TryRecvError::Disconnected) => {}
+                },
+            }
+        }
+        self.auto_jobs = running;
+
+        for item in done {
+            match item {
+                AutoDone::Merge { task, pr, outcome } => {
+                    let Some(title) = self.task(task).map(|task| task.title.clone()) else {
+                        continue;
+                    };
+                    let merged = match outcome {
+                        MergeOutcome::Merged => {
+                            self.notices.push(format!(
+                                "Task {task} \"{title}\": PR #{pr} merged with squash."
+                            ));
+                            true
+                        }
+                        MergeOutcome::AlreadyMerged => {
+                            self.notices.push(format!(
+                                "Task {task} \"{title}\": PR #{pr} was already merged."
+                            ));
+                            true
+                        }
+                        MergeOutcome::Failed(err) => {
+                            self.notices.push(format!(
+                                "Task {task} \"{title}\": could not squash-merge PR #{pr}: {}",
+                                first_line(&err)
+                            ));
+                            false
+                        }
+                    };
+                    if merged {
+                        self.auto_merged.insert(task);
+                        // Never pull the worktree out from under a resumed task.
+                        if self.task(task).is_some_and(is_ended) {
+                            self.queue_cleanup(task, repo);
+                        }
+                    }
+                }
+                AutoDone::Check { task, pr, state } => {
+                    let Some(ended) = self.task(task).map(is_ended) else {
+                        continue;
+                    };
+                    let Some(title) = self.task(task).map(|task| task.title.clone()) else {
+                        continue;
+                    };
+                    match state {
+                        Ok(true) => {
+                            self.auto_merged.insert(task);
+                            self.check_reported.remove(&task);
+                            if self.settings.auto_clean_worktree && ended {
+                                self.notices.push(format!(
+                                    "Task {task} \"{title}\": PR #{pr} is merged."
+                                ));
+                                self.queue_cleanup(task, repo);
+                            }
+                        }
+                        Ok(false) => {
+                            self.check_reported.remove(&task);
+                        }
+                        Err(err) => {
+                            if self.settings.auto_clean_worktree
+                                && self.check_reported.insert(task)
+                            {
+                                self.notices.push(format!(
+                                    "Task {task} \"{title}\": could not check whether PR #{pr} is \
+                                     merged: {}",
+                                    first_line(&err)
+                                ));
+                            }
+                        }
+                    }
+                }
+                AutoDone::Clean { task, result } => match result {
+                    Ok(notice) => {
+                        self.cleanup_failed.remove(&task);
+                        self.notices.push(notice);
+                    }
+                    Err(notice) => {
+                        self.cleanup_failed.insert(task);
+                        self.notices.push(notice);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Removes a finished task's worktree in the background, keeping its branch.
+    fn queue_cleanup(&mut self, id: usize, repo: &Path) {
+        if !self.settings.auto_clean_worktree || self.cleanup_in_progress(id) {
+            return;
+        }
+        let Some(space) = self.task(id).and_then(|task| task.workspace.clone()) else {
+            return;
+        };
+        let repo = repo.to_path_buf();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let result = match space.remove(&repo) {
+                Ok(()) => Ok(format!(
+                    "Task {id}: worktree in {} removed. Branch {} is kept.",
+                    space.root.display(),
+                    space.branch
+                )),
+                Err(why) => Err(format!(
+                    "Task {id}: worktree in {} kept: {why}. Branch {} is kept.",
+                    space.root.display(),
+                    space.branch
+                )),
+            };
+            let _ = tx.send(result);
+            crate::llm::wake();
+        });
+        self.auto_jobs.push(AutoJob::Clean { task: id, rx });
     }
 
     fn next_to_start(&self, main: &Conversation) -> Option<usize> {
@@ -1075,10 +1874,41 @@ impl Board {
     }
 
     fn start(&mut self, index: usize, main: &Conversation) {
-        let from = self.tasks[index]
-            .after
-            .and_then(|id| self.task(id)?.workspace.as_ref())
+        // An ended task whose worktree was cleaned up gets a new worktree on
+        // its preserved branch instead of running in the removed folder.
+        let stale = self.tasks[index]
+            .workspace
+            .as_ref()
+            .filter(|space| !space.root.exists() || !space.cwd.exists())
             .map(|space| space.branch.clone());
+        let repo = workspace::available(&main.cwd);
+        if stale.is_some() && !repo {
+            let root = self.tasks[index]
+                .workspace
+                .as_ref()
+                .map(|space| space.root.display().to_string())
+                .unwrap_or_default();
+            self.tasks[index].state = State::Running;
+            self.finish(
+                index,
+                State::Failed,
+                format!(
+                    "its worktree in {root} is gone and {} is not a git repository to rebuild it",
+                    main.path
+                ),
+            );
+            return;
+        }
+        let from = match &stale {
+            Some(branch) if workspace::branch_exists(&main.cwd, branch) => {
+                Some(branch.clone())
+            }
+            _ => self.tasks[index]
+                .after
+                .and_then(|id| self.task(id)?.workspace.as_ref())
+                .map(|space| space.branch.clone())
+                .filter(|branch| workspace::branch_exists(&main.cwd, branch)),
+        };
         let home = self.home.clone();
         let (isolated, prepare) = {
             let task = &mut self.tasks[index];
@@ -1091,9 +1921,7 @@ impl Board {
             let current = task.current;
             task.steps[current].slot_provider = Some(provider);
             let isolated = task.steps.iter().any(|step| step.def.worktree);
-            let prepare = !(task.workspace.is_some()
-                || !isolated
-                || !workspace::available(&main.cwd));
+            let prepare = stale.is_some() || !(task.workspace.is_some() || !isolated || !repo);
             (isolated, prepare)
         };
         let _ = isolated;
@@ -1130,7 +1958,7 @@ impl Board {
             Phase::Idle => {}
             Phase::Preparing(rx) => match rx.try_recv() {
                 Ok(Ok(space)) => {
-                    task.workspace = Some(space);
+                    task.adopt_workspace(space);
                     return self.begin_task(index, main);
                 }
                 Ok(Err(err)) => self.finish(index, State::Failed, err),
@@ -1324,6 +2152,7 @@ impl Board {
                     return self.finish(index, State::NeedsYou, note);
                 }
                 Some(false) => {
+                    task.review_approved = false;
                     let earlier = task.steps[..task.current].iter().rposition(|step| !step.def.review);
                     if let Some(earlier) = earlier {
                         if task.rounds >= MAX_ROUNDS {
@@ -1347,7 +2176,7 @@ impl Board {
                         return;
                     }
                 }
-                Some(true) => {}
+                Some(true) => task.review_approved = true,
             }
         }
         if task.current + 1 < task.steps.len() {
@@ -1395,10 +2224,21 @@ impl Board {
             }
         }
         let id = task.id;
+        let pr = task.pr;
+        let approved = task.review_approved;
         if state != State::Done {
             text.push_str(&self.waiting_on(id));
         }
         self.notices.push(text);
+        if state == State::Done
+            && let Some(pr) = pr
+        {
+            if self.settings.auto_squash_merge && approved && !self.auto_merged.contains(&id) {
+                self.pending_merge.push((id, pr));
+            } else if self.settings.auto_clean_worktree {
+                self.pending_check.push((id, pr));
+            }
+        }
     }
 }
 
@@ -1433,6 +2273,8 @@ pub struct TaskState {
     pub outbox: Option<String>,
     #[serde(default)]
     pub asked_verdict: bool,
+    #[serde(default)]
+    pub review_approved: bool,
     #[serde(default)]
     pub elapsed_ms: Option<u64>,
     #[serde(default)]
@@ -1686,6 +2528,7 @@ impl Board {
                     urgent: task.urgent,
                     outbox: task.outbox.clone(),
                     asked_verdict: task.asked_verdict,
+                    review_approved: task.review_approved,
                     elapsed_ms: task.elapsed().map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64),
                     ended: task.ended.is_some(),
                 })
@@ -1807,6 +2650,7 @@ impl Board {
                 urgent: saved.urgent,
                 outbox: saved.outbox,
                 asked_verdict: saved.asked_verdict,
+                review_approved: saved.review_approved,
                 started,
                 ended: ended_at,
             });
@@ -1893,7 +2737,10 @@ pub mod tests {
     }
 
     fn settled(app: &App) -> bool {
-        app.board.active() == 0 && app.board.notices.is_empty() && !app.awaiting()
+        app.board.active() == 0
+            && app.board.notices.is_empty()
+            && !app.awaiting()
+            && !app.board.jobs_pending()
     }
 
     fn create(app: &mut App, tasks: &[(&str, &[&str], Option<&str>)]) -> String {
@@ -1907,6 +2754,58 @@ pub mod tests {
             })
             .collect();
         app.board.handle(&ToolCall::CreateTasks { tasks }, &app.chat)
+    }
+
+    fn edit(app: &mut App, task: usize, steps: &[&str], start: Option<&str>) -> String {
+        app.board.handle(
+            &ToolCall::EditTask {
+                task,
+                steps: steps.iter().map(|step| step.to_string()).collect(),
+                start: start.map(str::to_string),
+            },
+            &app.chat,
+        )
+    }
+
+    /// An app whose agent requests stay open until `open` holds their agent
+    /// name, so a task can be edited while one of its agents is working.
+    fn gated_app() -> (App, Asked, Arc<Mutex<Vec<String>>>) {
+        let (mut app, asked) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        let log = asked.clone();
+        let gate: Arc<Mutex<Vec<String>>> = Default::default();
+        let open = gate.clone();
+        app.backend = Arc::new(move |request, tx, _| {
+            let who = request.system.split(['.', ',']).next().unwrap().replace("You are ", "");
+            if request.tools.is_some() {
+                let last = request.messages.last().unwrap().text.clone();
+                log.lock().unwrap().push((who.clone(), last));
+                for _ in 0..5000 {
+                    if open.lock().unwrap().iter().any(|name| who.starts_with(name.as_str())) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let text = if who.starts_with("reviewer") {
+                    "VERDICT: APPROVE"
+                } else {
+                    "ok"
+                };
+                let _ = tx.send(LlmEvent::Delta(text.to_string()));
+            } else {
+                let _ = tx.send(LlmEvent::Delta("noted".to_string()));
+            }
+            let _ = tx.send(LlmEvent::Done);
+        });
+        (app, asked, gate)
+    }
+
+    fn running_step(app: &App, worker: &str) -> bool {
+        let task = &app.board.tasks[0];
+        task.state == State::Running
+            && task.step().worker == worker
+            && task.step().chat.as_ref().is_some_and(|chat| chat.streaming)
     }
 
     /// An app whose agent requests stay open until the test releases them, so
@@ -2351,6 +3250,7 @@ pub mod tests {
                 _ if message.starts_with("Tool result") => "VERDICT: APPROVE".to_string(),
                 _ => [
                     canonical_block("write_file", &json!({"path": "x", "content": "y"})),
+                    canonical_block("edit_task", &json!({"task": 1, "steps": ["general"]})),
                     canonical_block("list_tasks", &json!({})),
                 ]
                 .join("\n"),
@@ -2359,7 +3259,9 @@ pub mod tests {
         create(&mut app, &[("one", &["reviewer"], None)]);
         run_until(&mut app, settled);
         position(&asked, "reviewer", "list_tasks is not available");
-        assert!(app.board.tasks[0].steps[0].chat.as_ref().unwrap().messages[2].text.contains("write_file is not"));
+        let chat = app.board.tasks[0].steps[0].chat.as_ref().unwrap();
+        assert!(chat.messages[2].text.contains("write_file is not"));
+        assert!(chat.messages[3].text.contains("edit_task is not available"));
     }
 
     #[test]
@@ -3446,6 +4348,586 @@ pub mod tests {
         let step = &app.board.tasks[0].steps[0];
         assert_eq!(step.model().unwrap().id, "claude-sonnet-5-6");
         assert_eq!(step.worker, "coder");
+    }
+
+    #[test]
+    fn edit_task_keeps_old_steps_and_adds_new_ones() {
+        let (mut app, asked) = app(|who, _| {
+            Ok(match who {
+                "general" => "found it",
+                "coder" => "wrote it",
+                "reviewer" => "looks good\nVERDICT: APPROVE",
+                _ => "ok",
+            }
+            .to_string())
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("work", &["general", "coder"], None)]);
+        run_until(&mut app, settled);
+        let chats: Vec<usize> = app.board.tasks[0]
+            .steps
+            .iter()
+            .map(|step| step.chat.as_ref().unwrap().messages.len())
+            .collect();
+
+        let result = edit(&mut app, 1, &["general", "reviewer", "coder"], None);
+        assert!(
+            result.starts_with(
+                "Edited task 1 \"work\": general → coder → general → reviewer → coder."
+            ),
+            "{result}"
+        );
+        assert!(
+            result.contains("Steps: added reviewer; reordered coder (1 → 2); kept general."),
+            "{result}"
+        );
+        assert!(result.contains("Task 1 is queued again at step 1 (reviewer)."), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Queued);
+        assert!(task.urgent && task.rounds == 0 && !task.asked_verdict && task.note.is_empty());
+        assert!(task.ended.is_none() && task.outbox.is_none());
+        let workers: Vec<&str> = task.steps.iter().map(|step| step.worker.as_str()).collect();
+        assert_eq!(workers, ["general", "reviewer", "coder"]);
+        assert_eq!(task.current, 1);
+        assert_eq!(task.steps[0].report.as_deref(), Some("found it"));
+        assert_eq!(task.steps[0].chat.as_ref().unwrap().messages.len(), chats[0]);
+        assert!(task.steps[1].chat.is_none() && task.steps[1].report.is_none());
+        assert_eq!(task.steps[2].report.as_deref(), Some("wrote it"));
+        assert_eq!(task.steps[2].chat.as_ref().unwrap().messages.len(), chats[1]);
+        assert_eq!(
+            (task.title.as_str(), task.prompt.as_str(), task.id),
+            ("work", "do work", 1)
+        );
+
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+        // The new reviewer gets the whole prompt and the earlier report.
+        position(&asked, "reviewer", "Task: work");
+        position(&asked, "reviewer", "Report from general:\nfound it");
+        // The returning coder gets the reports of the steps before it now.
+        position(&asked, "coder", "Report from reviewer:\nlooks good");
+    }
+
+    #[test]
+    fn edit_task_reorders_steps_and_keeps_each_report_with_its_step() {
+        let (mut app, asked) = app(|who, _| {
+            Ok(match who {
+                "general" => "found it",
+                "coder" => "wrote it",
+                "reviewer" => "looks good\nVERDICT: APPROVE",
+                _ => "ok",
+            }
+            .to_string())
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("work", &["general", "coder", "reviewer"], None)]);
+        run_until(&mut app, settled);
+        let result = edit(&mut app, 1, &["reviewer", "coder", "general"], None);
+        assert!(
+            result.contains("general → coder → reviewer → reviewer → coder → general."),
+            "{result}"
+        );
+        assert!(
+            result.contains("Steps: reordered reviewer (2 → 0), general (0 → 2); kept coder."),
+            "{result}"
+        );
+        assert!(result.contains("Task 1 is queued again at step 0 (reviewer)."), "{result}");
+        let task = &app.board.tasks[0];
+        let reports: Vec<Option<&str>> = task.steps.iter().map(|step| step.report.as_deref()).collect();
+        assert_eq!(
+            reports,
+            [Some("looks good\nVERDICT: APPROVE"), Some("wrote it"), Some("found it")]
+        );
+        for step in &task.steps {
+            let chat = step.chat.as_ref().expect("chat kept");
+            assert_eq!(chat.agent.as_ref().unwrap().name, step.worker);
+        }
+
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+        let runs = |name: &str| {
+            asked.lock().unwrap().iter().filter(|(who, _)| who == name).count()
+        };
+        assert_eq!((runs("reviewer"), runs("coder"), runs("general")), (2, 2, 2));
+        // general is now last and gets the reports of the steps before it.
+        position(&asked, "general", "Report from reviewer:\nlooks good");
+    }
+
+    #[test]
+    fn edit_task_resumes_at_the_first_unrun_step_and_honours_start() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who == "reviewer" { "VERDICT: APPROVE" } else { "ok" }.to_string())
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("work", &["general", "coder"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+
+        // Every step ran: with nothing new, the task starts again from the first.
+        let result = edit(&mut app, 1, &["general", "coder"], None);
+        assert!(result.contains("Task 1 is queued again at step 0 (general)."), "{result}");
+        assert_eq!(app.board.tasks[0].current, 0);
+        app.board.tasks[0].state = State::Done;
+
+        // start picks an agent name or a 0-based index.
+        let result = edit(&mut app, 1, &["general", "coder"], Some("coder"));
+        assert!(result.contains("Task 1 is queued again at step 1 (coder)."), "{result}");
+        app.board.tasks[0].state = State::Done;
+        let result = edit(&mut app, 1, &["general", "coder"], Some("1"));
+        assert!(result.contains("Task 1 is queued again at step 1 (coder)."), "{result}");
+        app.board.tasks[0].state = State::Done;
+
+        // A step that never ran takes the task there by default.
+        let result = edit(&mut app, 1, &["general", "coder", "reviewer"], None);
+        assert!(result.contains("Steps: added reviewer; kept general, coder."), "{result}");
+        assert!(result.contains("Task 1 is queued again at step 2 (reviewer)."), "{result}");
+
+        // Bad starts are refused and change nothing.
+        let err = edit(&mut app, 1, &["general"], Some("5"));
+        assert!(err.contains("start 5 is out of range: the task has 1 step (0 to 0)"), "{err}");
+        let err = edit(&mut app, 1, &["general"], Some("painter"));
+        assert!(err.contains("start \"painter\" is not one of the task's steps: general"), "{err}");
+        assert_eq!(app.board.tasks[0].steps.len(), 3);
+        assert_eq!(app.board.tasks[0].steps[2].worker, "reviewer");
+    }
+
+    #[test]
+    fn edit_task_refuses_bad_edits_without_changing_the_task() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["general"], None)]);
+        let steps = |app: &App| -> Vec<String> {
+            app.board.tasks[0].steps.iter().map(|step| step.worker.clone()).collect()
+        };
+        assert!(edit(&mut app, 9, &["general"], None).contains("there is no task 9"));
+        assert!(edit(&mut app, 1, &[], None).contains("task 1 needs at least one step"));
+        assert!(edit(&mut app, 1, &["painter"], None).contains("there is no agent \"painter\""));
+        assert!(edit(&mut app, 1, &["general@nope"], None).contains("no model"));
+        assert_eq!(steps(&app), ["general"]);
+        assert_eq!(app.board.tasks[0].state, State::Queued);
+
+        // A provider nobody is signed in to is refused, unless a fallback is.
+        app.board.ready = |provider| provider == ProviderId::Claude;
+        let err = edit(&mut app, 1, &["general@antigravity/gemini-helium"], None);
+        assert!(
+            err.contains("gemini-helium needs Antigravity, and the user is not signed in to it"),
+            "{err}"
+        );
+        assert_eq!(steps(&app), ["general"]);
+        app.board.ready = |provider| provider == ProviderId::Antigravity;
+        let ok = edit(&mut app, 1, &["general@opencode/deepseek-v4.1-flash"], None);
+        assert!(!ok.starts_with("Error:"), "{ok}");
+        assert_eq!(steps(&app), ["general@deepseek-v4.1-flash"]);
+
+        // Plan mode refuses steps that write code, as create_tasks does.
+        app.board.ready = |_| true;
+        let index = app.provider.index();
+        app.mode_index[index] = app.provider.modes().iter().position(|mode| *mode == "plan").unwrap();
+        let err = edit(&mut app, 1, &["general", "coder"], None);
+        assert!(err.starts_with("Error: plan mode"), "{err}");
+        assert_eq!(steps(&app), ["general@deepseek-v4.1-flash"]);
+        // A task that already has a coding step cannot be edited in plan mode either.
+        app.mode_index[index] =
+            app.provider.modes().iter().position(|mode| *mode != "plan").unwrap();
+        assert!(edit(&mut app, 1, &["general", "coder"], None).starts_with("Edited task"));
+        app.mode_index[index] = app.provider.modes().iter().position(|mode| *mode == "plan").unwrap();
+        let err = edit(&mut app, 1, &["general", "coder"], Some("general"));
+        assert!(err.starts_with("Error: plan mode"), "{err}");
+        assert_eq!(steps(&app), ["general@deepseek-v4.1-flash", "coder"]);
+    }
+
+    #[test]
+    fn edit_task_requeues_ended_tasks_keeping_their_histories() {
+        for state in [State::Done, State::Failed, State::Stopped, State::NeedsYou] {
+            let (mut app, _) = app(|_, _| Ok("ok".into()));
+            app.provider = ProviderId::Claude;
+            app.model = catalog::default_model(ProviderId::Claude).id;
+            create(&mut app, &[("one", &["general", "coder"], None)]);
+            {
+                let task = &mut app.board.tasks[0];
+                task.state = state;
+                task.note = "why".into();
+                task.rounds = 2;
+                task.asked_verdict = true;
+                task.urgent = false;
+                task.ended = Some(Instant::now());
+                task.outbox = Some("left over".into());
+                task.review_approved = true;
+                task.steps[0].report = Some("found".into());
+                task.steps[1].report = Some("wrote".into());
+                task.steps[0].chat =
+                    Some(Conversation::new(ProviderId::Claude, "claude-sonnet-5-6", "medium"));
+            }
+            let result = edit(&mut app, 1, &["general", "coder"], None);
+            assert!(result.contains("Task 1 is queued again at step 0 (general)."), "{state:?}: {result}");
+            let task = &app.board.tasks[0];
+            assert_eq!(task.state, State::Queued, "{state:?}");
+            assert!(task.note.is_empty() && task.rounds == 0 && !task.asked_verdict, "{state:?}");
+            assert!(task.urgent && task.ended.is_none() && task.outbox.is_none(), "{state:?}");
+            assert!(!task.review_approved, "{state:?}");
+            assert_eq!(task.steps[0].report.as_deref(), Some("found"), "{state:?}");
+            assert_eq!(task.steps[1].report.as_deref(), Some("wrote"), "{state:?}");
+            assert!(task.steps[0].chat.is_some(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn edit_task_requeues_with_the_worktree_and_reports_kept() {
+        let dir = crate::workspace::tests::repo("edit");
+        let (mut app, asked) = app(|who, message| {
+            Ok(match who {
+                "coder" if message.contains("do one") => {
+                    canonical_block("write_file", &json!({"path": "new.txt", "content": "from edit"}))
+                }
+                "reviewer" => "looks good\nVERDICT: APPROVE".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["coder", "reviewer"], None)]);
+        run_until(&mut app, settled);
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Done, "{}", app.board.list());
+        let space = task.workspace.clone().expect("worktree");
+        let reports: Vec<Option<String>> =
+            task.steps.iter().map(|step| step.report.clone()).collect();
+        let chats: Vec<usize> = task
+            .steps
+            .iter()
+            .map(|step| step.chat.as_ref().unwrap().messages.len())
+            .collect();
+
+        let result = edit(&mut app, 1, &["coder", "reviewer", "cyber"], None);
+        assert!(result.contains("Steps: added cyber; kept coder, reviewer."), "{result}");
+        assert!(result.contains("Task 1 is queued again at step 2 (cyber)."), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Queued);
+        assert_eq!(task.workspace.as_ref().map(|space| space.root.clone()), Some(space.root.clone()));
+        assert_eq!(task.workspace.as_ref().unwrap().branch, space.branch);
+        assert_eq!(
+            task.steps.iter().map(|step| step.report.clone()).collect::<Vec<_>>(),
+            [reports[0].clone(), reports[1].clone(), None]
+        );
+        assert_eq!(task.steps[0].chat.as_ref().unwrap().messages.len(), chats[0]);
+        assert_eq!(task.steps[1].chat.as_ref().unwrap().messages.len(), chats[1]);
+        assert_eq!(task.steps[2].worker, "cyber");
+
+        run_until(&mut app, settled);
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Done, "{}", app.board.list());
+        assert_eq!(task.workspace.as_ref().map(|space| space.root.clone()), Some(space.root.clone()));
+        assert_eq!(task.workspace.as_ref().unwrap().branch, space.branch);
+        position(&asked, "cyber", "Report from coder:");
+        position(&asked, "cyber", "Report from reviewer:");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_task_keeps_a_running_step_at_its_new_place_and_refuses_to_remove_it() {
+        let (mut app, _, gate) = gated_app();
+        create(&mut app, &[("one", &["coder", "reviewer"], None)]);
+        run_until(&mut app, |app| running_step(app, "coder"));
+        let removal = edit(&mut app, 1, &["reviewer"], None);
+        assert!(
+            removal.contains("task 1 is running coder; a running step cannot be removed"),
+            "{removal}"
+        );
+        let workers = |app: &App| -> Vec<String> {
+            app.board.tasks[0].steps.iter().map(|step| step.worker.clone()).collect()
+        };
+        assert_eq!(workers(&app), ["coder", "reviewer"]);
+        assert_eq!((app.board.tasks[0].state, app.board.tasks[0].current), (State::Running, 0));
+
+        // Reordering keeps coder running at its new index; start is ignored while it runs.
+        let result = edit(&mut app, 1, &["reviewer", "coder"], Some("reviewer"));
+        assert!(!result.starts_with("Error:"), "{result}");
+        assert!(result.contains("Steps: reordered reviewer (1 → 0), coder (0 → 1)."), "{result}");
+        assert!(result.contains("Task 1 is still running at step 1 (coder)."), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!((task.state, task.current), (State::Running, 1));
+        assert_eq!(task.step().worker, "coder");
+        assert!(task.step().chat.as_ref().is_some_and(|chat| chat.streaming));
+
+        gate.lock().unwrap().push("coder".into());
+        gate.lock().unwrap().push("reviewer".into());
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+        // reviewer was moved before the running coder, so it did not run this pass.
+        assert!(app.board.tasks[0].steps[0].chat.is_none());
+        assert_eq!(app.board.tasks[0].steps[1].report.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn edit_task_appends_a_step_after_the_running_one() {
+        let (mut app, asked, gate) = gated_app();
+        gate.lock().unwrap().push("general".into());
+        create(&mut app, &[("one", &["general", "reviewer"], None)]);
+        run_until(&mut app, |app| running_step(app, "reviewer"));
+        let result = edit(&mut app, 1, &["general", "reviewer", "cyber"], None);
+        assert!(result.contains("Steps: added cyber; kept general, reviewer."), "{result}");
+        assert!(result.contains("Task 1 is still running at step 1 (reviewer)."), "{result}");
+        assert_eq!((app.board.tasks[0].state, app.board.tasks[0].current), (State::Running, 1));
+        assert_eq!(app.board.tasks[0].steps[2].worker, "cyber");
+        assert!(app.board.tasks[0].steps[2].chat.is_none());
+
+        gate.lock().unwrap().push("reviewer".into());
+        gate.lock().unwrap().push("cyber".into());
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+        assert_eq!(app.board.tasks[0].steps[2].report.as_deref(), Some("ok"));
+        // The new step gets the whole task and the reports before it.
+        position(&asked, "cyber", "Task: one");
+        position(&asked, "cyber", "Report from general:\nok");
+        position(&asked, "cyber", "Report from reviewer:\nVERDICT: APPROVE");
+    }
+
+    #[test]
+    fn a_reviewer_sends_changes_to_the_previous_step_in_the_edited_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reviews = Arc::new(AtomicUsize::new(0));
+        let counter = reviews.clone();
+        let (mut app, asked) = app(move |who, _| {
+            Ok(match who {
+                "reviewer" => {
+                    if counter.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
+                        "needs work\nVERDICT: CHANGES"
+                    } else {
+                        "good\nVERDICT: APPROVE"
+                    }
+                }
+                _ => "ok",
+            }
+            .to_string())
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["coder", "reviewer"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+
+        let result = edit(&mut app, 1, &["general", "coder", "reviewer"], None);
+        assert!(
+            result.contains("Steps: added general; reordered coder (0 → 1), reviewer (1 → 2)."),
+            "{result}"
+        );
+        assert!(result.contains("Task 1 is queued again at step 0 (general)."), "{result}");
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+        // The reviewer's CHANGES go to coder, the nearest step before it, not general.
+        position(&asked, "coder", "asked for changes (round 1 of 2):\nneeds work");
+        let runs = |name: &str| {
+            asked.lock().unwrap().iter().filter(|(who, _)| who == name).count()
+        };
+        assert_eq!((runs("general"), runs("coder"), runs("reviewer")), (1, 4, 4));
+    }
+
+    #[test]
+    fn edit_task_switches_a_kept_steps_model_when_the_edit_names_one() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["general"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let result = edit(&mut app, 1, &["general@opencode/deepseek-v4.1-flash"], None);
+        assert!(result.contains("Steps: kept general@deepseek-v4.1-flash."), "{result}");
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.worker, "general@deepseek-v4.1-flash");
+        assert_eq!(step.model().unwrap().id, "deepseek-v4.1-flash");
+        let chat = step.chat.as_ref().unwrap();
+        assert_eq!((chat.provider, chat.model), (ProviderId::OpencodeGo, "deepseek-v4.1-flash"));
+        assert_eq!(step.report.as_deref(), Some("ok"));
+
+        // Editing back to the plain agent keeps that model, as an override.
+        app.board.tasks[0].state = State::Done;
+        let result = edit(&mut app, 1, &["general"], None);
+        assert!(result.contains("Steps: kept general@deepseek-v4.1-flash."), "{result}");
+        let step = &app.board.tasks[0].steps[0];
+        assert_eq!(step.worker, "general@deepseek-v4.1-flash");
+        assert_eq!(step.model().unwrap().id, "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn an_edited_task_round_trips_through_board_state() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["general", "coder"], None)]);
+        app.board.tasks[0].steps[0].report = Some("found".into());
+        app.board.tasks[0].steps[1].report = Some("wrote".into());
+        app.board.tasks[0].state = State::Done;
+        let result = edit(&mut app, 1, &["coder@deepseek-v4.1-flash", "general"], Some("general"));
+        assert!(result.contains("Task 1 is queued again at step 1 (general)."), "{result}");
+        assert!(result.contains("reordered coder@deepseek-v4.1-flash (1 → 0), general (0 → 1)"), "{result}");
+
+        let encoded = serde_json::to_string(&app.board.to_state()).unwrap();
+        let mut restored = Board::new(app.board.defs.clone(), app.board.home.clone());
+        restored.ready = |_| true;
+        restored.apply_state(serde_json::from_str(&encoded).unwrap());
+        let task = &restored.tasks[0];
+        assert_eq!(task.state, State::Queued);
+        assert_eq!(task.current, 1);
+        let workers: Vec<&str> = task.steps.iter().map(|step| step.worker.as_str()).collect();
+        assert_eq!(workers, ["coder@deepseek-v4.1-flash", "general"]);
+        assert_eq!(task.steps[0].report.as_deref(), Some("wrote"));
+        assert_eq!(task.steps[1].report.as_deref(), Some("found"));
+        assert_eq!(task.steps[0].model().unwrap().id, "deepseek-v4.1-flash");
+        assert_eq!(restored.to_state().next_id, app.board.to_state().next_id);
+    }
+
+    #[test]
+    fn edit_task_matches_duplicate_and_model_specific_steps_without_reuse() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "general" if message.contains("Report from general:") => "second",
+                "general" => "first",
+                _ => "ok",
+            }
+            .to_string())
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["general", "general"], None)]);
+        run_until(&mut app, settled);
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Done, "{}", app.board.list());
+        let reports: Vec<Option<&str>> = task.steps.iter().map(|step| step.report.as_deref()).collect();
+        assert_eq!(reports, [Some("first"), Some("second")]);
+
+        // Dropping the second general keeps the first one and its report.
+        let result = edit(&mut app, 1, &["general"], None);
+        assert!(result.contains("Steps: removed general; kept general."), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!(task.steps.len(), 1);
+        assert_eq!(task.steps[0].report.as_deref(), Some("first"));
+
+        // Adding a second one again gives it a fresh step; the old one is not reused twice.
+        app.board.tasks[0].state = State::Done;
+        let result = edit(&mut app, 1, &["general", "general"], None);
+        assert!(result.contains("Steps: added general; kept general."), "{result}");
+        assert!(result.contains("Task 1 is queued again at step 1 (general)."), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!(task.steps[0].report.as_deref(), Some("first"));
+        assert!(task.steps[0].chat.is_some());
+        assert!(task.steps[1].report.is_none() && task.steps[1].chat.is_none());
+    }
+
+    #[test]
+    fn edit_task_matches_steps_by_their_model() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(
+            &mut app,
+            &[("one", &["general@opencode/deepseek-v4.1-flash", "general@claude/claude-sonnet-5-6"], None)],
+        );
+        run_until(&mut app, settled);
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Done, "{}", app.board.list());
+        let models: Vec<&str> = task.steps.iter().map(|step| step.model().unwrap().id).collect();
+        assert_eq!(models, ["deepseek-v4.1-flash", "claude-sonnet-5-6"]);
+
+        // Swapping the models matches each by its model, not just by its agent.
+        let result = edit(&mut app, 1, &["general@claude-sonnet-5-6", "general@deepseek-v4.1-flash"], None);
+        assert!(
+            result.contains("Steps: reordered general@claude-sonnet-5-6 (1 → 0), general@deepseek-v4.1-flash (0 → 1)."),
+            "{result}"
+        );
+        let task = &app.board.tasks[0];
+        let models: Vec<&str> = task.steps.iter().map(|step| step.model().unwrap().id).collect();
+        assert_eq!(models, ["claude-sonnet-5-6", "deepseek-v4.1-flash"]);
+        assert_eq!(task.steps[0].worker, "general@claude-sonnet-5-6");
+        assert_eq!(task.steps[1].worker, "general@deepseek-v4.1-flash");
+
+        // Leaving the model out keeps the one the step already had.
+        app.board.tasks[0].state = State::Done;
+        let result = edit(&mut app, 1, &["general", "general#2"], None);
+        assert!(result.contains("kept general@claude-sonnet-5-6, general@deepseek-v4.1-flash"), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!(task.steps[0].worker, "general@claude-sonnet-5-6");
+        assert_eq!(task.steps[1].worker, "general@deepseek-v4.1-flash#2");
+    }
+
+    #[test]
+    fn edit_task_replaces_a_queued_step_and_drops_its_stale_handoff() {
+        let (mut app, _) = app(|who, _| {
+            Ok(if who == "reviewer" { "good\nVERDICT: APPROVE" } else { "ok" }.to_string())
+        });
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["coder", "reviewer"], None)]);
+        // The reviewer sent the task back to the coder, which is about to run.
+        {
+            let task = &mut app.board.tasks[0];
+            task.state = State::Queued;
+            task.current = 0;
+            task.rounds = 1;
+            task.urgent = true;
+            task.steps[0].report = Some("ok".into());
+            task.steps[1].report = Some("needs work\nVERDICT: CHANGES".into());
+            task.outbox = Some("reviewer asked for changes (round 1 of 2):\nneeds work".into());
+        }
+
+        // Keeping the queued step keeps the note written for it.
+        let result = edit(&mut app, 1, &["coder", "reviewer"], None);
+        assert!(result.contains("Task 1 is queued at step 0 (coder)."), "{result}");
+        assert!(app.board.tasks[0].outbox.is_some());
+
+        // Removing it sends the task to another step without the old note.
+        let result = edit(&mut app, 1, &["reviewer"], None);
+        assert!(result.contains("Steps: removed coder; reordered reviewer (1 → 0)."), "{result}");
+        assert!(result.contains("Task 1 is queued at step 0 (reviewer)."), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!((task.state, task.current), (State::Queued, 0));
+        assert!(task.outbox.is_none());
+        assert_eq!(task.steps[0].report.as_deref(), Some("needs work\nVERDICT: CHANGES"));
+
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+    }
+
+    #[test]
+    fn edit_task_matches_a_plain_step_before_a_model_specific_one() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        create(&mut app, &[("one", &["general@opencode/deepseek-v4.1-flash", "general"], None)]);
+        run_until(&mut app, settled);
+        {
+            let task = &mut app.board.tasks[0];
+            task.state = State::Done;
+            task.steps[0].report = Some("deep".into());
+            task.steps[1].report = Some("claude".into());
+        }
+        let result = edit(&mut app, 1, &["general", "general@opencode/deepseek-v4.1-flash"], None);
+        assert!(
+            result.contains("Steps: reordered general (1 → 0), general@deepseek-v4.1-flash (0 → 1)."),
+            "{result}"
+        );
+        let task = &app.board.tasks[0];
+        assert_eq!(task.steps[0].worker, "general");
+        assert_eq!(task.steps[0].model().unwrap().id, "claude-sonnet-5-6");
+        assert_eq!(task.steps[0].report.as_deref(), Some("claude"));
+        assert_eq!(task.steps[1].worker, "general@deepseek-v4.1-flash");
+        assert_eq!(task.steps[1].model().unwrap().id, "deepseek-v4.1-flash");
+        assert_eq!(task.steps[1].report.as_deref(), Some("deep"));
+
+        // Dropping the model-specific step keeps the plain one, not the reverse.
+        app.board.tasks[0].state = State::Done;
+        let result = edit(&mut app, 1, &["general"], None);
+        assert!(result.contains("Steps: removed general@deepseek-v4.1-flash; kept general."), "{result}");
+        let task = &app.board.tasks[0];
+        assert_eq!(task.steps.len(), 1);
+        assert_eq!(task.steps[0].worker, "general");
+        assert_eq!(task.steps[0].model().unwrap().id, "claude-sonnet-5-6");
+        assert_eq!(task.steps[0].report.as_deref(), Some("claude"));
     }
 
     #[test]
@@ -4564,6 +6046,411 @@ pub mod tests {
         assert!(result.contains("gets the message when its current turn ends"), "{result}");
         assert_eq!(app.board.tasks[0].state, State::Running);
         assert_eq!(app.board.tasks[0].steps[0].inbox, ["Message about this task:\nnote"]);
+    }
+
+    fn gh_calls(app: &mut App, state: &str) -> Arc<Mutex<Vec<(PathBuf, Vec<String>)>>> {
+        let calls: Arc<Mutex<Vec<(PathBuf, Vec<String>)>>> = Default::default();
+        let log = calls.clone();
+        let state = state.to_string();
+        app.board.gh = Arc::new(move |dir, args| {
+            log.lock()
+                .unwrap()
+                .push((dir.to_path_buf(), args.iter().map(|arg| arg.to_string()).collect()));
+            if args.contains(&"view") {
+                Ok(format!("{{\"state\":\"{state}\"}}"))
+            } else {
+                Ok(String::new())
+            }
+        });
+        calls
+    }
+
+    fn pr_pipeline(verdict: &'static str) -> impl Fn(&str, &str) -> Result<String, String> {
+        move |who, message| {
+            Ok(match who {
+                "coder" if message.starts_with("Task:") => gh_pr_create(7),
+                "coder" => "done".to_string(),
+                "reviewer" => verdict.to_string(),
+                _ => "ok".to_string(),
+            })
+        }
+    }
+
+    fn notices_text(app: &App) -> String {
+        app.messages.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn task_models_default_per_role_and_explicit_models_win() {
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        app.board.settings = TaskSettings {
+            default_general: Some("opencode-go/glm-5.4".into()),
+            default_coder: Some("antigravity/gemini-helium".into()),
+            default_reviewer: Some("claude/claude-haiku-5-5".into()),
+            ..TaskSettings::default()
+        };
+        let started = create(
+            &mut app,
+            &[
+                ("all", &["general", "coder", "reviewer"], None),
+                ("explicit", &["coder@claude/claude-opus-5-6", "reviewer"], None),
+            ],
+        );
+        assert!(started.starts_with("Started"), "{started}");
+        let model = |app: &App, task: usize, step: usize| {
+            app.board.tasks[task].steps[step].model().map(|model| (model.provider, model.id))
+        };
+        assert_eq!(model(&app, 0, 0), Some((ProviderId::OpencodeGo, "glm-5.4")));
+        assert_eq!(model(&app, 0, 1), Some((ProviderId::Antigravity, "gemini-helium")));
+        assert_eq!(model(&app, 0, 2), Some((ProviderId::Claude, "claude-haiku-5-5")));
+        // An explicit @model still wins over the configured default.
+        assert_eq!(model(&app, 1, 0), Some((ProviderId::Claude, "claude-opus-5-6")));
+        assert_eq!(model(&app, 1, 1), Some((ProviderId::Claude, "claude-haiku-5-5")));
+
+        // Unset and invalid entries fall back to the provider default.
+        app.board.settings = TaskSettings {
+            default_coder: Some("nope/none".into()),
+            ..TaskSettings::default()
+        };
+        let started = create(&mut app, &[("fallback", &["general", "coder", "reviewer"], None)]);
+        assert!(started.starts_with("Started"), "{started}");
+        let default = catalog::agent_default_model(ProviderId::Claude).unwrap().id;
+        for step in 0..3 {
+            assert_eq!(app.board.tasks[2].steps[step].model().unwrap().id, default);
+        }
+    }
+
+    #[test]
+    fn reviewer_approval_squash_merges_the_pr_when_enabled() {
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.board.settings = TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(7));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].1, ["pr", "merge", "7", "--squash"], "{calls:?}");
+        drop(calls);
+        assert!(notices_text(&app).contains("PR #7 merged with squash"), "{}", notices_text(&app));
+    }
+
+    #[test]
+    fn auto_merge_stays_off_when_disabled_or_changes_are_requested() {
+        // Off by default: no gh call at all.
+        let (mut off_app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        let calls = gh_calls(&mut off_app, "MERGED");
+        create(&mut off_app, &[("one", PIPELINE, None)]);
+        run_until(&mut off_app, settled);
+        assert_eq!(off_app.board.tasks[0].state, State::Done);
+        assert!(calls.lock().unwrap().is_empty());
+
+        // CHANGES never merges, even with the toggle on.
+        let (mut changes_app, _) = app(pr_pipeline("needs work\nVERDICT: CHANGES"));
+        changes_app.board.settings =
+            TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        let calls = gh_calls(&mut changes_app, "OPEN");
+        create(&mut changes_app, &[("one", PIPELINE, None)]);
+        run_until(&mut changes_app, settled);
+        assert_eq!(changes_app.board.tasks[0].state, State::NeedsYou);
+        assert!(calls.lock().unwrap().is_empty(), "{:?}", calls.lock().unwrap());
+    }
+
+    #[test]
+    fn auto_merge_needs_a_reviewer_approval() {
+        let (mut app, _) = app(|who, message| {
+            Ok(match who {
+                "general" if message.starts_with("Task:") => gh_pr_create(7),
+                "general" => "done".to_string(),
+                _ => "ok".to_string(),
+            })
+        });
+        app.board.settings = TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", &["general"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].pr, Some(7));
+        assert!(calls.lock().unwrap().is_empty(), "{:?}", calls.lock().unwrap());
+    }
+
+    #[test]
+    fn already_merged_and_unmergeable_prs_are_reported_without_losing_the_task() {
+        // A merge that fails because the PR is already merged is not an error.
+        let (mut already_app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        already_app.board.settings =
+            TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let log = calls.clone();
+        already_app.board.gh = Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            if args.contains(&"merge") {
+                Err("Pull request #7 is already merged".to_string())
+            } else {
+                Ok("{\"state\":\"MERGED\"}".to_string())
+            }
+        });
+        create(&mut already_app, &[("one", PIPELINE, None)]);
+        run_until(&mut already_app, settled);
+        assert_eq!(already_app.board.tasks[0].state, State::Done);
+        assert_eq!(already_app.board.tasks[0].pr, Some(7));
+        assert!(
+            notices_text(&already_app).contains("PR #7 was already merged"),
+            "{}",
+            notices_text(&already_app)
+        );
+
+        // A PR that cannot be merged keeps the task and says why.
+        let (mut failed_app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        failed_app.board.settings =
+            TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        failed_app.board.gh = Arc::new(|_, args| {
+            if args.contains(&"merge") {
+                Err("Pull request is not mergeable: checks failed".to_string())
+            } else {
+                Ok("{\"state\":\"OPEN\"}".to_string())
+            }
+        });
+        create(&mut failed_app, &[("one", PIPELINE, None)]);
+        run_until(&mut failed_app, settled);
+        assert_eq!(failed_app.board.tasks[0].state, State::Done);
+        let text = notices_text(&failed_app);
+        assert!(text.contains("could not squash-merge PR #7"), "{text}");
+        assert!(text.contains("not mergeable"), "{text}");
+    }
+
+    #[test]
+    fn merged_prs_clean_their_worktree_only_when_enabled() {
+        for (merge, clean, merged_state, should_clean) in [
+            (true, true, "MERGED", true),
+            (true, false, "MERGED", false),
+            (false, true, "MERGED", true),
+            (false, true, "OPEN", false),
+            (false, false, "MERGED", false),
+        ] {
+            let name = format!("clean-{merge}-{clean}-{merged_state}");
+            let dir = crate::workspace::tests::repo(&name);
+            let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+            app.cwd = dir.join("project");
+            app.board.home = dir.join("trees");
+            app.board.settings = TaskSettings {
+                auto_squash_merge: merge,
+                auto_clean_worktree: clean,
+                ..TaskSettings::default()
+            };
+            let calls = gh_calls(&mut app, merged_state);
+            create(&mut app, &[("one", PIPELINE, None)]);
+            run_until(&mut app, settled);
+            assert_eq!(app.board.tasks[0].state, State::Done, "{name}");
+            let space = app.board.tasks[0].workspace.clone().expect("worktree");
+            assert_eq!(space.root.exists(), !should_clean, "{name}: {}", space.root.display());
+            let calls = calls.lock().unwrap();
+            let merged = calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "merge"));
+            assert_eq!(merged, merge, "{name}: {calls:?}");
+            if !merge && clean && merged_state == "MERGED" {
+                assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "view")), "{name}: {calls:?}");
+            }
+            drop(calls);
+            // The branch is always kept, worktree or not.
+            assert!(
+                crate::workspace::create(
+                    &app.cwd,
+                    &dir.join("check-trees"),
+                    "again",
+                    Some(&space.branch)
+                )
+                .is_ok(),
+                "{name}: branch {} was lost",
+                space.branch
+            );
+            if should_clean {
+                let text = notices_text(&app);
+                assert!(text.contains("worktree in") && text.contains("removed"), "{name}: {text}");
+                assert!(text.contains(&format!("Branch {} is kept", space.branch)), "{name}: {text}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn stopping_a_task_with_a_merged_pr_also_cleans_its_worktree() {
+        let dir = crate::workspace::tests::repo("clean-stop");
+        let (mut app, _) = app(|_, _| Ok("ok".into()));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board.settings = TaskSettings { auto_clean_worktree: true, ..TaskSettings::default() };
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", &["coder"], None)]);
+        run_until(&mut app, |app| app.board.tasks[0].workspace.is_some());
+        app.board.tasks[0].pr = Some(9);
+        app.board.stop(1).unwrap();
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Stopped);
+        let space = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(!space.root.exists(), "{}", space.root.display());
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "view")), "{calls:?}");
+        assert!(!calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "merge")), "{calls:?}");
+        drop(calls);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resuming_a_cleaned_task_rebuilds_its_worktree_and_blocks_while_cleaning() {
+        let dir = crate::workspace::tests::repo("clean-resume");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board.set_settings(TaskSettings {
+            auto_squash_merge: true,
+            auto_clean_worktree: true,
+            ..TaskSettings::default()
+        });
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let old = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(!old.root.exists(), "{}", old.root.display());
+        assert!(crate::workspace::branch_exists(&app.cwd, &old.branch));
+
+        // Resuming while the cleanup job is still in flight is refused.
+        let (tx, rx) = channel();
+        app.board.auto_jobs.push(AutoJob::Clean { task: 1, rx });
+        let refused = app.board.message(1, None, "one more thing").unwrap_err();
+        assert!(refused.contains("worktree cleaned up"), "{refused}");
+        drop(tx);
+        app.board.auto_jobs.clear();
+
+        // Once the worktree is gone, the resume rebuilds it on the kept branch.
+        let started = app.board.message(1, None, "one more thing").unwrap();
+        assert!(started.contains("back with"), "{started}");
+        run_until(&mut app, |app| {
+            app.board.tasks[0]
+                .workspace
+                .as_ref()
+                .is_some_and(|space| space.root.exists() && space.root != old.root)
+        });
+        let space = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(space.root.exists(), "{}", space.root.display());
+        assert!(space.branch != old.branch, "{} == {}", space.branch, old.branch);
+        assert!(crate::workspace::branch_exists(&app.cwd, &space.branch));
+        let chat_cwd = app.board.tasks[0].steps[0].chat.as_ref().unwrap().cwd.clone();
+        assert!(chat_cwd.starts_with(&space.root), "{}", chat_cwd.display());
+
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        assert_eq!(app.board.tasks[0].changes.problem, None);
+        assert!(!notices_text(&app).contains("not committed"), "{}", notices_text(&app));
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "merge")), "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_pr_merged_later_is_cleaned_up_by_the_periodic_check() {
+        let dir = crate::workspace::tests::repo("clean-later");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board
+            .set_settings(TaskSettings { auto_clean_worktree: true, ..TaskSettings::default() });
+        app.board.check_interval = Duration::from_millis(1);
+        let merged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let (log, flag) = (calls.clone(), merged.clone());
+        app.board.gh = Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            if args.contains(&"view") {
+                let state = if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    "MERGED"
+                } else {
+                    "OPEN"
+                };
+                Ok(format!("{{\"state\":\"{state}\"}}"))
+            } else {
+                Ok(String::new())
+            }
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, |app| {
+            app.board.tasks[0].state == State::Done
+                && calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|args| args.iter().any(|arg| arg == "view"))
+        });
+        let space = app.board.tasks[0].workspace.clone().unwrap();
+        assert!(space.root.exists());
+        assert!(!calls.lock().unwrap().iter().any(|args| args.iter().any(|arg| arg == "merge")));
+
+        merged.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_until(&mut app, |app| {
+            !app.board.tasks[0].workspace.as_ref().unwrap().root.exists()
+                && app.board.notices.is_empty()
+                && !app.board.jobs_pending()
+        });
+        assert!(!space.root.exists(), "{}", space.root.display());
+        assert!(crate::workspace::branch_exists(&app.cwd, &space.branch));
+        let text = notices_text(&app);
+        assert!(text.contains("worktree in") && text.contains("removed"), "{text}");
+        let views = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "view"))
+            .count();
+        assert!(views >= 2, "expected retries, got {views}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_merge_check_is_reported_only_once() {
+        let dir = crate::workspace::tests::repo("clean-error");
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        app.board
+            .set_settings(TaskSettings { auto_clean_worktree: true, ..TaskSettings::default() });
+        app.board.check_interval = Duration::from_millis(1);
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let log = calls.clone();
+        app.board.gh = Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            if args.contains(&"view") {
+                Err("gh offline".to_string())
+            } else {
+                Ok(String::new())
+            }
+        });
+        create(&mut app, &[("one", PIPELINE, None)]);
+        let mut turns = 0;
+        while turns < 2000 && (app.board.active() > 0 || calls.lock().unwrap().len() < 3) {
+            turn(&mut app);
+            turns += 1;
+        }
+        for _ in 0..50 {
+            turn(&mut app);
+        }
+        let views = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "view"))
+            .count();
+        assert!(views >= 2, "expected retries, got {views}");
+        let text = notices_text(&app);
+        assert_eq!(
+            text.matches("could not check whether PR #7 is merged").count(),
+            1,
+            "{text}"
+        );
+        assert!(app.board.tasks[0].workspace.as_ref().unwrap().root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
