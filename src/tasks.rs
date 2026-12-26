@@ -2228,7 +2228,11 @@ impl Board {
             step.record_failed(provider, model, kind.reason());
             loop {
                 let Some(next) = next_fallback((provider, model), &step.failed) else {
-                    fatal = Some(exhausted_error(kind, &step.failed));
+                    fatal = Some(format!(
+                        "{}. Last error: {}",
+                        exhausted_error(kind, &step.failed),
+                        crate::llm::brief_error(&err)
+                    ));
                     break;
                 };
                 if !ready(next.provider) {
@@ -2247,9 +2251,10 @@ impl Board {
                     chat.send_request();
                 }
                 notice = Some(format!(
-                    "Task {task_id}: {old} unavailable ({}), switched to {}",
+                    "Task {task_id}: {old} unavailable ({}), switched to {}. Error: {}",
                     kind.reason(),
-                    next.id
+                    next.id,
+                    crate::llm::brief_error(&err)
                 ));
                 break;
             }
@@ -3800,6 +3805,26 @@ pub mod tests {
             assert_eq!(notices.len(), 1, "{label}: {notices:#?}");
             assert!(notices[0].contains("switched to deepseek-v4.1-flash"), "{label}: {}", notices[0]);
         }
+    }
+
+    #[test]
+    fn a_switch_notice_quotes_the_error_without_secrets() {
+        let (mut app, _) = model_app(|request| {
+            if request.provider == ProviderId::Claude {
+                Err("401 Unauthorized: invalid api key: sk-ant-api03-SECRET".to_string())
+            } else {
+                Ok("done".to_string())
+            }
+        });
+        create(&mut app, &[("work", &["coder"], None)]);
+        run_until(&mut app, settled);
+        let notices = switch_notices(&app);
+        assert!(
+            notices[0].contains("Error: 401 Unauthorized: invalid api key: [redacted]"),
+            "{}",
+            notices[0]
+        );
+        assert!(!notices[0].contains("SECRET"), "{}", notices[0]);
     }
 
     #[test]

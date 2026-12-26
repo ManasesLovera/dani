@@ -2172,6 +2172,164 @@ fn snippet(text: &str) -> String {
     cleaned.chars().take(800).collect()
 }
 
+/// Longest error quoted in a task notice.
+const BRIEF_ERROR_CHARS: usize = 160;
+
+/// A short, one-line form of a provider error that is safe to show in a notice:
+/// anything that looks like a key, token or address is left out.
+pub fn brief_error(text: &str) -> String {
+    // Headers go first: their value runs to the end of the line.
+    let line = text
+        .lines()
+        .map(redact_header)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .map(redact_userinfo)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let mut brief = redact_words(&redact_values(&line));
+    if brief.chars().count() > BRIEF_ERROR_CHARS {
+        brief = brief.chars().take(BRIEF_ERROR_CHARS - 1).collect();
+        brief.push('…');
+    }
+    brief
+}
+
+const REDACTED: &str = "[redacted]";
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || "-_.+~@".contains(c)
+}
+
+/// The words of `text`, each with the byte offset it starts at.
+fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split(|c| !is_word_char(c))
+        .filter(|word| !word.is_empty())
+        .map(move |word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+}
+
+/// Where the value assigned by the `:` or `=` after a name starts, if any.
+fn assigned_value(after_name: &str) -> Option<usize> {
+    let quoting = |c: char| c.is_whitespace() || "\"'\\".contains(c);
+    let rest = after_name.trim_start_matches(quoting);
+    let rest = rest.strip_prefix([':', '='])?;
+    Some(after_name.len() - rest.len())
+}
+
+/// Drops all that follows an `Authorization` or `Cookie` header name.
+fn redact_header(line: &str) -> String {
+    let start = words(line).find_map(|(at, word)| {
+        let word_lower = word.to_ascii_lowercase();
+        if !(word_lower.ends_with("authorization") || word_lower.ends_with("cookie")) {
+            return None;
+        }
+        let end = at + word.len();
+        assigned_value(&line[end..]).map(|value| end + value)
+    });
+    match start {
+        Some(start) => format!("{} {REDACTED}", &line[..start]),
+        None => line.to_string(),
+    }
+}
+
+/// Drops the `user:password` part of a URL.
+fn redact_userinfo(token: &str) -> String {
+    if let Some((scheme, rest)) = token.split_once("://")
+        && let Some((_, host)) = rest.rsplit_once('@')
+    {
+        return format!("{scheme}://{REDACTED}@{host}");
+    }
+    token.to_string()
+}
+
+/// Drops the whole value of `Bearer` and of anything named like a secret.
+fn redact_values(line: &str) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, word) in words(line) {
+        if at < copied {
+            continue;
+        }
+        let end = at + word.len();
+        let name = word.to_ascii_lowercase();
+        let start = if name == "bearer" {
+            Some(end)
+        } else if ["key", "token", "secret", "password", "passwd"].iter().any(|s| name.ends_with(s)) {
+            assigned_value(&line[end..]).map(|value| end + value)
+        } else {
+            None
+        };
+        let Some(start) = start else {
+            continue;
+        };
+        let mut value = line[start..].trim_start_matches(|c: char| c.is_whitespace() || c == '\\');
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+        if quote.is_some() {
+            value = &value[1..];
+        }
+        let from = line.len() - value.len();
+        // In a URL query the next parameter is not part of the value.
+        let query = line[..at].ends_with(['?', '&']);
+        let ends = |c: char| match quote {
+            Some(quote) => c == quote,
+            None => c.is_whitespace() || (query && c == '&'),
+        };
+        let mut len = value.find(ends).unwrap_or(value.len());
+        // `token: Bearer abc` names the scheme before the secret.
+        if quote.is_none()
+            && ["bearer", "basic", "token"].iter().any(|s| value[..len].eq_ignore_ascii_case(s))
+        {
+            let next = value[len..].trim_start();
+            len = value.len() - next.len() + next.find(ends).unwrap_or(next.len());
+        }
+        if len == 0 {
+            continue;
+        }
+        out.push_str(&line[copied..from]);
+        out.push_str(REDACTED);
+        copied = from + len;
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+/// Drops the words that give themselves away without a name.
+fn redact_words(line: &str) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, word) in words(line).filter(|(_, word)| looks_secret(word)) {
+        out.push_str(&line[copied..at]);
+        out.push_str(REDACTED);
+        copied = at + word.len();
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+fn looks_secret(word: &str) -> bool {
+    let prefixed = ["sk-", "sk_", "ghp_", "gho_", "github_pat_", "AIza", "ya29.", "eyJ", "xox"]
+        .iter()
+        .any(|prefix| word.starts_with(prefix));
+    // Model names are long too, but made of short or unmixed parts.
+    let name_like = word.split(['-', '_', '.']).all(|part| {
+        part.len() <= 8
+            || (part.len() <= 16
+                && (part.chars().all(char::is_alphabetic) || part.chars().all(|c| c.is_ascii_digit())))
+    });
+    let random = !name_like
+        && (word.len() >= 40
+            || (word.len() >= 24
+                && word.chars().any(|c| c.is_ascii_digit())
+                && word.chars().any(|c| c.is_ascii_alphabetic())));
+    // An address is private even though it is no secret.
+    let address = word.find('@').is_some_and(|at| at > 0);
+    prefixed || random || address
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2181,6 +2339,52 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn brief_errors_keep_the_cause_and_hide_secrets() {
+        let cause = "could not start claude: Argument list too long (os error 7)";
+        assert_eq!(brief_error(cause), cause);
+        for (input, secret) in [
+            ("Authorization: Bearer abc.def", "abc.def"),
+            ("header Bearer hunter2", "hunter2"),
+            (r#"{"access_token":"hunter2"}"#, "hunter2"),
+            ("request with OPENROUTER_API_KEY=hunter2 failed", "hunter2"),
+            ("bad key sk-ant-oat01-abc", "sk-ant"),
+            ("got eyJhbGciOiJIUzI1NiJ9.e30.sig", "eyJ"),
+            ("opaque 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c", "9f8a"),
+            ("account someone@example.com is limited", "someone"),
+        ] {
+            let brief = brief_error(input);
+            assert!(brief.contains("[redacted]") && !brief.contains(secret), "{brief}");
+        }
+        for (input, expected) in [
+            ("Authorization: Basic dXNlcjpwYXNz", "Authorization: [redacted]"),
+            ("Authorization: token hunter2", "Authorization: [redacted]"),
+            (
+                "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "aws_secret_access_key=[redacted]",
+            ),
+            ("Bearer abc/def/ghi", "Bearer [redacted]"),
+            ("password=hun!ter2", "password=[redacted]"),
+            ("Cookie: session=hunter2; other=abc", "Cookie: [redacted]"),
+            ("Set-Cookie: a=hunter2\nstatus 401", "Set-Cookie: [redacted] status 401"),
+            (r#"{"password":"hun ter/2","code":7}"#, r#"{"password":"[redacted]","code":7}"#),
+            ("GET /v1?api_key=ab/cd!e&page=2", "GET /v1?api_key=[redacted]&page=2"),
+            ("token: Bearer abc/def failed", "token: [redacted] failed"),
+            ("proxy http://me:p/w!d@host:8080 refused", "proxy http://[redacted]@host:8080 refused"),
+        ] {
+            assert_eq!(brief_error(input), expected);
+        }
+        for model in [
+            "model claude-haiku-4-5-20251001-preview not found",
+            "model deepseek-v4.1-flash-thinking-20261201 not found",
+        ] {
+            assert_eq!(brief_error(model), model);
+        }
+        let long = brief_error(&"claude exited\\nwith a long story ".repeat(50));
+        assert_eq!(long.chars().count(), BRIEF_ERROR_CHARS);
+        assert!(!long.contains('\n'));
+    }
+
     #[test]
     fn realtime_access_is_described_by_status() {
         assert!(super::describe_realtime(Ok(200)).ends_with("available"));
