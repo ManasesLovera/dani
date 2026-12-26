@@ -16,8 +16,8 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use dani::app::App;
 use dani::input::{InputEvent, MouseInput, MouseKind};
 use dani::{
-    auth, catalog, config, display_path, governor, herdr, input, llm, process, rules, runner,
-    scope, secrets, ui, viewer,
+    accounting, auth, catalog, config, display_path, governor, herdr, input, llm, process, rules,
+    runner, scope, secrets, ui, viewer,
 };
 
 #[derive(Debug, Parser)]
@@ -129,6 +129,15 @@ enum CyberAction {
         #[arg(long)]
         project: Option<std::path::PathBuf>,
     },
+    /// Show the local usage and estimated cost summary (never uploaded).
+    Usage {
+        /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+        /// Print the summary and entries as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Set by SIGTERM, SIGINT or SIGHUP so the TUI restores the terminal before
@@ -206,6 +215,7 @@ fn main() -> io::Result<()> {
     config::ensure_credentials_file();
     app.voice_ready = auth::openrouter_key().is_some();
     app.load_agents();
+    app.notice_deterministic_mode();
     app.attach_sessions();
 
     install_panic_hook();
@@ -273,6 +283,18 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
             .map_err(|err| format!("cannot use project folder {}: {err}", dir.display()))
     };
     match action {
+        CyberAction::Usage { project, json } => {
+            let project = resolve_project(project)?;
+            let summary = accounting::summary(&project)?;
+            if json {
+                let entries = accounting::read_entries(&project)?;
+                let value = serde_json::json!({ "summary": summary, "entries": entries });
+                println!("{}", serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?);
+            } else {
+                println!("{}", summary.render());
+            }
+            Ok(())
+        }
         CyberAction::Import { project, template } => {
             let project = resolve_project(project)?;
             // A relative --template path is resolved from the current process

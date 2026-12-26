@@ -404,10 +404,68 @@ auto_clean_worktree = false # remove the worktree once the PR is merged
 [sandbox] # cyber commands run in a container
 runtime = "auto" # auto (Podman, then Docker), podman, docker or host
 image = "localhost/dani-cyber:latest" # see Cyber helpers for the build command
+
+[egress] # privacy filter before content is sent to a model provider
+enabled = true
+raw_opt_in = false # explicit reads of excluded files: true sends raw after a warning
+max_file_bytes = 32768
+max_call_bytes = 131072
+extra_exclude = ["private/", "*.secret"] # extra path prefixes, suffixes or globs
+
+[layers] # independent layer switches, per-hour review cap and model fallback
+pattern_rules = true # advisory security rule notes on edits
+llm_diff_review = true # reviewer steps and LLM diff review payloads
+commit_review = true # commit review and secret feedback on edits/commits
+push_review = true # push review and secret feedback on `git push`
+cyber_reviews = true # reviews of cyber-profile work
+cyber_workers = true # background agent steps with a cyber profile
+deterministic_only = false # force deterministic-only mode
+max_reviews_per_hour = 20 # reviews per rolling hour; <= 0 disables review layers
+fallback_model = "opencode-go/deepseek-v4.1-flash" # or "none" to disable fallback
 ```
 
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
 `light-colorblind`, `dark-ansi` and `light-ansi`, chosen with `/theme`.
+
+## Privacy egress filter
+
+Before source or target content is sent to a model provider (main chat, sub-agents, review passes), `src/egress.rs` filters it. Files that hold secrets by convention are left out of review payloads and grep results: `.env*`, `.npmrc`, `.netrc`, `.pgpass`, `credentials*`, private keys, SSH keys, `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, encrypted/opaque content (age, PGP, Ansible Vault, git-crypt) and binary/non-text files. Generated, vendored and lock files are left out of review payloads too. Template names (`.j2`, `.erb`, `.tmpl`, `.tpl`) are classified by the file they stand for, so `.env.j2` and `env.j2` are excluded.
+
+Excluded files are reported by count and name only (`[egress filter] excluded N file(s) from model egress: ...`), never by content. Content that is sent is redacted with the secret scanner (T19) and capped at `max_file_bytes` per file and `max_call_bytes` per call, with an explicit `[truncated N bytes]` marker. Local engagement files (findings, evidence, audit outputs, usage log) stay raw; only model egress is filtered.
+
+When the operator explicitly requests a file's content with `read_file`, it is never silently dropped: the tool result carries a warning and detected secrets are redacted. Setting `raw_opt_in = true` (or `DANI_EGRESS_RAW_OPT_IN=1`) sends the raw content after a warning instead.
+
+Settings come from `[egress]` in `~/.config/dani/config.toml`, then the environment: `DANI_EGRESS=0|1`, `DANI_EGRESS_RAW_OPT_IN=0|1`, `DANI_EGRESS_MAX_FILE_BYTES`, `DANI_EGRESS_MAX_CALL_BYTES` (invalid or non-positive values are ignored). The trusted engagement directory may hold an `egress.toml` (host-owned; it may loosen defaults). Project-local `.dani/cyber/egress.toml` is untrusted repository content: it can only tighten filters and budgets and add `extra_exclude` patterns, never disable filtering or opt in to raw content.
+
+## Layer switches, review caps and deterministic-only mode
+
+Each review layer has an independent switch in `[layers]` and an environment override:
+
+| Config key | Environment override | What it controls |
+| --- | --- | --- |
+| `pattern_rules` | `DANI_DISABLE_PATTERN_RULES=1` | Advisory security rule notes on files the model edits (T18) |
+| `llm_diff_review` | `DANI_DISABLE_LLM_DIFF_REVIEW=1` | Reviewer steps and LLM diff review payloads |
+| `commit_review` | `DANI_DISABLE_COMMIT_REVIEW=1` | Commit review and secret feedback on edits/commits (T19) |
+| `push_review` | `DANI_DISABLE_PUSH_REVIEW=1` | Push review and secret feedback on `git push` |
+| `cyber_reviews` | `DANI_DISABLE_CYBER_REVIEWS=1` | Reviews of cyber-profile work |
+| `cyber_workers` | `DANI_DISABLE_CYBER_WORKERS=1` | Background agent steps with a cyber profile |
+| `deterministic_only` | `DANI_DETERMINISTIC_ONLY=1` | Force deterministic-only mode |
+| `max_reviews_per_hour` | `DANI_MAX_REVIEWS_PER_HOUR=<n>` | Reviews per rolling hour (default `20`) |
+| `fallback_model` | `DANI_FALLBACK_MODEL=<provider>/<id>` | Fallback model for failed reviewer/worker steps, or `none` |
+
+`DANI_DISABLE_LLM_REVIEWS=1` turns off the diff, commit, push and cyber review layers together. The existing T15 global kill switch (`dani cyber stop` / `<state>/STOP`) stops every layer as well.
+
+Review caps count reviews, not tokens or cost. A non-numeric value is ignored (the default applies); `0` or less disables the review layers. A review past the cap is skipped cleanly without a message and without affecting normal work; the task continues and ends normally. Reviewer and worker failure can optionally retry on the configured `fallback_model` (or the built-in chain when unset), logging the reason; fallback only changes the model of the same step and never widens scope, approvals or permissions.
+
+**Deterministic-only mode** applies when no model credentials are configured, every LLM layer is off, or `deterministic_only` is set. It skips every LLM-dependent layer (diff/commit/push review, cyber reviews and cyber workers) while deterministic pattern rules and T19 secret feedback keep running (unless their own switch says otherwise). The deterministic features keep running without a model or network: offline security rules (`dani cyber scan`, `security_scan`), the secret scanner (`dani cyber secrets`, `secret_scan`), git baseline checks (T17) and reports. The user is told once, clearly, that LLM diff/commit reviews and cyber workers are skipped; deterministic features never fail or silently disappear.
+
+## Usage accounting and cost
+
+`src/accounting.rs` appends a local-only usage log beside the T15 audit log at `.dani/cyber/<engagement-id>/runs/usage.jsonl` (or `.dani/cyber/runs/usage.jsonl`). Each entry records the provider/model, prompt/completion/cached tokens when the provider reports them, tool calls, fallback reasons and an estimated USD cost from the bundled model-price table (`catalog::pricing` for OpenCode Go, bundled prices for Claude and Antigravity, and a generic fallback price for unknown models). The log is owner-only, never truncated, and never uploaded; there is no telemetry. Summarize it with:
+
+```bash
+dani cyber usage [--project <dir>] [--json]
+```
 
 ## Security rules
 

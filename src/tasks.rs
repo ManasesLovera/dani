@@ -256,33 +256,52 @@ impl Step {
     }
 }
 
-/// The first fallback in the chain that is neither the current model nor one
-/// already tried on this step.
+/// The first fallback that is neither the current model nor one already tried
+/// on this step. A configured fallback model is tried first; fallback never
+/// changes scope, approvals, permissions or the working directory.
 fn next_fallback(
     current: (ProviderId, &'static str),
     failed: &[FailedModel],
+    choice: crate::layers::FallbackChoice,
 ) -> Option<&'static ModelInfo> {
-    FALLBACK_MODELS.iter().find_map(|(provider, id)| {
-        if *provider == ProviderId::Claude {
-            return None;
-        }
-        let model = catalog::find_model(*provider, id)?;
-        if model.id == current.1 || failed.iter().any(|failed| failed.model == model.id) {
-            return None;
-        }
-        Some(model)
-    })
+    let usable = |model: &'static ModelInfo| {
+        model.provider != ProviderId::Claude
+            && model.id != current.1
+            && !failed.iter().any(|failed| failed.model == model.id)
+    };
+    match choice {
+        crate::layers::FallbackChoice::Disabled => None,
+        crate::layers::FallbackChoice::Model(model) => usable(model).then_some(model),
+        crate::layers::FallbackChoice::BuiltIn => FALLBACK_MODELS.iter().find_map(|(provider, id)| {
+            if *provider == ProviderId::Claude {
+                return None;
+            }
+            catalog::find_model(*provider, id).filter(|model| usable(model))
+        }),
+    }
 }
 
 /// Whether any fallback model is usable, for a task whose primary provider has
 /// no credentials at creation time.
-fn fallback_available(model: &ModelInfo, ready: fn(ProviderId) -> bool) -> bool {
-    FALLBACK_MODELS.iter().any(|(provider, id)| {
-        *provider != ProviderId::Claude
-            && *id != model.id
-            && ready(*provider)
-            && catalog::find_model(*provider, id).is_some()
-    })
+fn fallback_available(
+    model: &ModelInfo,
+    ready: fn(ProviderId) -> bool,
+    choice: crate::layers::FallbackChoice,
+) -> bool {
+    match choice {
+        crate::layers::FallbackChoice::Disabled => false,
+        crate::layers::FallbackChoice::Model(fallback) => {
+            fallback.provider != ProviderId::Claude
+                && fallback.id != model.id
+                && ready(fallback.provider)
+        }
+        crate::layers::FallbackChoice::BuiltIn => FALLBACK_MODELS.iter().any(|(provider, id)| {
+            *provider != ProviderId::Claude
+                && *id != model.id
+                && ready(*provider)
+                && catalog::find_model(*provider, id).is_some()
+        }),
+    }
 }
 
 fn exhausted_error(kind: crate::llm::ErrorKind, failed: &[FailedModel]) -> String {
@@ -390,9 +409,10 @@ impl Task {
         if self.step().def.review {
             if let Some(space) = &self.workspace {
                 let diff = if self.changes.diff.trim().is_empty() {
-                    "(no changes)"
+                    "(no changes)".to_string()
                 } else {
-                    self.changes.diff.trim_end()
+                    let settings = crate::egress::Settings::load(&space.cwd);
+                    crate::egress::filter_diff(&space.cwd, self.changes.diff.trim_end(), &settings)
                 };
                 text.push_str(&format!(
                     "\n\nChanges on branch {} since {}:\n{diff}",
@@ -411,6 +431,7 @@ impl Task {
         &mut self,
         main: &Conversation,
         ready: fn(ProviderId) -> bool,
+        fallback: crate::layers::FallbackChoice,
     ) -> Result<Vec<String>, String> {
         let text = match self.outbox.take() {
             Some(text) if self.step().chat.is_some() => text,
@@ -453,7 +474,7 @@ impl Task {
             }
             let reason = crate::llm::ErrorKind::Credentials.reason();
             step.record_failed(provider, model, reason);
-            let Some(next) = next_fallback((provider, model), &step.failed) else {
+            let Some(next) = next_fallback((provider, model), &step.failed, fallback) else {
                 return Err(exhausted_error(crate::llm::ErrorKind::Credentials, &step.failed));
             };
             if !ready(next.provider) {
@@ -465,6 +486,13 @@ impl Task {
                     "Task {task_id}: {old} unavailable ({reason}), switched to {}",
                     next.id
                 ));
+                let entry = crate::accounting::UsageEntry::fallback(
+                    next.provider,
+                    next.id,
+                    old,
+                    reason,
+                );
+                let _ = crate::accounting::append(&main.cwd, &entry);
             }
         }
         step.retry_at = None;
@@ -805,6 +833,10 @@ pub struct Board {
     /// How often ended tasks are rechecked for a merged PR.
     pub check_interval: Duration,
     auto_jobs: Vec<AutoJob>,
+    /// Layer switches, review caps and fallback choice (T20).
+    pub layers: crate::layers::Layers,
+    /// Rolling-hour review counts for this board session.
+    pub review_caps: crate::layers::ReviewCaps,
 }
 
 impl Board {
@@ -826,6 +858,8 @@ impl Board {
             last_auto_check: None,
             check_interval: AUTO_CHECK_INTERVAL,
             auto_jobs: Vec::new(),
+            layers: crate::layers::Layers::from_config_env(&crate::config::load()),
+            review_caps: crate::layers::ReviewCaps::new(),
         }
     }
 
@@ -1021,7 +1055,7 @@ impl Board {
     fn check_ready(&self, model: Option<&'static ModelInfo>) -> Result<(), String> {
         if let Some(model) = model
             && !(self.ready)(model.provider)
-            && !fallback_available(model, self.ready)
+            && !fallback_available(model, self.ready, self.layers.fallback)
         {
             return Err(format!(
                 "{} needs {}, and the user is not signed in to it",
@@ -2062,12 +2096,75 @@ impl Board {
     }
 
     fn begin_task(&mut self, index: usize, main: &Conversation) {
+        if self.skip_layered_step(index) {
+            return;
+        }
         let ready = self.ready;
-        let started = self.tasks[index].begin(main, ready);
+        let fallback = self.layers.fallback;
+        let started = self.tasks[index].begin(main, ready, fallback);
         match started {
             Ok(notices) => self.notices.extend(notices),
             Err(err) => self.finish(index, State::Failed, err),
         }
+    }
+
+    /// Skips a review or cyber-worker step cleanly when its layer switch is
+    /// off or the per-hour review cap is reached. Normal work continues; a
+    /// task never fails because a review layer is disabled or capped.
+    fn skip_layered_step(&mut self, index: usize) -> bool {
+        let layer = {
+            let task = &self.tasks[index];
+            let step = &task.steps[task.current];
+            let cyber = step
+                .def
+                .profile
+                .as_deref()
+                .is_some_and(|profile| profile == "cyber" || profile.starts_with("cyber-"));
+            if step.def.review {
+                if cyber {
+                    crate::layers::LAYER_CYBER_REVIEWS
+                } else {
+                    crate::layers::LAYER_DIFF_REVIEW
+                }
+            } else if cyber {
+                crate::layers::LAYER_CYBER_WORKERS
+            } else {
+                return false;
+            }
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        if !self.layers.layer_enabled(layer) {
+            return self.skip_step(index, layer);
+        }
+        match layer {
+            crate::layers::LAYER_DIFF_REVIEW
+            | crate::layers::LAYER_CYBER_REVIEWS => {
+                if !self.layers.allow_review(&mut self.review_caps, layer, now) {
+                    return self.skip_step(index, layer);
+                }
+                false
+            }
+            crate::layers::LAYER_CYBER_WORKERS => false,
+            _ => false,
+        }
+    }
+
+    /// Moves a task past a step that must not run. The last step ends the
+    /// task cleanly as Done.
+    fn skip_step(&mut self, index: usize, layer: &str) -> bool {
+        let task = &mut self.tasks[index];
+        if task.current + 1 < task.steps.len() {
+            task.current += 1;
+            task.asked_verdict = false;
+            task.state = State::Queued;
+            task.phase = Phase::Idle;
+        } else {
+            let note = format!("{layer} is disabled or past its hourly review cap");
+            self.finish(index, State::Done, note);
+        }
+        true
     }
 
     fn poll_task(&mut self, index: usize, main: &Conversation) {
@@ -2135,7 +2232,7 @@ impl Board {
                     return self.stop_governed(index, reason);
                 }
                 if let Some((err, kind)) = failed {
-                    return self.handle_failure(index, kind, err);
+                    return self.handle_failure(index, kind, err, main);
                 }
                 let Some(chat) = step.chat.as_mut() else { return };
                 if chat.awaiting() {
@@ -2193,7 +2290,13 @@ impl Board {
 
     /// Retries or switches a task step whose model failed, or ends the task
     /// with every model that was tried.
-    fn handle_failure(&mut self, index: usize, kind: crate::llm::ErrorKind, err: String) {
+    fn handle_failure(
+        &mut self,
+        index: usize,
+        kind: crate::llm::ErrorKind,
+        err: String,
+        main: &Conversation,
+    ) {
         let stopped = self.tasks[index]
             .steps
             .get(self.tasks[index].current)
@@ -2227,7 +2330,7 @@ impl Board {
             }
             step.record_failed(provider, model, kind.reason());
             loop {
-                let Some(next) = next_fallback((provider, model), &step.failed) else {
+                let Some(next) = next_fallback((provider, model), &step.failed, self.layers.fallback) else {
                     fatal = Some(format!(
                         "{}. Last error: {}",
                         exhausted_error(kind, &step.failed),
@@ -2256,6 +2359,13 @@ impl Board {
                     next.id,
                     crate::llm::brief_error(&err)
                 ));
+                let entry = crate::accounting::UsageEntry::fallback(
+                    next.provider,
+                    next.id,
+                    old,
+                    kind.reason(),
+                );
+                let _ = crate::accounting::append(&main.cwd, &entry);
                 break;
             }
         }
@@ -6823,6 +6933,158 @@ pub mod tests {
         crate::governor::clear_engagement_stop(&state, &project).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn configured_fallback_model_and_disabled_fallback_are_honored() {
+        let current = (ProviderId::OpencodeGo, "deepseek-v4.1-flash");
+        let helium = catalog::find_model(ProviderId::Antigravity, "gemini-helium").unwrap();
+        let glm = catalog::find_model(ProviderId::OpencodeGo, "glm-5.3").unwrap();
+
+        // A configured fallback is tried first, replacing the built-in chain.
+        let fallback = crate::layers::FallbackChoice::Model(helium);
+        assert_eq!(next_fallback(current, &[], fallback), Some(helium));
+        // It is never reused once it already failed on this step.
+        let tried = vec![FailedModel {
+            provider: ProviderId::Antigravity,
+            model: "gemini-helium",
+            reason: "out of credits".into(),
+        }];
+        assert_eq!(next_fallback(current, &tried, fallback), None);
+        // Fallback can be disabled entirely.
+        assert_eq!(next_fallback(current, &[], crate::layers::FallbackChoice::Disabled), None);
+        // A configured fallback equal to the current model is skipped.
+        assert_eq!(next_fallback((ProviderId::OpencodeGo, glm.id), &[], crate::layers::FallbackChoice::Model(glm)), None);
+        assert!(fallback_available(helium, |_| true, crate::layers::FallbackChoice::Disabled) == false);
+    }
+
+    #[test]
+    fn fallback_switch_logs_the_reason_and_keeps_the_same_task_workflow() {
+        let root = std::env::temp_dir().join(format!("dani-tasks-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut app, requests) = model_app(|request| {
+            if request.model == "gemini-helium" {
+                Ok("ok on helium".to_string())
+            } else {
+                Err("insufficient balance".to_string())
+            }
+        });
+        app.cwd = root.clone();
+        app.chat.cwd = root.clone();
+        app.board.layers.fallback = crate::layers::FallbackChoice::Model(
+            catalog::find_model(ProviderId::Antigravity, "gemini-helium").unwrap(),
+        );
+        app.board.layers.max_reviews_per_hour = 20;
+        create(&mut app, &[("work", &["coder"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let models: Vec<String> =
+            requests.lock().unwrap().iter().map(|(_, model, _)| model.clone()).collect();
+        // The configured fallback is used directly, skipping the built-in chain.
+        assert_eq!(models, ["claude-sonnet-5-6", "gemini-helium"]);
+        let entries = crate::accounting::read_entries(&root).unwrap();
+        let logged = entries.iter().find(|entry| entry.kind == "fallback").expect("fallback entry");
+        assert_eq!(logged.model, "gemini-helium");
+        assert!(logged.note.as_deref().unwrap_or_default().contains("out of credits"), "{logged:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_review_layer_skips_the_reviewer_without_failing_the_task() {
+        let (mut app, asked) = app(|_, _| Ok("ok".into()));
+        app.board.layers.llm_diff_review = false;
+        create(&mut app, &[("work", &["coder", "reviewer"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        let asked = asked.lock().unwrap();
+        assert!(asked.iter().any(|(who, _)| who == "coder"), "{asked:?}");
+        assert!(!asked.iter().any(|(who, _)| who == "reviewer"), "{asked:?}");
+    }
+
+    #[test]
+    fn review_cap_past_the_hourly_limit_skips_reviews_and_normal_work_continues() {
+        let (mut app, asked) = app(|who, _| {
+            Ok(if who == "reviewer" { "VERDICT: APPROVE" } else { "ok" }.into())
+        });
+        app.board.layers.max_reviews_per_hour = 1;
+        create(
+            &mut app,
+            &[("one", &["coder", "reviewer"], None), ("two", &["coder", "reviewer"], None)],
+        );
+        run_until(&mut app, settled);
+        for task in &app.board.tasks {
+            assert_eq!(task.state, State::Done, "{:?}", task.note);
+        }
+        let asked = asked.lock().unwrap();
+        let reviewers = asked.iter().filter(|(who, _)| who == "reviewer").count();
+        let coders = asked.iter().filter(|(who, _)| who == "coder").count();
+        assert_eq!(reviewers, 1, "{asked:?}");
+        assert_eq!(coders, 2, "{asked:?}");
+    }
+
+    #[test]
+    fn deterministic_only_skips_reviewer_and_cyber_worker_steps() {
+        let root = std::env::temp_dir().join(format!("dani-tasks-detonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (mut app, asked) = app(|who, _| {
+            Ok(if who == "reviewer" { "VERDICT: APPROVE" } else { "ok" }.into())
+        });
+        app.cwd = project.clone();
+        app.chat.cwd = project.clone();
+        app.board.home = root.join("trees");
+        app.board.layers.deterministic_only = true;
+        create(
+            &mut app,
+            &[("review", &["coder", "reviewer"], None), ("scan", &["cyber"], None)],
+        );
+        run_until(&mut app, settled);
+        for task in &app.board.tasks {
+            assert_eq!(task.state, State::Done, "{:?}", task.note);
+        }
+        let asked = asked.lock().unwrap();
+        assert!(asked.iter().any(|(who, _)| who == "coder"), "{asked:?}");
+        assert!(!asked.iter().any(|(who, _)| who == "reviewer"), "{asked:?}");
+        assert!(!asked.iter().any(|(who, _)| who == "cyber"), "{asked:?}");
+        // Deterministic T19 feedback stays enabled in deterministic-only mode.
+        assert!(app.board.layers.secret_feedback_enabled(false));
+        assert!(app.board.layers.secret_feedback_enabled(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_cyber_worker_layer_skips_cyber_steps_but_runs_deterministic_tools() {
+        let root = std::env::temp_dir().join(format!("dani-tasks-cyber-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (mut app, asked) = app(|_, _| Ok("ok".into()));
+        app.cwd = project.clone();
+        app.chat.cwd = project.clone();
+        app.board.home = root.join("trees");
+        app.board.layers.cyber_workers = false;
+        create(&mut app, &[("work", &["cyber"], None)]);
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+        // No cyber worker ran; only the main chat saw the finished-task notice.
+        let asked = asked.lock().unwrap();
+        assert!(
+            !asked.iter().any(|(who, _)| who != "dani"),
+            "{asked:?}"
+        );
+        drop(asked);
+        // Deterministic features keep working with LLM cyber workers off.
+        let (tx, rx) = channel();
+        let project_copy = project.clone();
+        thread::spawn(move || {
+            let call = ToolCall::SecurityScan { path: None, min_severity: None };
+            let _ = tx.send(crate::tools::execute(&call, &project_copy, &std::sync::atomic::AtomicBool::new(false)));
+        });
+        assert!(!rx.recv().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn agent_profile_sandbox_permission_and_tools_reach_task_step_conversation() {
         let dir = std::env::temp_dir().join(format!("dani-tasks-profile-{}", std::process::id()));
@@ -6878,5 +7140,4 @@ pub mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }
