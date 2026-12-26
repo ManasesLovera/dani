@@ -573,24 +573,36 @@ fn language(path: &str) -> &'static str {
         ".htaccess" | "httpd.conf" | "apache2.conf" => return "apache",
         _ => {}
     }
-    // Extensionless or `.conf` files whose name does not say what they are:
-    // ~/.ssh/config, sshd_config.d/*.conf, nginx/sites-enabled/default, ...
-    let segments: Vec<&str> = lower.split('/').collect();
-    let has_segment = |wanted: &str| segments.contains(&wanted);
-    if has_segment("sshd_config.d") || has_segment("ssh_config.d")
-        || has_segment(".ssh") && name == "config"
-        || name.starts_with("ssh_config") && name.as_bytes().get(10).is_none_or(|next| *next == b'.' || *next == b'_')
-        || name.starts_with("sshd_config")
-    {
-        return "ssh";
-    }
-    if has_segment("nginx") || name.starts_with("nginx") {
-        return "nginx";
-    }
-    if has_segment("apache") || has_segment("apache2") || has_segment("httpd") || name.starts_with("httpd") {
-        return "apache";
-    }
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    // Files with a real language extension keep it, even under an `nginx`
+    // or `apache` folder: nginx/sites-enabled/default is config, but
+    // src/nginx/helper.py is Python and .github/workflows/nginx.yml is YAML.
+    const OTHER_LANGUAGES: [&str; 31] = [
+        "rs", "js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte", "py", "pyw", "pyi", "go",
+        "java", "kt", "php", "phtml", "cs", "rb", "erb", "sh", "bash", "zsh", "yml", "yaml",
+        "json", "toml", "tf", "hcl", "tfvars", "config",
+    ];
+    let code_extension = matches!(extension, "html" | "htm" | "xml")
+        || OTHER_LANGUAGES.contains(&extension);
+    if !code_extension {
+        // Extensionless or `.conf` files whose name does not say what they
+        // are: ~/.ssh/config, sshd_config.d/*.conf, nginx/sites-enabled/default.
+        let segments: Vec<&str> = lower.split('/').collect();
+        let has_segment = |wanted: &str| segments.contains(&wanted);
+        if has_segment(".ssh") && name == "config"
+            || name.starts_with("ssh_config") && name.as_bytes().get(10).is_none_or(|next| *next == b'.' || *next == b'_')
+            || name.starts_with("sshd_config")
+            || has_segment("sshd_config.d") || has_segment("ssh_config.d")
+        {
+            return "ssh";
+        }
+        if has_segment("nginx") || name.starts_with("nginx") {
+            return "nginx";
+        }
+        if has_segment("apache") || has_segment("apache2") || has_segment("httpd") || name.starts_with("httpd") {
+            return "apache";
+        }
+    }
     match extension {
         "rs" => "rust",
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "vue" | "svelte" => "js",
@@ -1208,6 +1220,22 @@ jobs:
         }
         fires("apache.hardening", "apache2/sites-enabled/000-default", "ServerSignature On");
         quiet("app/config", "PermitRootLogin yes\nautoindex on;");
+    }
+
+    #[test]
+    fn server_paths_do_not_override_code_or_workflow_languages() {
+        for (path, rule, line) in [
+            ("src/nginx/helper.py", "py.os-system", "os.system(cmd)"),
+            ("apache/tool.py", "py.os-system", "os.system(cmd)"),
+            ("nginx_parser.py", "py.os-system", "os.system(cmd)"),
+            ("tools/nginx/app.js", "js.eval", "eval(x)"),
+            (".github/workflows/nginx.yml", "gha.unpinned-action", "      - uses: actions/checkout@v6"),
+            (".github/workflows/nginx.yml", "gha.write-all", "permissions: write-all"),
+            (".github/workflows/nginx/ci.yml", "gha.write-all", "permissions: write-all"),
+            (".ssh/ssh_config.py", "py.os-system", "os.system(cmd)"),
+        ] {
+            fires(rule, path, line);
+        }
     }
 
     #[test]
