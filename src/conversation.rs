@@ -23,7 +23,7 @@ use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 26] = [
+const TOOL_DOCS: [(&str, &str); 27] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -44,7 +44,8 @@ const TOOL_DOCS: [(&str, &str); 26] = [
     ("list_tasks", "{} show every task, its status, its agents in order and which one it is at"),
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
     ("delete_task", "{\"tasks\": [number]} delete tasks that have ended from the task list, all in one call; only when the user asks for tasks to be deleted; stop a queued or running task first; branches, commits and uncommitted changes are kept, clean worktrees are removed"),
-    ("finding_save", "{\"title\": string, \"vuln_class\": string, \"target\": string, \"description\": string, \"id\": string?, \"endpoint\": string?, \"parameter\": string?, \"severity\": string?, \"status\": string?, \"evidence\": string?, \"poc\": string?} save a finding to the engagement findings ledger (cyber only); omit id to create the next F-NNN, pass id to update it in place"),
+    ("finding_save", "{\"title\": string, \"vuln_class\": string, \"target\": string, \"description\": string, \"id\": string?, \"endpoint\": string?, \"parameter\": string?, \"severity\": string?, \"status\": string?, \"evidence\": string?, \"poc\": string?, \"expected_result\": string?, \"control\": string?, \"control_description\": string?, \"control_expected\": string?, \"cvss_vector\": string?, \"cvss_score\": number?, \"confidence\": string?, \"impact\": string?, \"assumptions\": string?, \"counterevidence\": string?, \"reproduction_steps\": string?, \"fix\": string?, \"references\": string?} save a finding to the engagement findings ledger (cyber only); omit id to create the next F-NNN, pass id to update it in place; evidence lists files under evidence/ one per line, poc and control are shell scripts under pocs/, and only validate_finding sets validated"),
+    ("validate_finding", "{\"id\": string} replay a finding's PoC and negative control in fresh read-only sandboxes through the scope gate (cyber only); needs evidence, poc, expected_result, control, control_description and control_expected, and an approval allow rule for every script command"),
     ("finding_list", "{\"status\": string?, \"vuln_class\": string?, \"target\": string?, \"limit\": number?} list saved findings from the engagement ledger (cyber only)"),
     ("coverage_mark", "{\"target\": string, \"vuln_class\": string, \"endpoint\": string?, \"parameter\": string?, \"status\": string?, \"note\": string?} mark a coverage ledger cell keyed by (target, endpoint, parameter, vuln_class) (cyber only); the same normalized key updates the existing entry"),
     ("coverage_list", "{\"target\": string?, \"endpoint\": string?, \"parameter\": string?, \"vuln_class\": string?, \"status\": string?, \"limit\": number?} list coverage ledger entries (cyber only)"),
@@ -1231,6 +1232,12 @@ impl Conversation {
                 return;
             }
         }
+        if let ToolCall::ValidateFinding { id } = &call
+            && self.is_cyber_profile()
+        {
+            let id = id.clone();
+            return self.run_validation(call, id, approved_by_user);
+        }
         if let ToolCall::Bash { .. } = &call
             && self.is_cyber_profile()
         {
@@ -1425,6 +1432,48 @@ impl Conversation {
             }
             result
         });
+    }
+
+    /// Starts `validate_finding`. It only ever runs in a sandbox: host mode
+    /// is not offered.
+    fn run_validation(&mut self, call: ToolCall, id: String, approved_by_user: bool) {
+        let prepared = sandbox::Settings::from_config(&crate::config::load())
+            .map_err(|err| format!("Sandbox configuration error: {err}"))
+            .and_then(|settings| {
+                let guard =
+                    self.cyber_guard().map_err(|err| format!("Engagement scope error: {err}"))?;
+                let rules =
+                    self.cyber_rules().map_err(|err| format!("Approval policy error: {err}"))?;
+                match settings.decide(self.resolve_sandbox(&settings), self.sandbox_consent) {
+                    sandbox::Decision::Sandbox(runtime) => {
+                        Ok((sandbox::Sandbox::new(runtime, settings.image), guard, rules))
+                    }
+                    _ => Err(settings.guidance()),
+                }
+            });
+        match prepared {
+            Ok((sandbox, guard, rules)) => {
+                match self.admit_cyber_tool(&call, approved_by_user) {
+                    Ok(admission) => self.running_ticket = admission,
+                    Err(reason) => {
+                        self.push_tool_result(format!("Error: {reason}"));
+                        self.stop_cyber_loop(&reason);
+                        return;
+                    }
+                }
+                let cwd = self.cwd.clone();
+                let state_root = self.cyber_state_root.clone();
+                self.run_job(call, move |cancel| {
+                    crate::validate::run(&cwd, &id, &guard, &rules, &sandbox, &state_root, cancel)
+                });
+            }
+            Err(err) => {
+                let source = self.audit_approval_source(&call, approved_by_user);
+                self.audit_cyber_refusal(&call, "refused", source, &err, false);
+                self.push_tool_result(err);
+                self.advance_tools();
+            }
+        }
     }
 
     /// True when this chat's agent has a cyber profile (`cyber` or `cyber-*`).
@@ -2873,6 +2922,75 @@ mod tests {
     }
 
     #[test]
+    fn validate_finding_replays_in_read_only_offline_sandboxes() {
+        let root = crate::sandbox::test_support::temp_dir("conv-validate");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let log = root.join("log");
+        // A fake runtime that runs the script on the host, in the project.
+        let runtime = format!(
+            "#!/bin/sh\nprintf '%s ' \"$@\" >> '{}'\n[ \"$1\" = run ] || exit 0\n\
+             for last; do :; done\ncd '{}' && exec /bin/sh -c \"$last\"\n",
+            log.display(),
+            project.display()
+        );
+        crate::sandbox::test_support::put_script(&root.join("bin"), "podman", &runtime);
+        crate::sandbox::test_support::put_script(
+            &project,
+            "target.sh",
+            "#!/bin/sh\n[ \"$1\" = attack ] && echo LEAKED || echo clean\n",
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        import_root_scope(&project, "mode = \"source\"\n[approval]\nallow = [\"./target.sh\"]\n");
+
+        let store = crate::engagement::Store::open(&project).unwrap();
+        std::fs::write(store.dir().join("evidence/out.txt"), "LEAKED").unwrap();
+        std::fs::write(store.dir().join("pocs/poc.sh"), "./target.sh attack\n").unwrap();
+        std::fs::write(store.dir().join("pocs/control.sh"), "./target.sh baseline\n").unwrap();
+
+        let mut chat = cyber_chat(&project, Some(root.join("bin").as_os_str()), "cyber");
+        let run = |chat: &mut Conversation, call: ToolCall| {
+            chat.run_tool(call);
+            wait_tool(chat);
+            last_tool(chat)
+        };
+        let args = serde_json::json!({
+                "title": "leak", "vuln_class": "info", "target": "target.sh",
+                "description": "d", "evidence": ["evidence/out.txt"], "poc": "pocs/poc.sh",
+                "expected_result": "LEAKED", "control": "pocs/control.sh",
+                "control_description": "baseline", "control_expected": "clean",
+                "cvss_score": 5.3});
+        let save = crate::tools::Block::native("finding_save", &args.to_string(), false);
+        let save = save.call.unwrap();
+        assert!(run(&mut chat, save).contains("Saved finding F-001"));
+
+        let result = run(&mut chat, ToolCall::ValidateFinding { id: "F-001".into() });
+        assert!(result.contains("passed; status validated"), "{result}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.matches("run --rm").count(), 2, "{calls}");
+        assert!(calls.contains("--network=none"), "{calls}");
+        assert!(calls.contains("target=/workspace,readonly"), "{calls}");
+        assert!(calls.contains("target=/engagement,readonly"), "{calls}");
+        let audit = std::fs::read_to_string(chat.governor().unwrap().audit_path()).unwrap();
+        assert!(audit.contains("validate_finding"), "{audit}");
+
+        // A control that fires is a validator failure for the governor, and
+        // its kill switch stops further replays.
+        std::fs::write(store.dir().join("pocs/control.sh"), "./target.sh attack # again\n").unwrap();
+        let result = run(&mut chat, ToolCall::ValidateFinding { id: "F-001".into() });
+        assert!(result.contains("failed; status confirmed"), "{result}");
+        let audit = std::fs::read_to_string(chat.governor().unwrap().audit_path()).unwrap();
+        assert!(audit.contains("validator_failed"), "{audit}");
+        chat.governor().unwrap().request_stop("test stop");
+        let result = run(&mut chat, ToolCall::ValidateFinding { id: "F-001".into() });
+        assert!(result.contains("engagement stopped"), "{result}");
+
+        chat.sandbox_path = Some(root.join("nothing").into_os_string());
+        let result = run(&mut chat, ToolCall::ValidateFinding { id: "F-001".into() });
+        assert!(!result.contains("passed"), "{result}");
+    }
+
+    #[test]
     fn cyber_bash_uses_the_egress_gate_for_targeted_engagements() {
         let root = crate::sandbox::test_support::temp_dir("conv-egress");
         let project = root.join("project");
@@ -4035,6 +4153,7 @@ exit 0
                     description: "Union-based injection.".into(),
                     evidence: None,
                     poc: None,
+                    details: Default::default(),
                 },
             )
             .unwrap();

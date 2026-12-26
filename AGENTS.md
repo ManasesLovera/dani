@@ -53,6 +53,8 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/baseline.rs` | read-only git snapshots, diffs, commit ranges, reviewed-SHA ledger and file classification |
 | `src/sandbox.rs` | container runtime detection (Podman then Docker) and sandboxed commands for cyber profiles |
 | `src/scope.rs` | engagement scope parsing (`engagement.toml`) and host, CIDR, port, path and method matching |
+| `src/finding.rs` | evidence-bound finding schema and `evidence/`/`pocs/` file checks |
+| `src/validate.rs` | `validate_finding`: sandboxed PoC and negative-control replay |
 | `src/rules.rs` | deterministic security rules (`assets/cyber/rules/`), project additions in `.dani/cyber/rules.toml`, `security_scan` tool |
 | `src/netguard.rs` | network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
 | `src/skills.rs` | cyber skill library: embedded `assets/cyber/skills/**` playbooks, `load_skill`, prompt hints and user/project overrides |

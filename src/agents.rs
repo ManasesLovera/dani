@@ -17,13 +17,13 @@ const READ_ONLY: [&str; 8] = [
 /// inventory (T9) and persistent engagement state tools (T5). Runtime gating
 /// in `conversation.rs` refuses the engagement tools to every non-cyber chat
 /// or agent.
-const CYBER_TOOLS: [&str; 18] = [
+const CYBER_TOOLS: [&str; 19] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
     "ask_user", "load_skill", "check_tools", "security_scan", "finding_save", "finding_list",
-    "coverage_mark", "coverage_list", "engagement_note", "budget_status",
+    "coverage_mark", "coverage_list", "engagement_note", "budget_status", "validate_finding",
 ];
 /// Every tool name a custom agent may list in its `tools:` header.
-const KNOWN_TOOLS: [&str; 18] = CYBER_TOOLS;
+const KNOWN_TOOLS: [&str; 19] = CYBER_TOOLS;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 const CODER: &str = "\
