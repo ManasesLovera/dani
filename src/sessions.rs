@@ -406,6 +406,7 @@ pub mod tests {
                 retries: 0,
                 chat: None,
                 report: None,
+                review: None,
                 inbox: Vec::new(),
             }],
             current: 0,

@@ -192,6 +192,8 @@ struct Progress {
     touched: bool,
     /// A commit or push ran since the last review.
     shipped: bool,
+    /// The layer of a failed or capped review, to run again.
+    retry: Option<&'static str>,
 }
 
 /// The guardrail state of one chat.
@@ -224,6 +226,11 @@ impl Default for Session {
 }
 
 impl Session {
+    /// Continues from `other`'s baseline and pending retry.
+    pub fn share_progress(&mut self, other: &Session) {
+        self.progress = other.progress.clone();
+    }
+
     /// Forgets the baseline and drops a running review.
     pub fn clear(&mut self) {
         self.cancel();
@@ -275,14 +282,20 @@ pub fn git_operations(command: &str) -> (bool, bool) {
     (commit, push)
 }
 
-/// Where the branch left the default one. Without one to compare with, only
-/// uncommitted work counts, never the whole history.
+/// Where the branch left the default one, whatever its upstream holds. With
+/// no default branch to compare with, only uncommitted work counts.
 fn branch_base(repo: &Repo) -> Result<String, String> {
     let Some(head) = repo.head() else {
         return Ok(repo.empty_tree().to_string());
     };
-    let base = repo.sweep(None, "HEAD")?.base;
-    Ok(if base == repo.empty_tree() { head } else { base })
+    for name in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+        if repo.commit(name).is_ok()
+            && let Some(base) = repo.merge_base(name, &head)?
+        {
+            return Ok(base);
+        }
+    }
+    Ok(head)
 }
 
 /// Layer 1: notes on a file that was just written. Built-in rules and the
@@ -312,10 +325,9 @@ fn edit_notes(cwd: &Path, path: &str, policy: &Policy) -> Option<String> {
     ))
 }
 
-/// Layer 3: where secrets are in `targets`, without their values.
-fn secret_warning(cwd: &Path, policy: &Policy, targets: &[Target]) -> Option<String> {
+/// Layer 3: adds where secrets are in `targets`, without their values.
+fn secret_lines(cwd: &Path, policy: &Policy, targets: &[Target], lines: &mut BTreeSet<String>) {
     let scanner = secrets::Scanner::for_project(cwd);
-    let mut lines = BTreeSet::new();
     for target in targets {
         let Ok(report) = scanner.scan(cwd, target, &AtomicBool::new(false)) else {
             continue;
@@ -326,6 +338,9 @@ fn secret_warning(cwd: &Path, policy: &Policy, targets: &[Target]) -> Option<Str
             }
         }
     }
+}
+
+fn secret_warning(policy: &Policy, lines: BTreeSet<String>) -> Option<String> {
     (!lines.is_empty()).then(|| {
         format!(
             "Guardrails (commit_secret_scan, enabled by {}): possible secrets in what was \
@@ -364,9 +379,10 @@ impl Hook {
         let repo = (reviews || scans).then(|| Repo::open(&self.cwd).ok().flatten()).flatten();
         let head = repo.as_ref().and_then(Repo::head);
         // What a push would bring has to be read before it is published.
-        let pushed = (scans && push)
-            .then(|| secret_warning(&self.cwd, &self.policy, &[Target::Push]))
-            .flatten();
+        let mut leaks = BTreeSet::new();
+        if scans && push {
+            secret_lines(&self.cwd, &self.policy, &[Target::Push], &mut leaks);
+        }
         if let Some(repo) = repo
             && reviews
             && let Ok(mut progress) = self.progress.lock()
@@ -375,7 +391,7 @@ impl Hook {
             let base = if self.policy.diff_review {
                 repo.snapshot().ok().map(|snapshot| snapshot.tree)
             } else if push {
-                branch_base(&repo).ok()
+                repo.sweep(None, "HEAD").ok().map(|range| range.base)
             } else {
                 head.clone()
             };
@@ -393,17 +409,23 @@ impl Hook {
             .then(|| edit_notes(&self.cwd, path, &self.policy))
             .flatten(),
             None => {
-                // The commits this call made.
-                let after = head.as_ref().and_then(|_| Repo::open(&self.cwd).ok().flatten()?.head());
-                let committed = match (&head, &after) {
-                    (Some(before), Some(after)) if scans && commit && before != after => secret_warning(
-                        &self.cwd,
-                        &self.policy,
-                        &[Target::History(Some(format!("{before}..{after}")))],
-                    ),
-                    _ => None,
-                };
-                committed.or(pushed)
+                // The commits this call made. Without one before, as in a
+                // new repository, that is all of them.
+                if scans && commit {
+                    let after = Repo::open(&self.cwd).ok().flatten().and_then(|repo| repo.head());
+                    let made = match (&head, &after) {
+                        (Some(before), Some(after)) if before != after => {
+                            Some(format!("{before}..{after}"))
+                        }
+                        (None, Some(_)) => Some("all".to_string()),
+                        _ => None,
+                    };
+                    if let Some(range) = made {
+                        let made = [Target::History(Some(range))];
+                        secret_lines(&self.cwd, &self.policy, &made, &mut leaks);
+                    }
+                }
+                secret_warning(&self.policy, leaks)
             }
         };
         if let Some(note) = note {
@@ -598,7 +620,17 @@ impl Review {
     /// The text to show, if there is something to say.
     fn run(self) -> Option<String> {
         let head = "Security review (guardrails; advisory, nothing was changed or blocked)";
-        let fail = |err: String| Some(format!("{head}\nFailed, will retry: {err}"));
+        let retry = || {
+            if !self.on_demand
+                && let Ok(mut progress) = self.progress.lock()
+            {
+                progress.retry = Some(self.layer);
+            }
+        };
+        let fail = |err: String| {
+            retry();
+            Some(format!("{head}\nFailed, will retry: {err}"))
+        };
         let now = match self.repo.snapshot() {
             Ok(snapshot) => snapshot.tree,
             Err(err) => return fail(err),
@@ -611,6 +643,7 @@ impl Review {
         let advance = || {
             if let Ok(mut progress) = self.progress.lock() {
                 progress.base = Some((self.repo.clone(), now.clone()));
+                progress.retry = None;
             }
         };
         if changes.is_empty() {
@@ -689,6 +722,7 @@ impl Review {
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         if !self.caps.lock().is_ok_and(|mut caps| caps.allow(self.layer, limit, secs)) {
             // Not advanced: a later review covers this change.
+            retry();
             return Some(deterministic("the hourly review cap is reached"));
         }
 
@@ -706,10 +740,13 @@ impl Review {
                 advance();
                 Some(format!("{head}\n{report}"))
             }
-            Err(err) => Some(format!(
-                "{}\nIt will be retried after the next step.",
-                deterministic(&format!("failed ({err})"))
-            )),
+            Err(err) => {
+                retry();
+                Some(format!(
+                    "{}\nIt will be retried after the next step.",
+                    deterministic(&format!("failed ({err})"))
+                ))
+            }
         }
     }
 }
@@ -805,6 +842,14 @@ impl Conversation {
             return;
         }
         let policy = Policy::load(&self.cwd, self.guard.switch);
+        // A turn that only reports a notice retries nothing, or a failing
+        // review would start itself again through its own notice.
+        let noticed = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| matches!(message.role, Role::User | Role::Notice))
+            .is_some_and(|message| message.role == Role::Notice);
         let layer = {
             let Ok(mut progress) = self.guard.progress.lock() else {
                 return;
@@ -814,7 +859,16 @@ impl Conversation {
             match progress.base {
                 Some(_) if touched && policy.diff_review => layers::LAYER_DIFF_REVIEW,
                 Some(_) if shipped && policy.push_review => layers::LAYER_PUSH_REVIEW,
-                _ => return,
+                Some(_) => match progress.retry {
+                    Some(layers::LAYER_PUSH_REVIEW) if policy.push_review && !noticed => {
+                        layers::LAYER_PUSH_REVIEW
+                    }
+                    Some(layers::LAYER_DIFF_REVIEW) if policy.diff_review && !noticed => {
+                        layers::LAYER_DIFF_REVIEW
+                    }
+                    _ => return,
+                },
+                None => return,
             }
         };
         let base = self.guard.progress.lock().ok().and_then(|p| p.base.clone());
@@ -1164,6 +1218,81 @@ mod tests {
         let text = review(&mut chat).unwrap();
         assert!(text.contains("other.py:1"), "{text}");
         assert_eq!(chat.guard.progress.lock().unwrap().base.as_ref().map(|(_, rev)| rev.clone()), base);
+    }
+
+    #[test]
+    fn a_failed_review_is_retried_after_a_turn_without_edits() {
+        let dir = Dir::new("retry", "diff_review = true\n");
+        let failed = AtomicBool::new(false);
+        let (mut chat, _) = chat(&dir, move |system, last| {
+            if system.contains("Favour recall") && !failed.swap(true, Ordering::Relaxed) {
+                return Err("HTTP 500".to_string());
+            }
+            reviewer(system, last)
+        });
+        let turn = |chat: &mut Conversation| {
+            while chat.busy() {
+                chat.poll_llm();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        run(&mut chat, write("new.py", "eval(input())\n"));
+        let text = review(&mut chat).unwrap();
+        assert!(text.contains("will be retried"), "{text}");
+        // Reporting the failure does not start it again.
+        chat.send_notices(vec![text]);
+        turn(&mut chat);
+        assert!(!chat.reviewing());
+        chat.send_prompt("next".to_string(), Vec::new(), String::new());
+        turn(&mut chat);
+        let text = review(&mut chat).unwrap();
+        assert!(text.contains("new.py:1 eval of input"), "{text}");
+        chat.send_prompt("again".to_string(), Vec::new(), String::new());
+        turn(&mut chat);
+        assert!(!chat.reviewing(), "nothing left to retry");
+    }
+
+    #[test]
+    fn the_default_base_is_the_default_branch_not_the_upstream() {
+        let dir = Dir::new("upstream", "");
+        let remote = dir.0.join("remote.git");
+        dir.git(&format!("init -q --bare {}", remote.display()));
+        dir.git(&format!("remote add origin {}", remote.display()));
+        dir.git("push -q -u origin main");
+        let repo = Repo::open(&dir.repo()).unwrap().unwrap();
+        let start = repo.head().unwrap();
+        dir.git("checkout -q -b feat/x");
+        dir.write("pushed.py", "eval(input())\n");
+        dir.git("add -A");
+        dir.git("commit -qm work");
+        dir.git("push -q -u origin feat/x");
+        assert_eq!(branch_base(&repo).unwrap(), start);
+        let (mut chat, _) = chat(&dir, done);
+        chat.guard.ready = |_| false;
+        chat.review_on_demand(None).unwrap();
+        let text = review(&mut chat).unwrap();
+        assert!(text.contains("pushed.py:1"), "{text}");
+    }
+
+    #[test]
+    fn a_first_commit_and_push_are_checked() {
+        let dir = Dir::new("first", "");
+        let remote = dir.0.join("remote.git");
+        dir.git(&format!("init -q --bare {}", remote.display()));
+        let fresh = dir.0.join("fresh");
+        std::fs::create_dir(&fresh).unwrap();
+        std::fs::write(fresh.join("cfg.py"), format!("key = \"{}\"\n", key())).unwrap();
+        std::fs::create_dir(fresh.join(".dani")).unwrap();
+        std::fs::write(fresh.join(PROJECT_FILE), "").unwrap();
+        let (mut chat, _) = chat(&dir, done);
+        chat.cwd = fresh;
+        let command = format!(
+            "git init -q -b main && git add cfg.py && git -c user.name=t -c user.email=t@example.com \
+             -c commit.gpgsign=false commit -qm first && git push -q {} main",
+            remote.display()
+        );
+        let result = run(&mut chat, ToolCall::Bash { command });
+        assert!(result.contains("cfg.py:1") && !result.contains(&key()), "{result}");
     }
 
     #[test]
