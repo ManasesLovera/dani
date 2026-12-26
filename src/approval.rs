@@ -553,6 +553,76 @@ fn short_inline(args: &[String], inline: &[char], value: &[char], optional: &[ch
     false
 }
 
+/// Parses CPython's option list up to the script/module/`-c` boundary.
+/// Unknown long options fail closed because a future option could take a
+/// separate value and hide a following `-c`.
+fn python_inline_code(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            return false;
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            return false;
+        }
+        if arg == "-c" || (arg.starts_with("-c") && arg.len() > 2) {
+            return true;
+        }
+        if arg == "-m" || (arg.starts_with("-m") && arg.len() > 2) {
+            // -m terminates the option list; remaining words are module args.
+            return false;
+        }
+        if arg.starts_with("--") {
+            let (name, inline) = match arg.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            match name {
+                "--help" | "--version" | "--help-env" | "--help-xoptions" | "--help-all" => {
+                    if inline.is_some() {
+                        return true;
+                    }
+                    i += 1;
+                }
+                "--check-hash-based-pycs" => {
+                    if inline.is_some() {
+                        i += 1;
+                    } else if i + 1 < args.len() {
+                        i += 2;
+                    } else {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
+            continue;
+        }
+        // Short option cluster.
+        let chars: Vec<char> = arg[1..].chars().collect();
+        let mut k = 0usize;
+        while k < chars.len() {
+            match chars[k] {
+                'c' => return true,
+                'm' => return false,
+                'W' | 'X' | 'Q' => {
+                    // Value: the rest of the cluster if any, otherwise the
+                    // next argument.
+                    if k + 1 >= chars.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                'b' | 'B' | 'd' | 'E' | 'h' | 'i' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u'
+                | 'v' | 'V' | 'x' | '?' => k += 1,
+                _ => return true,
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn has_inline_code(base: &str, args: &[String]) -> bool {
     if base == "python"
         || base == "python2"
@@ -560,47 +630,7 @@ fn has_inline_code(base: &str, args: &[String]) -> bool {
         || base.starts_with("python3.")
         || base.starts_with("python2.")
     {
-        let mut i = 0usize;
-        while i < args.len() {
-            let arg = &args[i];
-            if arg == "--" {
-                return false;
-            }
-            if arg == "-c" || (arg.starts_with("-c") && arg.len() > 2) {
-                return true;
-            }
-            if arg == "-m" || arg == "-" || !arg.starts_with('-') {
-                return false;
-            }
-            if matches!(arg.as_str(), "-W" | "-X" | "-Q") {
-                i += 2;
-                continue;
-            }
-            if arg.starts_with("-W") || arg.starts_with("-X") {
-                i += 1;
-                continue;
-            }
-            if arg.starts_with("--") {
-                i += 1;
-                continue;
-            }
-            let chars: Vec<char> = arg[1..].chars().collect();
-            let mut k = 0usize;
-            while k < chars.len() {
-                match chars[k] {
-                    'c' => return true,
-                    'W' | 'X' | 'Q' => {
-                        if k + 1 >= chars.len() {
-                            i += 1;
-                        }
-                        break;
-                    }
-                    _ => k += 1,
-                }
-            }
-            i += 1;
-        }
-        return false;
+        return python_inline_code(args);
     }
     if matches!(base, "fish" | "csh" | "tcsh" | "yash") {
         if args.iter().any(|arg| {
@@ -1141,9 +1171,9 @@ fn check_curl(args: &[String], guard: &NetGuard) -> Result<(), String> {
             }
             continue;
         }
-        if arg.starts_with("http://") || arg.starts_with("https://") {
-            urls.push(arg);
-        }
+        // Every unconsumed positional argument is a URL/target; check_url
+        // fails closed on unsupported schemes, malformed or bare targets.
+        urls.push(arg);
     }
     if urls.is_empty() {
         return Err("curl has no URL that can be checked against the engagement scope".to_string());
@@ -1286,9 +1316,9 @@ fn check_wget(args: &[String], guard: &NetGuard) -> Result<(), String> {
             }
             continue;
         }
-        if arg.starts_with("http://") || arg.starts_with("https://") {
-            urls.push(arg);
-        }
+        // Every unconsumed positional argument is a URL/target; check_url
+        // fails closed on unsupported schemes, malformed or bare targets.
+        urls.push(arg);
     }
     if urls.is_empty() {
         return Err("wget has no URL that can be checked against the engagement scope".to_string());
@@ -2669,7 +2699,7 @@ allow = ["nmap -sV", "echo", "cat"]
 mode = "blackbox"
 [scope]
 allowed_hosts = ["203.0.113.10"]
-ports = [443]
+ports = [80, 443]
 paths = ["/ok"]
 methods = ["GET"]
 [approval]
@@ -2995,7 +3025,7 @@ ports = [22, 80, 443]
 mode = "blackbox"
 [scope]
 allowed_hosts = ["203.0.113.10"]
-ports = [443]
+ports = [80, 443]
 paths = ["/ok"]
 methods = ["GET"]
 [approval]
@@ -3019,6 +3049,10 @@ allow = ["curl"]
             "curl -sT /etc/passwd https://203.0.113.10/ok",
             "curl -sXPOST https://203.0.113.10/admin",
             "curl -sXPOST https://203.0.113.99/ok",
+            "curl HTTPS://203.0.113.99/ https://203.0.113.10/ok",
+            "curl ftp://203.0.113.10/ https://203.0.113.10/ok",
+            "curl 203.0.113.99:8080/x https://203.0.113.10/ok",
+            "curl HTTP://203.0.113.10/admin https://203.0.113.10/ok",
         ] {
             assert!(
                 matches!(evaluate_command(&allow, &guard, command), Verdict::Deny(_)),
@@ -3032,6 +3066,8 @@ allow = ["curl"]
             "curl -sGd x https://203.0.113.10/ok",
             "curl -sH 'X: y' https://203.0.113.10/ok",
             "curl -sSo out https://203.0.113.10/ok",
+            "curl HTTPS://203.0.113.10/ok",
+            "curl HTTP://203.0.113.10/ok",
         ] {
             assert_eq!(
                 evaluate_command(&allow, &guard, command),
@@ -3052,6 +3088,10 @@ allow = ["curl"]
             "wget --exec='robots=off' https://203.0.113.10/ok",
             "wget --use-askpass=mytool https://203.0.113.10/ok",
             "wget --post-data=x https://203.0.113.10/ok",
+            "wget HTTP://203.0.113.99/ https://203.0.113.10/ok",
+            "wget ftp://203.0.113.10/ https://203.0.113.10/ok",
+            "wget 203.0.113.99:8080/x https://203.0.113.10/ok",
+            "wget HTTP://203.0.113.10/admin https://203.0.113.10/ok",
         ] {
             assert!(
                 matches!(evaluate_command(&wget, &guard, command), Verdict::Deny(_)),
@@ -3065,6 +3105,14 @@ allow = ["curl"]
         );
         assert_eq!(
             evaluate_command(&wget, &guard, "wget --method=GET https://203.0.113.10/ok"),
+            Verdict::Allow
+        );
+        assert_eq!(
+            evaluate_command(&wget, &guard, "wget HTTP://203.0.113.10/ok"),
+            Verdict::Allow
+        );
+        assert_eq!(
+            evaluate_command(&wget, &guard, "wget HTTPS://203.0.113.10/ok"),
             Verdict::Allow
         );
     }
@@ -3216,6 +3264,7 @@ ports = [43, 53, 80, 443, 33434]
             "osascript",
             "fish",
             "tcsh",
+            "python3",
         ];
         assert_deny(&allow, "printf -v PATH /tmp");
         assert_deny(&allow, "printf -vPATH /tmp");
@@ -3261,5 +3310,22 @@ ports = [43, 53, 80, 443, 33434]
         assert_deny(&allow, "tcsh -c 'id'");
         assert_allow(&allow, "fish script.fish");
         assert_deny(&allow, "perl -0ne 'system(\"id\")'");
+
+        assert_deny(
+            &allow,
+            "python3 --check-hash-based-pycs always -c 'print(\"INLINE-RAN\")'",
+        );
+        assert_deny(
+            &allow,
+            "python3 --check-hash-based-pycs=always -c 'print(1)'",
+        );
+        assert_deny(&allow, "python3 --check-hash-based-pycs");
+        assert_deny(
+            &allow,
+            "python3 --future-value-option value -c 'print(1)'",
+        );
+        assert_allow(&allow, "python3 --check-hash-based-pycs always script.py");
+        assert_allow(&allow, "python3 -W ignore script.py");
+        assert_deny(&allow, "python3 -W ignore -c 'print(1)'");
     }
 }
