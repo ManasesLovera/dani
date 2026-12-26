@@ -597,7 +597,7 @@ impl Store {
     }
 
     /// Stores a replay's outcome on the finding it ran, refusing when its
-    /// replay-bound fields or status changed meanwhile. Only a passed record
+    /// replay-bound fields, status, scripts or evidence changed meanwhile. Only a passed record
     /// sets `validated`; a failed one demotes a validated finding.
     pub fn record_validation(
         &self,
@@ -613,10 +613,15 @@ impl Store {
                 finding.replay_key() == replayed.replay_key() && finding.status == replayed.status
             })
             .ok_or_else(|| format!("{} changed during validation; run it again", replayed.id))?;
-        if record.verdict == ValidationVerdict::Passed {
+        let passed = record.verdict == ValidationVerdict::Passed;
+        finding.validation = Some(record);
+        // The files may have changed since they were read and run.
+        if !finding.proof_is_current(&self.dir) {
+            return Err(format!("{} changed during validation; run it again", replayed.id));
+        }
+        if passed {
             finding.status = FindingStatus::Validated;
         }
-        finding.validation = Some(record);
         finding.enforce_status();
         finding.updated_at = now_text();
         let status = finding.status;

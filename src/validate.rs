@@ -471,6 +471,45 @@ mod tests {
     }
 
     #[test]
+    fn files_changed_during_the_run_are_not_validated() {
+        for (file, content) in [
+            ("pocs/poc.sh", Some("./target.sh changed\n")),
+            ("pocs/control.sh", None),
+            ("evidence/response.txt", None),
+        ] {
+            let fixture = Fixture::new(&format!("validate-race-{}", file.replace('/', "-")));
+            fixture.save(None, |_| {}).unwrap();
+            let path = fixture.store.dir().join(file);
+            let mut runs = 0;
+            let result = replay(
+                &fixture.store,
+                "F-001",
+                &NetGuard::source(),
+                &fixture.rules,
+                &AtomicBool::new(false),
+                |_| {
+                    // Change the file once both scripts have been read.
+                    runs += 1;
+                    if runs == 2 {
+                        match content {
+                            Some(content) => fs::write(&path, content).unwrap(),
+                            None => fs::remove_file(&path).unwrap(),
+                        }
+                    }
+                    let stdout = if runs == 1 { "LEAKED" } else { "no results" };
+                    Ok(Output { code: Some(0), stdout: stdout.into(), stderr: Vec::new() })
+                },
+            );
+            let err = result.expect_err(file);
+            assert!(err.contains("changed during validation"), "{file}: {err}");
+            // The raw line, not only the load-time view, must be unproven.
+            let raw = fs::read_to_string(fixture.store.dir().join("findings.jsonl")).unwrap();
+            assert!(raw.contains(r#""status":"suspected""#), "{file}: {raw}");
+            assert!(raw.contains(r#""validation":null"#), "{file}: {raw}");
+        }
+    }
+
+    #[test]
     fn a_finding_edited_during_the_run_is_not_validated() {
         let fixture = Fixture::new("validate-race");
         fixture.save(None, |_| {}).unwrap();

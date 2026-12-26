@@ -186,7 +186,7 @@ impl Finding {
         self.enforce_status();
     }
 
-    fn proof_is_current(&self, dir: &Path) -> bool {
+    pub(crate) fn proof_is_current(&self, dir: &Path) -> bool {
         let Some(record) = &self.validation else {
             return false;
         };
