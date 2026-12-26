@@ -1280,7 +1280,7 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
             });
             match report {
                 Ok(report) => {
-                    let mut text = report.render();
+                    let mut text = truncate(report.render());
                     if *record {
                         match crate::secrets::record(cwd, &report) {
                             Ok(line) => text = format!("{text}\n{line}"),
@@ -2774,6 +2774,20 @@ mod tests {
         assert!(run(json!({"path": "a.py", "min_severity": "critical"})).starts_with("0 suspected"));
         assert!(run(json!({"path": "nope"})).starts_with("Error: "));
         assert!(run(json!({"min_severity": "huge"})).starts_with("Error: "));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_scan_output_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("dani-secret-tool-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lines: String = (0..900)
+            .map(|n| format!("ghp_{n:04}{}\n", "a1B2c3D4".repeat(4)))
+            .collect();
+        fs::write(dir.join("a.txt"), lines).unwrap();
+        let call = build_call("secret_scan", &json!({})).unwrap();
+        let text = execute(&call, &dir, &AtomicBool::new(false));
+        assert!(text.len() < MAX_OUTPUT + 200 && text.contains("truncated"), "{}", text.len());
         let _ = fs::remove_dir_all(&dir);
     }
 

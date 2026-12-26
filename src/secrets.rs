@@ -106,6 +106,12 @@ fn key_material(line: &str) -> Option<&str> {
     Some(&line[start..]).filter(|run| run.len() >= 16)
 }
 
+/// OpenSSH names its cipher inside the body; "none" is an unprotected key.
+fn is_encrypted_openssh(material: &str) -> bool {
+    material.starts_with("b3BlbnNzaC1rZXktdjE")
+        && !material.starts_with("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU")
+}
+
 fn is_key_header_field(line: &str) -> bool {
     ["Proc-Type:", "DEK-Info:", "Comment:", "Version:", "Subject:"]
         .iter()
@@ -511,10 +517,7 @@ impl Scanner {
         if let Some(open) = header {
             if key_material(text).is_some() {
                 let material = key_material(text).unwrap_or_default();
-                // OpenSSH names its cipher inside the body; "none" is plain.
-                let encrypted = open.encrypted
-                    || material.starts_with("b3BlbnNzaC1rZXktdjE")
-                        && !material.starts_with("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU");
+                let encrypted = open.encrypted || is_encrypted_openssh(material);
                 self.key(report, source, open.line, encrypted, material);
                 *header = None;
             } else {
@@ -528,13 +531,21 @@ impl Scanner {
         if text.contains("PRIVATE KEY")
             && let Some(begin) = KEY_BEGIN.find(text)
         {
-            let encrypted = begin.as_str().contains("ENCRYPTED");
             // Key on one line, often with literal `\n` separators.
-            let body = text[begin.end()..].replace(r"\n", " ");
+            let body = text[begin.end()..].replace(r"\r", " ").replace(r"\n", " ");
             let body = KEY_END.split(&body).next().unwrap_or_default();
             match body.split_whitespace().find_map(key_material) {
-                Some(material) => self.key(report, source, number, encrypted, material),
-                None => *header = Some(Header { line: number, encrypted, left: KEY_LOOKAHEAD }),
+                Some(material) => {
+                    // `Proc-Type: 4,ENCRYPTED` sits in the body here.
+                    let encrypted = begin.as_str().contains("ENCRYPTED")
+                        || body.contains("ENCRYPTED")
+                        || is_encrypted_openssh(material);
+                    self.key(report, source, number, encrypted, material);
+                }
+                None => {
+                    let encrypted = begin.as_str().contains("ENCRYPTED");
+                    *header = Some(Header { line: number, encrypted, left: KEY_LOOKAHEAD });
+                }
             }
         }
         for rule in candidates(text, &self.extra) {
@@ -727,6 +738,10 @@ impl Scanner {
             return Ok(report);
         }
         let repo = Repo::open(root)?.ok_or("not inside a git repository")?;
+        // Without a commit there is no history, and `git log` would fail.
+        if *target != Target::Changes && repo.head().is_none() {
+            return Ok(report);
+        }
         let location = if *target == Target::Changes { "worktree" } else { "history" };
         let mut args: Vec<String> = [
             "--no-ext-diff",
@@ -774,9 +789,6 @@ fn revisions(repo: &Repo, target: &Target, report: &mut Report) -> Result<Vec<St
         args.extend(rest.iter().map(|rev| rev.to_string()));
         args
     };
-    if repo.head().is_none() {
-        return Ok(capped(0, &[]));
-    }
     Ok(match target {
         Target::Push => {
             let range = repo.sweep(None, "HEAD")?;
@@ -1093,6 +1105,20 @@ mod tests {
         assert_eq!(kind("pem"), "private key (passphrase protected)");
         assert_eq!(kind("ssh2"), "private key (passphrase protected)");
         kind("pgp");
+
+        let openssh = |cipher: &str| format!("b3BlbnNzaC1rZXktdjEAAAAA{cipher}{body}");
+        let one_line = |label: &str, body: &str| key(label, body).replace('\n', r"\r\n");
+        dir.write("enc-ssh", &one_line("OPENSSH ", &openssh("CmFlczI1Ni1jdHIA")));
+        dir.write("plain-ssh", &one_line("OPENSSH ", &openssh("BG5vbmUA")));
+        dir.write("enc-pem", &one_line("RSA ", &format!("Proc-Type: 4,ENCRYPTED\n\n{body}")));
+        let report = dir.scan(tree());
+        let kind = |file: &str| {
+            let found = report.findings.iter().find(|found| found.file == file);
+            found.unwrap_or_else(|| panic!("{file}: {}", report.render())).kind.clone()
+        };
+        assert_eq!(kind("enc-ssh"), "private key (passphrase protected)");
+        assert_eq!(kind("enc-pem"), "private key (passphrase protected)");
+        assert_eq!(kind("plain-ssh"), "private key");
         assert!(!report.render().contains(&body));
     }
 
@@ -1102,6 +1128,10 @@ mod tests {
         let old = format!("ghp_{}", filler(ALNUM, 36));
         let new = format!("npm_{}", filler(ALNUM, 36));
         dir.git(&["init", "-q"]);
+        // No commit yet: an empty report rather than a git failure.
+        for target in [Target::Push, Target::History(Some("all".into()))] {
+            assert!(dir.scan(target).findings.is_empty());
+        }
         dir.write("a.txt", &format!("{old}\n"));
         dir.git(&["add", "-A"]);
         dir.git(&["commit", "-qm", "add"]);
@@ -1166,5 +1196,34 @@ mod tests {
         let store = crate::engagement::Store::open(&dir.0).unwrap();
         store.append_note(&format!("saw {value}")).unwrap();
         assert!(!store.notes().unwrap().contains(&value));
+
+        let in_url = format!("https://host/x?access={value}");
+        let draft = crate::engagement::FindingDraft {
+            title: "t".into(),
+            vuln_class: value.clone(),
+            target: value.clone(),
+            endpoint: Some(in_url.clone()),
+            parameter: Some(value.clone()),
+            severity: None,
+            status: None,
+            description: "d".into(),
+            evidence: None,
+            poc: None,
+        };
+        store.save_finding(None, draft).unwrap();
+        let mark = crate::engagement::CoverageMark {
+            target: value.clone(),
+            endpoint: Some(in_url),
+            parameter: Some(value.clone()),
+            vuln_class: value.clone(),
+            status: None,
+            note: Some(format!("saw {value}")),
+        };
+        store.mark_coverage(mark).unwrap();
+        for file in ["findings.jsonl", "coverage.jsonl"] {
+            let saved = std::fs::read_to_string(store.dir().join(file)).unwrap();
+            let token = &value[4..];
+            assert!(!saved.to_lowercase().contains(&token.to_lowercase()), "{file}: {saved}");
+        }
     }
 }

@@ -115,7 +115,6 @@ enum CyberAction {
         #[arg(long)]
         template: Option<std::path::PathBuf>,
     },
-    /// Run the offline security rules over files of a project.
     /// Scan for leaked credentials and private keys (offline)
     #[command(alias = "secret-scan", alias = "scan-secrets")]
     Secrets {
@@ -138,6 +137,7 @@ enum CyberAction {
         #[arg(long)]
         json: bool,
     },
+    /// Run the offline security rules over files of a project.
     Scan {
         /// Files or folders (default: the whole project).
         paths: Vec<std::path::PathBuf>,

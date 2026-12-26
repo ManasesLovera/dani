@@ -512,6 +512,11 @@ impl Store {
         if description.chars().count() > 8000 {
             return Err("finding description is longer than 8000 characters".to_string());
         }
+        // Redacted before normalizing, which would change a token's shape.
+        let redact = crate::secrets::redact;
+        let (vuln_class, target) = (redact(&vuln_class), redact(&target));
+        let endpoint = endpoint.as_deref().map(redact);
+        let parameter = parameter.as_deref().map(redact);
         let vuln_class = normalize_vuln_class(&vuln_class);
         if vuln_class.is_empty() {
             return Err("finding vuln_class must not be empty".to_string());
@@ -615,11 +620,12 @@ impl Store {
     /// key updates `status`, `note` (when given), `updated_at` and keeps the
     /// existing `id` and `created_at`; no duplicate line is written.
     pub fn mark_coverage(&self, mark: CoverageMark) -> Result<(CoverageEntry, bool), String> {
+        let redact = crate::secrets::redact;
         let key = CoverageKey::new(
-            &mark.target,
-            mark.endpoint.as_deref(),
-            mark.parameter.as_deref(),
-            &mark.vuln_class,
+            &redact(&mark.target),
+            mark.endpoint.as_deref().map(redact).as_deref(),
+            mark.parameter.as_deref().map(redact).as_deref(),
+            &redact(&mark.vuln_class),
         );
         if key.target.is_empty() {
             return Err("coverage target must not be empty".to_string());
@@ -637,7 +643,7 @@ impl Store {
         let note = mark
             .note
             .as_deref()
-            .map(|note| note.split_whitespace().collect::<Vec<_>>().join(" "))
+            .map(|note| redact(&note.split_whitespace().collect::<Vec<_>>().join(" ")))
             .unwrap_or_default();
         if note.chars().count() > 1000 {
             return Err("coverage note is longer than 1000 characters".to_string());
