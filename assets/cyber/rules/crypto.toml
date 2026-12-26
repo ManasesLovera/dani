@@ -6,7 +6,7 @@ cwe = "CWE-328"
 severity = "medium"
 confidence = "medium"
 langs = ["code"]
-pattern = '''(?i)hashlib\.(md5|sha1)\s*\(|hashlib\.new\s*\(\s*["'](md4|md5|sha1)|createH(ash|mac)\s*\(\s*["'](md4|md5|sha1)["']|MessageDigest\.getInstance\s*\(\s*"(MD[245]|SHA-?1)"|Mac\.getInstance\s*\(\s*"Hmac(MD5|SHA1)"|\b(md5|sha1)\.(New|Sum)\s*\(|\bhmac\.New\s*\(\s*(md5|sha1)\.|\b(Md5|Sha1)::(new|digest)|\b(MD5|SHA1)\.Create\s*\(|(^|[^.\w>])(md5|sha1)\s*\(|Digest::(MD5|SHA1)\b'''
+pattern = '''(?i)hashlib\.(md5|sha1)\s*\(|hashlib\.new\s*\(\s*["'](md4|md5|sha1)|createH(ash|mac)\s*\(\s*["'](md4|md5|sha1)["']|MessageDigest\.getInstance\s*\(\s*"(MD[245]|SHA-?1)"|Mac\.getInstance\s*\(\s*"Hmac(MD5|SHA1)"|\b(md5|sha1)\.(New|Sum)\s*\(|\bhmac\.New\s*\(\s*(md5|sha1)\.|\bhmac\.new\s*\([^)\n]*\b(md5|sha1)\b|\bhmac\.digest\s*\([^)\n]*["'`]?(md5|sha1)|\b(Md5|Sha1)::(new|digest)|\b(MD5|SHA1)\.Create\s*\(|(^|[^.\w>])(md5|sha1)\s*\(|Digest::(MD5|SHA1)\b'''
 unless = '''usedforsecurity\s*=\s*False'''
 explanation = "MD5 and SHA-1 are collision-broken and unsuitable for security use."
 remediation = "Use SHA-256 or stronger, or HMAC-SHA-256."
@@ -18,7 +18,7 @@ cwe = "CWE-327"
 severity = "high"
 confidence = "medium"
 langs = ["code", "nginx", "apache", "conf"]
-pattern = '''(?i)\b(DES|DESede|RC4|RC2|Blowfish|ARC4)/|getInstance\s*\(\s*"(DES|DESede|RC4|RC2|Blowfish)\b|createCipher(iv)?\s*\(\s*["'](des|rc4|rc2|bf)\b|\b(des|rc4|blowfish)\.New(Cipher|TripleDESCipher)?\s*\(|\b(DES3?|ARC4|ARC2|Blowfish)\.new\s*\(|algorithms\.(TripleDES|ARC4|Blowfish)\b|\b(DESCryptoServiceProvider|TripleDES\.Create|RC2CryptoServiceProvider)\b|\bssl_ciphers\b.*[:\s"'](RC4|DES-CBC3|3DES)'''
+pattern = '''(?i)\b(DES|DESede|RC4|RC2|Blowfish|ARC4)/|getInstance\s*\(\s*"(DES|DESede|RC4|RC2|Blowfish)\b|create(De)?cipher(iv)?\s*\(\s*["'](des|rc4|rc5|rc2|bf|blowfish)\b|\b(des|rc4|blowfish)\.New(Cipher|TripleDESCipher)?\s*\(|\b(DES3?|ARC4|ARC2|Blowfish)\.new\s*\(|algorithms\.(TripleDES|ARC4|Blowfish)\b|\b(DESCryptoServiceProvider|TripleDES\.Create|RC2CryptoServiceProvider)\b|\bssl_ciphers\b.*[:\s"'](RC4|DES-CBC3|3DES)'''
 explanation = "DES, 3DES, RC2, RC4 and Blowfish are obsolete ciphers."
 remediation = "Use AES-GCM or ChaCha20-Poly1305."
 

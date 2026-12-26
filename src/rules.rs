@@ -419,7 +419,22 @@ impl Scanner {
         }
         let file = File::new(shown, content, notices);
         let mut hits = Vec::new();
+        // A line that matches any secret rule is redacted on every hit, even
+        // when the secret rule itself already hit its per-file cap.
         let mut secret_lines = BTreeSet::new();
+        for rule in BUILTIN.iter().filter(|rule| rule.spec.redact) {
+            if let Some(pattern) = &rule.pattern
+                && applies(rule, &file)
+                && rule.requires.as_ref().is_none_or(|regex| regex.is_match(&file.content))
+                && rule.absent.as_ref().is_none_or(|regex| !regex.is_match(&file.content))
+            {
+                for (index, line) in file.lines.iter().enumerate() {
+                    if pattern.is_match(line) {
+                        secret_lines.insert(index + 1);
+                    }
+                }
+            }
+        }
         for rule in BUILTIN.iter() {
             let severity = if rule.spec.policy {
                 match self.policy {
@@ -430,9 +445,6 @@ impl Scanner {
                 rule.spec.severity
             };
             for (line, column) in matches(rule, &file) {
-                if rule.spec.redact {
-                    secret_lines.insert(line);
-                }
                 hits.push(builtin_hit(rule, severity, &file, line, column));
             }
         }
@@ -560,6 +572,23 @@ fn language(path: &str) -> &'static str {
         "ssh_config" | "sshd_config" => return "ssh",
         ".htaccess" | "httpd.conf" | "apache2.conf" => return "apache",
         _ => {}
+    }
+    // Extensionless or `.conf` files whose name does not say what they are:
+    // ~/.ssh/config, sshd_config.d/*.conf, nginx/sites-enabled/default, ...
+    let segments: Vec<&str> = lower.split('/').collect();
+    let has_segment = |wanted: &str| segments.contains(&wanted);
+    if has_segment("sshd_config.d") || has_segment("ssh_config.d")
+        || has_segment(".ssh") && name == "config"
+        || name.starts_with("ssh_config") && name.as_bytes().get(10).is_none_or(|next| *next == b'.' || *next == b'_')
+        || name.starts_with("sshd_config")
+    {
+        return "ssh";
+    }
+    if has_segment("nginx") || name.starts_with("nginx") {
+        return "nginx";
+    }
+    if has_segment("apache") || has_segment("apache2") || has_segment("httpd") || name.starts_with("httpd") {
+        return "apache";
     }
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
     match extension {
@@ -812,14 +841,20 @@ fn workflow_matches(file: &File) -> Vec<(&'static str, usize, usize)> {
     let indent = |line: &str| line.len() - line.trim_start().len();
     let mut in_on = false;
     let privileged = file.lines.iter().any(|line| {
-        if indent(line) == 0 && !line.is_empty() {
+        // Comments and blank lines neither start nor end the `on:` block.
+        if line.trim().is_empty() || file.is_comment(line) {
+            return false;
+        }
+        if indent(line) == 0 {
             in_on = ["on:", "\"on\":", "'on':"].iter().any(|key| line.starts_with(key));
         }
-        in_on && !file.is_comment(line) && TRIGGER.is_match(line.split(" #").next().unwrap_or(""))
+        in_on && TRIGGER.is_match(line.split(" #").next().unwrap_or(""))
     });
 
     let mut found = Vec::new();
+    let mut per_rule = [0usize; 3];
     let mut script = None;
+    let rules = ["gha.run-injection", "gha.privileged-secrets", "gha.untrusted-checkout"];
     for (index, line) in file.lines.iter().enumerate() {
         if file.is_comment(line) {
             continue;
@@ -829,8 +864,12 @@ fn workflow_matches(file: &File) -> Vec<(&'static str, usize, usize)> {
         } else if !line.trim().is_empty() && script.is_some_and(|key| indent(line) <= key) {
             script = None;
         }
-        let mut push = |id, start: usize| {
-            found.push((id, index + 1, line[..start].chars().count() + 1));
+        let mut push = |id: &'static str, start: usize| {
+            let slot = &mut per_rule[rules.iter().position(|name| *name == id).expect("known rule")];
+            if *slot < MAX_HITS_PER_RULE_FILE {
+                *slot += 1;
+                found.push((id, index + 1, line[..start].chars().count() + 1));
+            }
         };
         if script.is_some()
             && let Some(hit) = UNTRUSTED.find(line)
@@ -1148,6 +1187,63 @@ jobs:
         );
         quiet(path, "on:\n  pull_request_target:\njobs:\n  a:\n    env:\n      T: ${{ secrets.GITHUB_TOKEN }}");
         quiet("other.yml", "run: echo ${{ github.head_ref }}");
+    }
+
+    #[test]
+    fn comments_do_not_hide_workflow_triggers() {
+        let path = ".github/workflows/ci.yml";
+        let commented = PWN.replace("on:\n", "on:\n# why this trigger\n\n");
+        for rule in ["gha.untrusted-checkout", "gha.privileged-secrets"] {
+            fires(rule, path, &commented);
+        }
+    }
+
+    #[test]
+    fn ssh_and_server_configs_are_recognised_by_path() {
+        for path in [".ssh/config", "etc/ssh/sshd_config.d/50.conf", "sshd_config.bak", "ssh_config.d/a.conf"] {
+            fires("ssh.hardening", path, "PermitRootLogin yes");
+        }
+        for path in ["nginx/sites-enabled/default", "/etc/nginx/sites-available/example.com"] {
+            fires("nginx.hardening", path, "autoindex on;");
+        }
+        fires("apache.hardening", "apache2/sites-enabled/000-default", "ServerSignature On");
+        quiet("app/config", "PermitRootLogin yes\nautoindex on;");
+    }
+
+    #[test]
+    fn weak_macs_and_decipher_apis() {
+        for line in [
+            "hmac.new(key, msg, hashlib.md5)",
+            "hmac.new(key, msg, digestmod=hashlib.sha1)",
+            "hmac.new(key, msg, \"sha1\")",
+            "hmac.digest(key, msg, 'md5')",
+        ] {
+            fires("crypto.weak-hash", "a.py", line);
+        }
+        for line in ["crypto.createDecipheriv(\"des-cbc\", k, v)", "crypto.createDecipher('rc4', k)"] {
+            fires("crypto.weak-cipher", "a.js", line);
+        }
+        quiet("a.py", "hmac.new(key, msg, hashlib.sha256)");
+        quiet("a.js", "crypto.createDecipheriv(\"aes-256-gcm\", k, v)");
+    }
+
+    #[test]
+    fn workflow_hits_are_capped_per_rule_and_file() {
+        let content = "      - run: echo ${{ github.head_ref }}\n".repeat(100);
+        assert_eq!(scan(".github/workflows/w.yml", &content).len(), MAX_HITS_PER_RULE_FILE);
+    }
+
+    #[test]
+    fn redaction_outlasts_the_per_rule_cap() {
+        // The secrets fill the secret rule's cap on their own; the lines
+        // that also hold md5 come after it.
+        let content: String = (0..MAX_HITS_PER_RULE_FILE)
+            .map(|n| format!("api_key = 'hunter2secret{n}'\n"))
+            .chain((0..5).map(|n| format!("api_key = 'hunter2secret{n}'; hashlib.md5(x)\n")))
+            .collect();
+        let hits = scan("a.py", &content);
+        assert!(hits.len() > MAX_HITS_PER_RULE_FILE, "multiple rules fire");
+        assert!(!format!("{hits:?}").contains("hunter2secret"));
     }
 
     #[test]
