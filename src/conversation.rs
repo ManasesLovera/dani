@@ -23,7 +23,7 @@ use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 17] = [
+const TOOL_DOCS: [(&str, &str); 23] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -41,6 +41,12 @@ const TOOL_DOCS: [(&str, &str); 17] = [
     ("list_tasks", "{} show every task, its status, its agents in order and which one it is at"),
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
     ("delete_task", "{\"tasks\": [number]} delete tasks that have ended from the task list, all in one call; only when the user asks for tasks to be deleted; stop a queued or running task first; branches, commits and uncommitted changes are kept, clean worktrees are removed"),
+    ("finding_save", "{\"title\": string, \"vuln_class\": string, \"target\": string, \"description\": string, \"id\": string?, \"endpoint\": string?, \"parameter\": string?, \"severity\": string?, \"status\": string?, \"evidence\": string?, \"poc\": string?} save a finding to the engagement findings ledger (cyber only); omit id to create the next F-NNN, pass id to update it in place"),
+    ("finding_list", "{\"status\": string?, \"vuln_class\": string?, \"target\": string?, \"limit\": number?} list saved findings from the engagement ledger (cyber only)"),
+    ("coverage_mark", "{\"target\": string, \"vuln_class\": string, \"endpoint\": string?, \"parameter\": string?, \"status\": string?, \"note\": string?} mark a coverage ledger cell keyed by (target, endpoint, parameter, vuln_class) (cyber only); the same normalized key updates the existing entry"),
+    ("coverage_list", "{\"target\": string?, \"endpoint\": string?, \"parameter\": string?, \"vuln_class\": string?, \"status\": string?, \"limit\": number?} list coverage ledger entries (cyber only)"),
+    ("engagement_note", "{\"note\": string} append a timestamped note to the engagement notes.md (cyber only)"),
+    ("budget_status", "{} show the engagement budget counters: time spent, requests, rate tokens and tool calls (cyber only)"),
 ];
 
 /// Default git workflow sent to every chat and agent. A project's `AGENTS.md`
@@ -885,6 +891,18 @@ impl Conversation {
     }
 
     pub fn run_tool(&mut self, call: ToolCall) {
+        if self.is_cyber_profile() {
+            // Best-effort budget accounting; state errors never block a tool.
+            if let Ok(store) = crate::engagement::Store::open(&self.cwd) {
+                let _ = store.record_tool_call();
+            }
+        }
+        self.run_tool_inner(call);
+    }
+
+    /// Runs a call without counting it again, for a call resumed after the
+    /// sandbox consent question (already counted when it first arrived).
+    fn run_tool_inner(&mut self, call: ToolCall) {
         if self.writes_control_file(&call) {
             self.push_tool_result(
                 "Error: trusted engagement control files and project-local engagement templates \
@@ -1000,6 +1018,9 @@ impl Conversation {
                     return;
                 }
             };
+            if let Ok(store) = crate::engagement::Store::open(&self.cwd) {
+                let _ = store.record_request(1);
+            }
             let worker_call = call.clone();
             let cwd = self.cwd.clone();
             self.run_job(call, move |cancel| {
@@ -1035,7 +1056,7 @@ impl Conversation {
         self.question = None;
         if result.is_some_and(sandbox::answer_allows_host) {
             self.sandbox_consent = sandbox::Consent::Host;
-            self.run_tool(call);
+            self.run_tool_inner(call);
         } else {
             self.sandbox_consent = sandbox::Consent::Stopped;
             let guidance = match sandbox::Settings::from_config(&crate::config::load()) {
@@ -1238,6 +1259,13 @@ impl Conversation {
                 self.push_tool_result(format!(
                     "Tool {} is not available to you. Work without it, and put questions in \
                      your report.",
+                    call.name()
+                ));
+                continue;
+            }
+            if call.is_engagement_tool() && !self.is_cyber_profile() {
+                self.push_tool_result(format!(
+                    "Tool {} is only available to cyber agents. Work without it.",
                     call.name()
                 ));
                 continue;
@@ -1619,10 +1647,15 @@ impl Conversation {
                 } else {
                     String::new()
                 };
+                let engagement = if self.is_cyber_profile() {
+                    format!("{}\n", crate::engagement::summary(&self.cwd))
+                } else {
+                    String::new()
+                };
                 format!(
                     "The main agent gave you a task and reads your last message as your report, \
                      so end with what it needs to know. {questions} Stay in the working \
-                     directory, apart from temporary files.\n{}\n{untrusted}{tags}",
+                     directory, apart from temporary files.\n{}\n{engagement}{untrusted}{tags}",
                     agent.prompt
                 )
             }
@@ -1664,7 +1697,10 @@ impl Conversation {
 
         let tools: Vec<String> = TOOL_DOCS
             .iter()
-            .filter(|(name, _)| self.agent.as_ref().is_none_or(|agent| agent.tools.contains(name)))
+            .filter(|(name, _)| match &self.agent {
+                Some(agent) => agent.tools.contains(name),
+                None => !tools::ENGAGEMENT_TOOLS.contains(name),
+            })
             .map(|(name, usage)| format!("- {name}: {usage}"))
             .collect();
         let tools = tools.join("\n");
@@ -3191,6 +3227,175 @@ mod tests {
         assert!(last_tool_message(&cyber).untrusted_nonce.is_none());
         assert_eq!(last_tool_message(&cyber).text, "Wrote 4 bytes to written.txt");
         assert!(!last_tool_turn(&cyber).contains("UNTRUSTED DATA"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engagement_state_tools_are_gated_to_cyber_profiles() {
+        let root = crate::sandbox::test_support::temp_dir("conv-engagement-gate");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let call_args = || {
+            serde_json::json!({
+                "title": "Login SQL injection",
+                "vuln_class": "SQL Injection",
+                "target": "example.com",
+                "endpoint": "/login",
+                "description": "Union-based injection in the login query.",
+            })
+        };
+
+        // The main chat is never cyber: the call is refused before any state
+        // file or directory is created.
+        let mut main = Conversation::new(ProviderId::OpencodeGo, "deepseek-v4.1-flash", "high");
+        main.cwd = project.clone();
+        main.path = project.display().to_string();
+        main.backend = Arc::new(|_request, _tx, _cancel| {});
+        main.tool_queue
+            .push_back(tools::Block::from_named_args("finding_save", call_args()));
+        main.advance_tools();
+        assert!(
+            last_tool(&main).contains("only available to cyber agents"),
+            "{}",
+            last_tool(&main)
+        );
+        assert!(!project.join(".dani").exists(), "a refused call must not create state");
+
+        // A non-cyber agent that lists the tool is refused too.
+        let mut coder = cyber_chat(&project, None, "coder");
+        coder.agent.as_mut().unwrap().tools.push("finding_save");
+        coder
+            .tool_queue
+            .push_back(tools::Block::from_named_args("finding_save", call_args()));
+        coder.advance_tools();
+        assert!(
+            last_tool(&coder).contains("only available to cyber agents"),
+            "{}",
+            last_tool(&coder)
+        );
+        assert!(!project.join(".dani").exists());
+
+        // A cyber agent with the tool granted saves state, lists it and reads
+        // and records the budget.
+        let mut cyber = cyber_chat(&project, None, "cyber");
+        cyber.agent.as_mut().unwrap().tools.extend(
+            tools::ENGAGEMENT_TOOLS.iter().copied(),
+        );
+        cyber
+            .tool_queue
+            .push_back(tools::Block::from_named_args("finding_save", call_args()));
+        cyber.advance_tools();
+        wait_tool(&mut cyber);
+        assert_eq!(last_tool(&cyber), "Saved finding F-001: Login SQL injection");
+        assert_eq!(last_tool_message(&cyber).untrusted_nonce, None);
+
+        cyber.run_tool(ToolCall::FindingList {
+            status: None,
+            vuln_class: None,
+            target: None,
+            limit: None,
+        });
+        wait_tool(&mut cyber);
+        assert!(
+            last_tool(&cyber).starts_with("F-001 [suspected] sql-injection example.com/login"),
+            "{}",
+            last_tool(&cyber)
+        );
+
+        // run_tool records each cyber tool call; budget_status includes itself.
+        cyber.run_tool(ToolCall::BudgetStatus);
+        wait_tool(&mut cyber);
+        let status = last_tool(&cyber);
+        assert!(status.contains("tool_calls: 3"), "{status}");
+        assert!(status.contains("requests: 0"), "{status}");
+        let budget = crate::engagement::Store::open(&project).unwrap().budget().unwrap();
+        assert_eq!(budget.tool_calls, 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_system_prompt_injects_bounded_engagement_summary() {
+        let root = crate::sandbox::test_support::temp_dir("conv-engagement-summary");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let store = crate::engagement::Store::open(&project).unwrap();
+        store
+            .save_finding(
+                None,
+                crate::engagement::FindingDraft {
+                    title: "Login SQL injection".into(),
+                    vuln_class: "SQL Injection".into(),
+                    target: "example.com".into(),
+                    endpoint: Some("/login".into()),
+                    parameter: Some("q".into()),
+                    severity: Some("high".into()),
+                    status: None,
+                    description: "Union-based injection.".into(),
+                    evidence: None,
+                    poc: None,
+                },
+            )
+            .unwrap();
+        store
+            .mark_coverage(crate::engagement::CoverageMark {
+                target: "example.com".into(),
+                endpoint: Some("/login".into()),
+                parameter: Some("q".into()),
+                vuln_class: "SQL Injection".into(),
+                status: None,
+                note: None,
+            })
+            .unwrap();
+        store.append_note("Scope is example.com only.").unwrap();
+
+        let cyber = cyber_chat(&project, None, "cyber");
+        let prompt = cyber.system_prompt();
+        let summary = crate::engagement::summary(&project);
+        assert!(summary.len() <= crate::engagement::SUMMARY_MAX_CHARS);
+        assert!(summary.contains("findings: 1 (suspected 1)"), "{summary}");
+        assert!(summary.contains("F-001 [suspected] sql-injection"), "{summary}");
+        assert!(summary.contains("coverage: 1 entries (tested 1)"), "{summary}");
+        assert!(summary.contains("classes: sql-injection 1"), "{summary}");
+        assert!(summary.contains("notes: 1"), "{summary}");
+        assert!(prompt.contains("Engagement state ("), "{prompt}");
+        assert!(prompt.contains(&summary), "{prompt}");
+        assert_eq!(prompt, cyber.system_prompt(), "unchanged state keeps the prompt stable");
+
+        // Non-cyber agents and the main chat do not get the summary.
+        let coder = cyber_chat(&project, None, "coder");
+        assert!(!coder.system_prompt().contains("Engagement state ("));
+        let mut main = Conversation::new(ProviderId::OpencodeGo, "deepseek-v4.1-flash", "high");
+        main.cwd = project.clone();
+        main.path = project.display().to_string();
+        assert!(!main.system_prompt().contains("Engagement state ("));
+
+        // CLI providers list the engagement tools only for cyber profiles.
+        let mut main_cli = Conversation::new(ProviderId::Claude, "claude-sonnet-5-6", "high");
+        main_cli.cwd = project.clone();
+        let main_prompt = main_cli.system_prompt();
+        assert!(!main_prompt.contains("- finding_save:"), "{main_prompt}");
+        assert!(!main_prompt.contains("Engagement state ("), "{main_prompt}");
+        let mut cyber_cli = Conversation::new(ProviderId::Claude, "claude-sonnet-5-6", "high");
+        cyber_cli.cwd = project.clone();
+        cyber_cli.agent = Some(crate::agents::AgentRole {
+            name: "cyber".into(),
+            prompt: "Audit.".into(),
+            tools: vec![
+                "bash",
+                "finding_save",
+                "finding_list",
+                "coverage_mark",
+                "coverage_list",
+                "engagement_note",
+                "budget_status",
+            ],
+            profile: Some("cyber".into()),
+        });
+        let cyber_prompt = cyber_cli.system_prompt();
+        assert!(cyber_prompt.contains("- finding_save:"), "{cyber_prompt}");
+        assert!(cyber_prompt.contains("- budget_status:"), "{cyber_prompt}");
+        assert!(cyber_prompt.contains("Engagement state ("), "{cyber_prompt}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
