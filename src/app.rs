@@ -509,7 +509,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 14] = [
+pub const SLASH_COMMANDS: [SlashCommand; 16] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
@@ -520,6 +520,8 @@ pub const SLASH_COMMANDS: [SlashCommand; 14] = [
     SlashCommand { name: "/usage", arg: None, description: "Show provider subscription usage" },
     SlashCommand { name: "/compact", arg: Some("[@model] [instructions]"), description: "Summarize the conversation to free up context" },
     SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
+    SlashCommand { name: "/stop", arg: None, description: "Engage the cyber kill switch (stops cyber tools and workers)" },
+    SlashCommand { name: "/resume", arg: None, description: "Release the cyber kill switch" },
     SlashCommand { name: "/commands", arg: None, description: "Open the command palette" },
     SlashCommand { name: "/help", arg: None, description: "Show commands and shortcuts" },
     SlashCommand { name: "/quit", arg: None, description: "Exit dani" },
@@ -631,6 +633,8 @@ pub struct App {
     pub usage_slots: [Slot; 2],
     /// Where the chat and tasks are saved.
     pub session: Option<ActiveSession>,
+    /// Set once the kill switch was noticed, so tasks are stopped once.
+    kill_switch_noticed: bool,
     pub theme_choice: usize,
     pub auth_status: [AuthStatus; 3],
     pub tick: u64,
@@ -790,6 +794,7 @@ impl App {
             usage: None,
             usage_slots: [Slot::default(), Slot::default()],
             session: None,
+            kill_switch_noticed: false,
             theme_choice,
             auth_status: ProviderId::ALL.map(auth::status),
             tick: 0,
@@ -945,6 +950,41 @@ impl App {
 
     /// Moves agents along and passes on what they need or report.
     pub fn poll_tasks(&mut self) {
+        let root = self.chat.cyber_state_root.clone();
+        let cwd = self.chat.cwd.clone();
+        let cyber_active = self.chat.is_cyber_profile()
+            || self.board.tasks.iter().any(|task| {
+                !matches!(
+                    task.state,
+                    crate::tasks::State::Done
+                        | crate::tasks::State::Stopped
+                        | crate::tasks::State::Failed
+                ) && task.steps.iter().any(|step| {
+                    step.worker
+                        .split(['#', '@'])
+                        .next()
+                        .is_some_and(|name| name == "cyber" || name.starts_with("cyber-"))
+                        || step.chat.as_ref().is_some_and(|chat| chat.is_cyber_profile())
+                })
+            });
+        let stopped = cyber_active
+            && (crate::governor::global_stop_active(&root)
+                || crate::governor::engagement_stop_active(&root, &cwd));
+        if stopped && !self.kill_switch_noticed {
+            self.kill_switch_noticed = true;
+            if self.chat.is_cyber_profile() && self.busy() {
+                self.interrupt();
+            }
+            // Local board polls and the detached runner observe the flag and
+            // stop cyber workers themselves; non-cyber work is untouched.
+            self.system(format!(
+                "Kill switch is active ({}); cyber tools and workers are stopped. \
+                 Resume with `/resume` or `dani cyber resume`.",
+                crate::governor::global_stop_path(&root).display()
+            ));
+        } else if !stopped {
+            self.kill_switch_noticed = false;
+        }
         if let Some(call) = self.chat.board_call.take() {
             let mut handled = false;
             if self.runner_enabled {
@@ -1102,6 +1142,43 @@ impl App {
     /// `/stop-tasks` stops them explicitly.
     fn quit(&mut self) {
         self.should_quit = true;
+    }
+
+    /// Engages the global cyber kill switch: writes the host-side STOP flag,
+    /// interrupts the active turn and stops every task/worker.
+    pub fn engage_kill_switch(&mut self) {
+        let root = self.chat.cyber_state_root.clone();
+        match crate::governor::set_global_stop(&root) {
+            Ok(path) => {
+                self.kill_switch_noticed = true;
+                if self.busy() {
+                    self.interrupt();
+                }
+                // Local board polls and the detached runner observe the STOP
+                // flag and stop cyber workers; non-cyber work is untouched.
+                self.system(format!(
+                    "Kill switch engaged ({}). Cyber tools and workers are stopped until \
+                     `/resume` or `dani cyber resume`.",
+                    path.display()
+                ));
+            }
+            Err(err) => self.system(format!("Could not engage kill switch: {err}")),
+        }
+    }
+
+    /// Releases the global kill switch and this project's engagement flag.
+    pub fn release_kill_switch(&mut self) {
+        let root = self.chat.cyber_state_root.clone();
+        let cwd = self.chat.cwd.clone();
+        match crate::governor::clear_global_stop(&root)
+            .and_then(|()| crate::governor::clear_engagement_stop(&root, &cwd))
+        {
+            Ok(()) => {
+                self.kill_switch_noticed = false;
+                self.system("Kill switch released.".to_string());
+            }
+            Err(err) => self.system(format!("Could not release kill switch: {err}")),
+        }
     }
 
     fn stop_all_tasks(&mut self) {
@@ -1706,6 +1783,11 @@ impl App {
 
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.show_tasks();
+            return;
+        }
+
+        if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.engage_kill_switch();
             return;
         }
 
@@ -2491,11 +2573,12 @@ impl App {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 if let Some(call) = chat.pending_tool.take() {
-                    chat.run_tool(call);
+                    chat.approve_tool(call);
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 if let Some(call) = chat.pending_tool.take() {
+                    chat.record_user_denial(&call);
                     chat.push_tool_result(format!("User denied {}.", call.name()));
                     chat.advance_tools();
                 }
@@ -2570,17 +2653,23 @@ impl App {
             return;
         }
         if outcome == Outcome::Submit {
-            chat.push_tool_result(prompt.result(provider));
+            let result = prompt.result(provider);
+            chat.finish_question_ticket(&result);
+            chat.push_tool_result(result);
             chat.advance_tools();
         } else if from_agent {
-            chat.push_tool_result(format!(
+            let declined = format!(
                 "{} Do nothing that needed their consent; otherwise take the sensible option \
                  and say so in your report.",
                 question::DECLINED
-            ));
+            );
+            chat.finish_question_ticket(&declined);
+            chat.push_tool_result(declined);
             chat.advance_tools();
         } else {
-            chat.push_tool_result(question::DECLINED.to_string());
+            let declined = question::DECLINED.to_string();
+            chat.finish_question_ticket(&declined);
+            chat.push_tool_result(declined);
             chat.tool_queue.clear();
         }
         self.agent_prompt = None;
@@ -2642,6 +2731,8 @@ impl App {
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
             "/quit" | "/exit" => self.quit(),
+            "/stop" => self.engage_kill_switch(),
+            "/resume" => self.release_kill_switch(),
             "/stop-tasks" => self.stop_all_tasks(),
             other => self.system(format!("Unknown command {other}. Try /help.")),
         }
@@ -2732,7 +2823,7 @@ impl App {
             self.system(format!("Session: {label}"));
         }
         self.system(
-            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /usage, /compact [@model] [instructions], /clear, /commands, /help, /quit, /exit. /settings holds task defaults and the OpenRouter API key. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Alt+G or clicking Jump to bottom jumps to bottom (Ctrl+Enter/Ctrl+End also jump to bottom), Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands."
+            "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /usage, /compact [@model] [instructions], /clear, /stop, /resume, /commands, /help, /quit, /exit. /settings holds task defaults and the OpenRouter API key. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Alt+G or clicking Jump to bottom jumps to bottom (Ctrl+Enter/Ctrl+End also jump to bottom), Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands, Ctrl+K cyber kill switch."
                 .to_string(),
         );
     }
@@ -2781,7 +2872,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 14);
+        assert_eq!(names("/").len(), 16);
         assert_eq!(names("/comp"), vec!["/compact"]);
         assert_eq!(names("/set"), vec!["/settings"]);
         assert_eq!(names("/sess"), vec!["/sessions"]);
@@ -4824,5 +4915,49 @@ mod herdr_tests {
         assert_eq!(app.herdr_status(), (HerdrState::Working, None));
         app.board.tasks[0].state = crate::tasks::State::NeedsYou;
         assert_eq!(app.herdr_status(), (HerdrState::Idle, None));
+    }
+}
+
+#[cfg(test)]
+mod governor_ui_tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn slash_stop_and_ctrl_k_engage_and_resume_the_kill_switch() {
+        let root = std::env::temp_dir().join(format!("dani-app-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new();
+        app.chat.cyber_state_root = root.clone();
+        app.chat.agent = Some(crate::agents::AgentRole {
+            name: "cyber".into(),
+            prompt: "Audit.".into(),
+            tools: Vec::new(),
+            profile: Some("cyber".into()),
+        });
+
+        app.run_command("/stop");
+        assert!(crate::governor::global_stop_active(&root));
+        assert!(
+            app.messages.last().unwrap().text.contains("Kill switch engaged"),
+            "{:?}",
+            app.messages.last().unwrap().text
+        );
+        assert!(
+            crate::ui::cyber_status(&app).unwrap().contains("KILL SWITCH ON"),
+            "{:?}",
+            crate::ui::cyber_status(&app)
+        );
+
+        app.run_command("/resume");
+        assert!(!crate::governor::global_stop_active(&root));
+        assert!(app.messages.last().unwrap().text.contains("Kill switch released"));
+        assert!(!crate::ui::cyber_status(&app).unwrap_or_default().contains("KILL SWITCH ON"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(crate::governor::global_stop_active(&root));
+        assert!(app.messages.last().unwrap().text.contains("Kill switch engaged"));
+        let _ = crate::governor::clear_global_stop(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

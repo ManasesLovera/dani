@@ -1961,6 +1961,23 @@ fn input_lines(
     (lines, cursor)
 }
 
+/// Cyber budget and kill-switch status shared by the status line and the
+/// sidebar.
+pub fn cyber_status(app: &App) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(status) = app.chat.budget_status() {
+        parts.push(status);
+    }
+    let root = &app.chat.cyber_state_root;
+    if (app.chat.is_cyber_profile() || !parts.is_empty())
+        && (crate::governor::global_stop_active(root)
+            || crate::governor::engagement_stop_active(root, &app.chat.cwd))
+    {
+        parts.push("KILL SWITCH ON".to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     let path = {
         let cwd = crate::app::cwd();
@@ -2014,6 +2031,11 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     if !rate.is_empty() {
         spans.push(separator());
         spans.push(Span::styled(rate, bold(Color::LightBlue)));
+    }
+
+    if let Some(cyber) = cyber_status(app) {
+        spans.push(separator());
+        spans.push(Span::styled(cyber, bold(Color::LightRed)));
     }
 
     Line::from(spans)

@@ -129,6 +129,21 @@ pub struct Scope {
     pub max_concurrency: Option<u32>,
     /// Wall-clock engagement budget, when configured.
     pub max_time: Option<Duration>,
+    /// Total network requests allowed for the engagement, when configured.
+    /// `0` refuses every request.
+    pub max_requests: Option<u64>,
+    /// Total admitted tool calls allowed for the engagement, when configured.
+    /// `0` refuses every tool call.
+    pub max_tool_calls: Option<u64>,
+    /// Total provider-reported output tokens allowed, when configured.
+    /// `0` stops the engagement before it starts.
+    pub max_tokens: Option<u64>,
+    /// Token-bucket burst capacity per host. Defaults to
+    /// `ceil(max_rate).max(1)` when `max_rate` is set.
+    pub max_burst: Option<u32>,
+    /// Maximum uniform jitter added after acquiring a rate token, in
+    /// milliseconds.
+    pub jitter_ms: Option<u64>,
 }
 
 impl Scope {
@@ -142,6 +157,15 @@ impl Scope {
     /// enforce it).
     pub fn methods_restricted(&self) -> bool {
         !self.methods.is_empty()
+    }
+
+    /// Effective token-bucket capacity per host, when `max_rate` is set.
+    pub fn effective_burst(&self) -> Option<u32> {
+        let rate = self.max_rate?;
+        Some(
+            self.max_burst
+                .unwrap_or_else(|| rate.ceil().clamp(1.0, f64::from(u32::MAX)) as u32),
+        )
     }
 
     pub fn port_allowed(&self, port: u16) -> bool {
@@ -461,6 +485,18 @@ pub fn import_engagement_in(
         let _ = fs::remove_file(&temporary);
         return Err(format!("cannot install {}: {err}", path.display()));
     }
+    // A fresh scope starts a fresh governor: reset counters and locks, but
+    // keep the append-only audit log (working data) and any kill switch flag.
+    for name in ["governor.json", "governor.lock"] {
+        let stale = dir.join(name);
+        match fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!("cannot reset {}: {err}", stale.display()));
+            }
+        }
+    }
     Ok(ImportedEngagement { id, path, engagement })
 }
 
@@ -625,10 +661,16 @@ struct RawScope {
     max_rate: Option<toml::Value>,
     max_concurrency: Option<toml::Value>,
     max_time: Option<toml::Value>,
+    max_requests: Option<toml::Value>,
+    max_tool_calls: Option<toml::Value>,
+    max_tokens: Option<toml::Value>,
+    max_burst: Option<toml::Value>,
+    jitter_ms: Option<toml::Value>,
 }
 
 impl RawScope {
-    fn has_network_or_budget_fields(&self) -> bool {
+    /// Fields that only make sense for a targeted (network) engagement.
+    fn has_network_fields(&self) -> bool {
         !self.allowed_hosts.is_empty()
             || !self.allowed_domains.is_empty()
             || !self.excluded_hosts.is_empty()
@@ -637,7 +679,9 @@ impl RawScope {
             || !self.methods.is_empty()
             || self.max_rate.is_some()
             || self.max_concurrency.is_some()
-            || self.max_time.is_some()
+            || self.max_requests.is_some()
+            || self.max_burst.is_some()
+            || self.jitter_ms.is_some()
     }
 }
 
@@ -664,13 +708,15 @@ pub fn parse_engagement(text: &str) -> Result<Engagement, String> {
         .map_err(|err| format!("approval: {err}"))?;
 
     if mode.is_source() {
-        if raw.scope.has_network_or_budget_fields() {
+        if raw.scope.has_network_fields() {
             return Err(
-                "source mode has no network scope; remove [scope] network and budget fields"
+                "source mode has no network scope; remove [scope] network fields (operational \
+                 budgets max_time, max_tool_calls and max_tokens are allowed)"
                     .to_string(),
             );
         }
-        return Ok(Engagement { id, name, mode, scope: Scope::default(), approval });
+        let scope = parse_source_scope(raw.scope)?;
+        return Ok(Engagement { id, name, mode, scope, approval });
     }
 
     let scope = parse_scope(raw.scope)?;
@@ -729,6 +775,17 @@ fn parse_scope(raw: RawScope) -> Result<Scope, String> {
     let max_rate = raw.max_rate.as_ref().map(parse_max_rate).transpose()?;
     let max_concurrency = raw.max_concurrency.as_ref().map(parse_max_concurrency).transpose()?;
     let max_time = raw.max_time.as_ref().map(parse_max_time_value).transpose()?;
+    let max_requests = parse_count_budget(raw.max_requests.as_ref(), "max_requests")?;
+    let max_tool_calls = parse_count_budget(raw.max_tool_calls.as_ref(), "max_tool_calls")?;
+    let max_tokens = parse_count_budget(raw.max_tokens.as_ref(), "max_tokens")?;
+    let max_burst = raw.max_burst.as_ref().map(parse_max_burst).transpose()?;
+    let jitter_ms = raw.jitter_ms.as_ref().map(parse_jitter_ms).transpose()?;
+    if max_burst.is_some() && max_rate.is_none() {
+        return Err("max_burst requires max_rate".to_string());
+    }
+    if jitter_ms.is_some() && max_rate.is_none() {
+        return Err("jitter_ms requires max_rate".to_string());
+    }
 
     Ok(Scope {
         allowed_hosts,
@@ -740,7 +797,20 @@ fn parse_scope(raw: RawScope) -> Result<Scope, String> {
         max_rate,
         max_concurrency,
         max_time,
+        max_requests,
+        max_tool_calls,
+        max_tokens,
+        max_burst,
+        jitter_ms,
     })
+}
+
+/// Operational budgets allowed in source-audit mode (no network scope).
+fn parse_source_scope(raw: RawScope) -> Result<Scope, String> {
+    let max_time = raw.max_time.as_ref().map(parse_max_time_value).transpose()?;
+    let max_tool_calls = parse_count_budget(raw.max_tool_calls.as_ref(), "max_tool_calls")?;
+    let max_tokens = parse_count_budget(raw.max_tokens.as_ref(), "max_tokens")?;
+    Ok(Scope { max_time, max_tool_calls, max_tokens, ..Scope::default() })
 }
 
 /// Canonicalizes an IP: IPv4-mapped IPv6 (`::ffff:10.0.0.1`) becomes IPv4.
@@ -1053,6 +1123,39 @@ fn parse_max_time_value(value: &toml::Value) -> Result<Duration, String> {
     }
 }
 
+/// Count budgets (`max_requests`, `max_tool_calls`, `max_tokens`) accept zero
+/// to refuse that resource outright.
+fn parse_count_budget(value: Option<&toml::Value>, field: &str) -> Result<Option<u64>, String> {
+    match value {
+        None => Ok(None),
+        Some(toml::Value::Integer(number)) if *number >= 0 => Ok(Some(*number as u64)),
+        Some(toml::Value::Integer(number)) => Err(format!(
+            "{field} must be zero or a positive integer, got {number}"
+        )),
+        Some(other) => Err(format!("{field} must be an integer, got {other}")),
+    }
+}
+
+fn parse_max_burst(value: &toml::Value) -> Result<u32, String> {
+    match value {
+        toml::Value::Integer(number) if *number >= 1 && *number <= i64::from(u32::MAX) => {
+            Ok(*number as u32)
+        }
+        other => Err(format!(
+            "max_burst must be an integer of at least 1, got {other}"
+        )),
+    }
+}
+
+fn parse_jitter_ms(value: &toml::Value) -> Result<u64, String> {
+    match value {
+        toml::Value::Integer(number) if (0..=60_000).contains(number) => Ok(*number as u64),
+        other => Err(format!(
+            "jitter_ms must be an integer between 0 and 60000, got {other}"
+        )),
+    }
+}
+
 /// Parses a duration: an integer number of seconds or a sequence such as
 /// `30m`, `1h30m` or `2d`.
 pub fn parse_duration(raw: &str) -> Result<Duration, String> {
@@ -1331,6 +1434,12 @@ max_time = "1h30m"
         assert!(scope.max_rate.is_none());
         assert!(scope.max_concurrency.is_none());
         assert!(scope.max_time.is_none());
+        assert!(scope.max_requests.is_none());
+        assert!(scope.max_tool_calls.is_none());
+        assert!(scope.max_tokens.is_none());
+        assert!(scope.max_burst.is_none());
+        assert!(scope.jitter_ms.is_none());
+        assert!(scope.effective_burst().is_none());
         assert!(scope.port_allowed(80) && scope.port_allowed(443));
         assert!(!scope.port_allowed(8080));
     }
@@ -1352,12 +1461,79 @@ max_time = "1h30m"
             "methods = [\"GET\"]",
             "max_rate = 1.0",
             "max_concurrency = 1",
-            "max_time = \"1m\"",
+            "max_requests = 10",
+            "max_burst = 2",
+            "jitter_ms = 10",
         ] {
             let err = parse_engagement(&format!("mode = \"source\"\n[scope]\n{field}\n"))
                 .expect_err(field);
             assert!(err.contains("source mode has no network scope"), "{field}: {err}");
         }
+        // Operational budgets stay available in source mode.
+        let scope = parse(
+            "mode = \"source\"\n[scope]\nmax_time = \"30m\"\nmax_tool_calls = 10\n\
+             max_tokens = 0\n",
+        )
+        .scope;
+        assert_eq!(scope.max_time, Some(Duration::from_secs(1800)));
+        assert_eq!(scope.max_tool_calls, Some(10));
+        assert_eq!(scope.max_tokens, Some(0));
+        assert!(scope.allowed_hosts.is_empty());
+    }
+
+    #[test]
+    fn parses_operational_budgets_and_rejects_invalid_values() {
+        let scope = targeted(
+            r#"
+allowed_hosts = ["a.test"]
+max_rate = 5
+max_burst = 8
+jitter_ms = 250
+max_requests = 100
+max_tool_calls = 0
+max_tokens = 500
+"#,
+        );
+        assert_eq!(scope.max_rate, Some(5.0));
+        assert_eq!(scope.max_burst, Some(8));
+        assert_eq!(scope.effective_burst(), Some(8));
+        assert_eq!(scope.jitter_ms, Some(250));
+        assert_eq!(scope.max_requests, Some(100));
+        assert_eq!(scope.max_tool_calls, Some(0));
+        assert_eq!(scope.max_tokens, Some(500));
+
+        // Default burst is ceil(max_rate), at least 1.
+        let scope = targeted("allowed_hosts = [\"a.test\"]\nmax_rate = 2.5\n");
+        assert_eq!(scope.effective_burst(), Some(3));
+        let scope = targeted("allowed_hosts = [\"a.test\"]\nmax_rate = 0.4\n");
+        assert_eq!(scope.effective_burst(), Some(1));
+
+        let cases = [
+            ("max_requests = -1", "max_requests must be zero or a positive integer"),
+            ("max_requests = \"10\"", "max_requests must be an integer"),
+            ("max_tool_calls = -2", "max_tool_calls must be zero or a positive integer"),
+            ("max_tool_calls = 1.5", "max_tool_calls must be an integer"),
+            ("max_tokens = -1", "max_tokens must be zero or a positive integer"),
+            ("max_tokens = true", "max_tokens must be an integer"),
+            ("max_burst = 0", "max_burst must be an integer of at least 1"),
+            ("max_burst = 2", "max_burst requires max_rate"),
+            ("jitter_ms = 60001", "jitter_ms must be an integer between 0 and 60000"),
+            ("jitter_ms = -1", "jitter_ms must be an integer between 0 and 60000"),
+            ("jitter_ms = 5", "jitter_ms requires max_rate"),
+        ];
+        for (field, expected) in cases {
+            let err = parse_engagement(&format!(
+                "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"a.test\"]\n{field}\n"
+            ))
+            .expect_err(field);
+            assert!(err.contains(expected), "{field}: expected {expected:?} in {err:?}");
+        }
+        // max_burst and jitter_ms are accepted alongside max_rate.
+        let scope = targeted(
+            "allowed_hosts = [\"a.test\"]\nmax_rate = 1.0\nmax_burst = 1\njitter_ms = 0\n",
+        );
+        assert_eq!(scope.effective_burst(), Some(1));
+        assert_eq!(scope.jitter_ms, Some(0));
     }
 
     #[test]
