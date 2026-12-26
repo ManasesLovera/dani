@@ -39,7 +39,7 @@ Use v4.0 when requested or when the report consumer expects it; cite the version
 
 `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H`
 
-Optional metrics follow the spec order: Threat `E`, then Environmental (`CR`, `IR`, `AR`, `MAV`, `MAC`, `MAT`, `MPR`, `MUI`, `MVC`, `MVI`, `MVA`, `MSC`, `MSI`, `MSA`), then Supplemental (`S`, `P`, `U`, `RE`, `V`). Omit values equal to their default rather than inventing shortcuts.
+Optional metrics follow the spec order: Threat `E`, then Environmental (`CR`, `IR`, `AR`, `MAV`, `MAC`, `MAT`, `MPR`, `MUI`, `MVC`, `MVI`, `MVA`, `MSC`, `MSI`, `MSA`), then Supplemental (`S` Safety, `AU` Automatable, `R` Recovery, `V` Value Density, `RE` Vulnerability Response Effort, `U` Provider Urgency). Omit values equal to their default rather than inventing shortcuts.
 
 Nomenclature: `CVSS-B` (base only), `CVSS-BT` (base + threat), `CVSS-BE` (base + environmental), `CVSS-BTE` (all). v4.0 scoring requires the official FIRST calculator/lookup (macro-vector/interpolation), not a hand formula; if no helper is available, state the vector and say the score was not computed. Severity ranges match v3.1 labels.
 
