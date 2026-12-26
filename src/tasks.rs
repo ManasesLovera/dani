@@ -2399,6 +2399,9 @@ pub struct MessageState {
     pub at: Option<String>,
     #[serde(default)]
     pub by: Option<String>,
+    /// Framing nonce for an untrusted tool result; `text` stays raw.
+    #[serde(default)]
+    pub untrusted_nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2448,6 +2451,7 @@ impl ChatState {
                     finish_reason: message.finish_reason.clone(),
                     at: message.at.clone(),
                     by: message.by.clone(),
+                    untrusted_nonce: message.untrusted_nonce.clone(),
                 })
                 .collect(),
             context_used_pct: chat.context_used_pct,
@@ -2475,6 +2479,7 @@ impl ChatState {
                 finish_reason: message.finish_reason.clone(),
                 at: message.at.clone(),
                 by: message.by.clone(),
+                untrusted_nonce: message.untrusted_nonce.clone(),
             })
             .collect()
     }
@@ -6544,6 +6549,19 @@ pub mod tests {
         });
         chat.sandbox_prompt = Some(crate::tools::ToolCall::Bash { command: "echo hi".into() });
         chat.sandbox_consent = crate::sandbox::Consent::Stopped;
+        let nonce = "ab".repeat(crate::untrusted::NONCE_BYTES);
+        chat.messages.push(ChatMessage {
+            role: Role::Tool,
+            text: "target output".into(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            native: false,
+            finish_reason: None,
+            at: None,
+            by: None,
+            untrusted_nonce: Some(nonce.clone()),
+        });
 
         let state = ChatState::from_conversation(&chat);
         let encoded = serde_json::to_string(&state).unwrap();
@@ -6555,15 +6573,30 @@ pub mod tests {
         );
         assert_eq!(restored.sandbox_consent, crate::sandbox::Consent::Stopped);
         assert!(restored.is_cyber_profile());
+        assert_eq!(
+            restored.messages.last().and_then(|message| message.untrusted_nonce.clone()),
+            Some(nonce.clone())
+        );
+        let framed = crate::untrusted::frame(&nonce, "target output");
+        assert!(
+            restored
+                .chat_history()
+                .iter()
+                .any(|turn| turn.text == format!("Tool result:\n{framed}")),
+            "the framing nonce survives session round-trips"
+        );
 
-        // A session written before the sandbox fields existed still loads.
+        // A session written before the sandbox and framing fields existed
+        // still loads.
         let mut value = serde_json::to_value(&state).unwrap();
         let object = value.as_object_mut().unwrap();
         object.remove("sandbox_prompt");
         object.remove("sandbox_consent");
+        object["messages"][0].as_object_mut().unwrap().remove("untrusted_nonce");
         let old: ChatState = serde_json::from_value(value).unwrap();
         assert!(old.sandbox_prompt.is_none());
         assert_eq!(old.sandbox_consent, crate::sandbox::Consent::Unasked);
+        assert!(old.messages[0].untrusted_nonce.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -714,6 +714,7 @@ mod tests {
                 finish_reason: None,
                 at: None,
                 by: None,
+                untrusted_nonce: None,
             });
         }
     }
