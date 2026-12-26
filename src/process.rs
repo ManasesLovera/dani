@@ -121,9 +121,15 @@ pub struct Output {
 }
 
 /// Reads a pipe on its own thread into a buffer that can be read at any time.
-fn collect(pipe: Option<impl Read + Send + 'static>) -> (Arc<Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
+/// Bytes past `max` are drained and dropped, which sets the returned flag.
+fn collect(
+    pipe: Option<impl Read + Send + 'static>,
+    max: usize,
+) -> (Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let shared = buffer.clone();
+    let cut = Arc::new(AtomicBool::new(false));
+    let over = cut.clone();
     let handle = thread::spawn(move || {
         let Some(mut pipe) = pipe else { return };
         let mut chunk = [0u8; 8192];
@@ -132,20 +138,36 @@ fn collect(pipe: Option<impl Read + Send + 'static>) -> (Arc<Mutex<Vec<u8>>>, th
                 break;
             }
             if let Ok(mut buffer) = shared.lock() {
-                buffer.extend_from_slice(&chunk[..count]);
+                let keep = count.min(max.saturating_sub(buffer.len()));
+                buffer.extend_from_slice(&chunk[..keep]);
+                if keep < count {
+                    over.store(true, Ordering::Relaxed);
+                }
             }
         }
     });
-    (buffer, handle)
+    (buffer, cut, handle)
 }
 
 /// Runs a command to its end, or kills it on `cancel` or after `limit`; a
 /// timeout reports exit code 124, as `timeout` does.
 pub fn output(command: &mut Command, limit: Duration, cancel: &AtomicBool) -> io::Result<Output> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    output_bounded(command, Stdio::null(), limit, cancel, usize::MAX).map(|(done, _)| done)
+}
+
+/// Like `output`, reading `stdin` and keeping at most `max` bytes of stdout and
+/// of stderr; the flag says whether stdout was cut.
+pub fn output_bounded(
+    command: &mut Command,
+    stdin: Stdio,
+    limit: Duration,
+    cancel: &AtomicBool,
+    max: usize,
+) -> io::Result<(Output, bool)> {
+    command.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut group = spawn(command)?;
-    let (stdout, out_reader) = collect(group.stdout.take());
-    let (stderr, err_reader) = collect(group.stderr.take());
+    let (stdout, cut, out_reader) = collect(group.stdout.take(), max);
+    let (stderr, _, err_reader) = collect(group.stderr.take(), max);
 
     let started = Instant::now();
     let mut timed_out = false;
@@ -170,11 +192,12 @@ pub fn output(command: &mut Command, limit: Duration, cancel: &AtomicBool) -> io
         thread::sleep(Duration::from_millis(2));
     }
     let take = |buffer: &Mutex<Vec<u8>>| buffer.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
-    Ok(Output {
+    let done = Output {
         code: if timed_out { Some(124) } else { status.code() },
         stdout: take(&stdout),
         stderr: take(&stderr),
-    })
+    };
+    Ok((done, cut.load(Ordering::Relaxed)))
 }
 
 #[cfg(test)]
@@ -185,6 +208,17 @@ mod tests {
         let mut command = Command::new("sh");
         command.arg("-c").arg(script);
         command
+    }
+
+    #[test]
+    fn bounded_output_reads_stdin_and_marks_what_it_cut() {
+        let never = AtomicBool::new(false);
+        let limit = Duration::from_secs(20);
+        let run = |script: &str, max| output_bounded(&mut shell(script), Stdio::null(), limit, &never, max).unwrap();
+        let (done, cut) = run("head -c 100000 /dev/zero", 10);
+        assert_eq!((done.code, done.stdout.len(), cut), (Some(0), 10, true));
+        let (done, cut) = run("echo hi", 10);
+        assert_eq!((done.stdout, cut), (b"hi\n".to_vec(), false));
     }
 
     #[test]
