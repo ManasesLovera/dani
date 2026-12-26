@@ -561,6 +561,17 @@ fn detail(call: &ToolCall) -> String {
             let ids: Vec<String> = tasks.iter().map(usize::to_string).collect();
             format!("task {}", ids.join(", "))
         }
+        ToolCall::FindingSave { id, title, .. } => match id {
+            Some(id) => format!("{id} · {title}"),
+            None => title.clone(),
+        },
+        ToolCall::FindingList { .. } | ToolCall::CoverageList { .. } | ToolCall::BudgetStatus => {
+            call.summary()
+        }
+        ToolCall::CoverageMark { target, vuln_class, .. } => {
+            format!("{target} · {vuln_class}")
+        }
+        ToolCall::EngagementNote { .. } => call.summary(),
     }
 }
 
@@ -613,6 +624,12 @@ fn failed(call: &ToolCall, text: &str) -> bool {
                     || (text.starts_with("HTTP ") && text.contains(&format!(" for {url}: ")))
             }
             ToolCall::AskUser { .. } => false,
+            ToolCall::FindingSave { .. }
+            | ToolCall::FindingList { .. }
+            | ToolCall::CoverageMark { .. }
+            | ToolCall::CoverageList { .. }
+            | ToolCall::EngagementNote { .. }
+            | ToolCall::BudgetStatus => starts(&["Engagement state error", "Error: "]),
             _ => starts(&["Error: "]),
         }
 }
