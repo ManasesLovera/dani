@@ -606,6 +606,12 @@ fn detail(call: &ToolCall) -> String {
             Some(format) => format.clone(),
             None => "markdown + sarif".to_string(),
         },
+        ToolCall::SuppressionPropose { .. }
+        | ToolCall::SuppressionAdd { .. }
+        | ToolCall::SuppressionAccept { .. }
+        | ToolCall::SuppressionReject { .. }
+        | ToolCall::SuppressionList { .. }
+        | ToolCall::SuppressionRevoke { .. } => call.summary(),
     }
 }
 
@@ -665,7 +671,13 @@ fn failed(call: &ToolCall, text: &str) -> bool {
             | ToolCall::EngagementNote { .. }
             | ToolCall::BudgetStatus
             | ToolCall::CoverageClaim { .. }
-            | ToolCall::WriteReport { .. } => starts(&["Engagement state error", "Error: "]),
+            | ToolCall::WriteReport { .. }
+            | ToolCall::SuppressionPropose { .. }
+            | ToolCall::SuppressionAdd { .. }
+            | ToolCall::SuppressionAccept { .. }
+            | ToolCall::SuppressionReject { .. }
+            | ToolCall::SuppressionList { .. }
+            | ToolCall::SuppressionRevoke { .. } => starts(&["Engagement state error", "Error: "]),
             ToolCall::TriageSave { .. } | ToolCall::TriageFindings { .. } => starts(&["Error: "]),
             // Only the first line is dani's; later ones quote target output.
             ToolCall::ValidateFinding { .. } => !text.lines().next().is_some_and(|line| {

@@ -948,6 +948,35 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             hash_bytes(hash, &jitter_ms.unwrap_or(0).to_le_bytes());
         }
         ToolCall::WriteReport { format } => hash_opt_str(hash, format.as_deref()),
+        ToolCall::SuppressionPropose { finding, rule, path, target, reason, expires_at, author } => {
+            hash_opt_str(hash, finding.as_deref());
+            hash_opt_str(hash, rule.as_deref());
+            hash_opt_str(hash, path.as_deref());
+            hash_opt_str(hash, target.as_deref());
+            hash_preview(hash, reason);
+            hash_opt_str(hash, expires_at.as_deref());
+            hash_str(hash, author);
+        }
+        ToolCall::SuppressionAdd { finding, rule, path, target, reason, expires_at } => {
+            hash_opt_str(hash, finding.as_deref());
+            hash_opt_str(hash, rule.as_deref());
+            hash_opt_str(hash, path.as_deref());
+            hash_opt_str(hash, target.as_deref());
+            hash_preview(hash, reason);
+            hash_opt_str(hash, expires_at.as_deref());
+        }
+        ToolCall::SuppressionAccept { id, expires_at } => {
+            hash_str(hash, id);
+            hash_opt_str(hash, expires_at.as_deref());
+        }
+        ToolCall::SuppressionReject { id } | ToolCall::SuppressionRevoke { id } => {
+            hash_str(hash, id);
+        }
+        ToolCall::SuppressionList { status, finding, limit } => {
+            hash_opt_str(hash, status.as_deref());
+            hash_opt_str(hash, finding.as_deref());
+            hash_opt_usize(hash, *limit);
+        }
     }
 }
 

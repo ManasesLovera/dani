@@ -700,9 +700,15 @@ fn template_match(path: &Path, cyber: &Path) -> bool {
         return false;
     };
     let parts: Vec<&std::ffi::OsStr> = relative.iter().collect();
+    // Import templates are trusted-scope inputs; suppressions.jsonl holds
+    // operator-only accepted-risk decisions (T22). Both are refused to model
+    // file tools, while findings/coverage/notes remain writable working data.
+    let protected = |name: &std::ffi::OsStr| {
+        name == "engagement.toml" || name == "suppressions.jsonl"
+    };
     match parts.as_slice() {
-        [file] => *file == "engagement.toml",
-        [dir, file] => !dir.is_empty() && *file == "engagement.toml",
+        [file] => protected(file),
+        [dir, file] => !dir.is_empty() && protected(file),
         _ => false,
     }
 }
@@ -2411,6 +2417,28 @@ methods = ["POST"]"#,
         assert!(!is_protected_control_path(&state, &project, Path::new(".dani/cyber/acme/notes.md")));
         assert!(!is_protected_control_path(&state, &project, Path::new(".dani/cyber/acme/evidence/x.txt")));
         assert!(!is_protected_control_path(&state, &project, Path::new(".dani/agents/auditor.md")));
+        // The suppression registry is operator-only and never model-writable.
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            Path::new(".dani/cyber/suppressions.jsonl")
+        ));
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            Path::new(".dani/cyber/acme/suppressions.jsonl")
+        ));
+        assert!(is_protected_control_path(
+            &state,
+            &project,
+            &project.join(".dani/cyber/acme/suppressions.jsonl")
+        ));
+        std::os::unix::fs::symlink(
+            project.join(".dani/cyber/acme/suppressions.jsonl"),
+            project.join("registry-alias.txt"),
+        )
+        .unwrap();
+        assert!(is_protected_control_path(&state, &project, Path::new("registry-alias.txt")));
         let _ = fs::remove_dir_all(&root);
     }
 

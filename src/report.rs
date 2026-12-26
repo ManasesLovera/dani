@@ -3,9 +3,12 @@
 //! pass applied to every exported document.
 //!
 //! The report is built from engagement working data only (`findings.jsonl`,
-//! `coverage.jsonl`, `budget.json`, `toolchain.json`, `evidence/`, `pocs/`
-//! and `runs/`). It makes no network requests and prints no wall-clock time,
-//! so identical inputs produce identical documents.
+//! `coverage.jsonl`, `suppressions.jsonl`, `budget.json`, `toolchain.json`,
+//! `evidence/`, `pocs/` and `runs/`). It makes no network requests and prints
+//! no wall-clock time, so identical inputs (and expiry state at export time)
+//! produce identical documents. Suppressions and accepted risks appear in
+//! their own section, indexed by finding, and never remove a finding; the
+//! not-covered section keeps accepted-risk cells apart from untested gaps.
 //!
 //! Honesty rules: validated/confirmed findings are separated from suspected
 //! ones and false positives are listed apart from active findings; a finding
@@ -25,6 +28,7 @@ use serde_json::{Value, json};
 use crate::triage::{Anchoring, TriageRecord, TriageVerdict};
 use crate::engagement::{Budget, CoverageEntry, Finding, FindingStatus, engagement_dir};
 use crate::finding::{CheckRecord, MAX_EVIDENCE_BYTES, MAX_SCRIPT_BYTES, resolve_artifact};
+use crate::suppression::{EffectiveStatus, FindingState, Suppression};
 use crate::scope::{Engagement, HostRule, Mode, Scenario, Scope};
 
 /// Supported report formats.
@@ -65,6 +69,11 @@ pub struct Counts {
     pub false_positive: usize,
     pub coverage: usize,
     pub not_covered: usize,
+    /// Coverage cells explicitly marked `suppressed` (accepted risk), kept
+    /// apart from untested gaps.
+    pub suppressed_coverage: usize,
+    /// Findings matched by an active accepted-risk suppression.
+    pub accepted_risks: usize,
 }
 
 /// Everything the report is generated from.
@@ -76,6 +85,7 @@ pub struct ReportData {
     pub coverage: Vec<CoverageEntry>,
     pub budget: Option<Budget>,
     pub toolchain: Option<crate::toolchain::Report>,
+    pub suppressions: Vec<Suppression>,
 }
 
 impl ReportData {
@@ -95,6 +105,7 @@ impl ReportData {
         let coverage = read_jsonl(&dir.join("coverage.jsonl"))?;
         let budget = read_json_file(&dir.join("budget.json"))?;
         let toolchain = read_json_file(&dir.join("toolchain.json"))?;
+        let suppressions = crate::suppression::load_from_dir(dir)?;
         Ok(ReportData {
             dir: dir.to_path_buf(),
             engagement,
@@ -102,6 +113,7 @@ impl ReportData {
             coverage,
             budget,
             toolchain,
+            suppressions,
         })
     }
 }
@@ -243,10 +255,12 @@ pub fn cvss_base_score(vector: &str) -> Result<f64, String> {
 
 /// Counts findings by status and coverage gaps.
 pub fn counts(data: &ReportData) -> Counts {
+    let now = crate::engagement::unix_now();
     let mut counts = Counts {
         findings: data.findings.len(),
         coverage: data.coverage.len(),
-        not_covered: not_covered(data).len(),
+        not_covered: not_covered(data, now).len(),
+        suppressed_coverage: suppressed_coverage(data, now).len(),
         ..Counts::default()
     };
     for finding in &data.findings {
@@ -255,6 +269,9 @@ pub fn counts(data: &ReportData) -> Counts {
             FindingStatus::Confirmed => counts.confirmed += 1,
             FindingStatus::Suspected => counts.suspected += 1,
             FindingStatus::FalsePositive => counts.false_positive += 1,
+        }
+        if has_active_suppression(&data.suppressions, finding, now) {
+            counts.accepted_risks += 1;
         }
     }
     counts
@@ -515,12 +532,140 @@ fn period(data: &ReportData) -> Option<(String, String)> {
     }
 }
 
-/// Coverage ledger cells that are not marked `tested`, in ledger order.
-fn not_covered(data: &ReportData) -> Vec<&CoverageEntry> {
+fn normalize_status(status: &str) -> String {
+    status.trim().to_ascii_lowercase().replace(['_', ' '], "-")
+}
+
+/// Coverage statuses an agent may use to claim a cell is an accepted risk.
+/// Such a claim only counts when backed by an active, operator-accepted
+/// suppression (see `coverage_backed_by_accepted`).
+fn claims_suppressed(entry: &CoverageEntry) -> bool {
+    matches!(
+        normalize_status(&entry.status).as_str(),
+        "suppressed" | "accepted-risk" | "risk-accepted"
+    )
+}
+
+fn note_suppression_ids(note: &str) -> Vec<String> {
+    note.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+        .filter(|token| {
+            token.len() > 2
+                && token[..2].eq_ignore_ascii_case("S-")
+                && token[2..].bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn normalize_cover_text(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase().replace('\\', "/")
+}
+
+/// True when `entry` is backed by an active, unexpired operator-accepted
+/// suppression: the note names its id (`S-001`) or its scope matches the
+/// coverage cell (a finding with the same normalized key, or a rule scope
+/// matching the target and path/class/parameter).
+fn coverage_backed_by_accepted(data: &ReportData, entry: &CoverageEntry, now: u64) -> bool {
+    let active: Vec<&Suppression> = data
+        .suppressions
+        .iter()
+        .filter(|suppression| suppression.effective_status(now) == EffectiveStatus::Accepted)
+        .collect();
+    if active.is_empty() {
+        return false;
+    }
+    let ids = note_suppression_ids(&entry.note);
+    let cell = crate::engagement::CoverageKey::new(
+        &entry.target,
+        Some(&entry.endpoint),
+        Some(&entry.parameter),
+        &entry.vuln_class,
+    );
+    for suppression in active {
+        if ids.iter().any(|id| id.eq_ignore_ascii_case(&suppression.id)) {
+            return true;
+        }
+        match &suppression.scope {
+            crate::suppression::Scope::Finding { id } => {
+                let Some(finding) =
+                    data.findings.iter().find(|finding| finding.id.eq_ignore_ascii_case(id))
+                else {
+                    continue;
+                };
+                let key = crate::engagement::CoverageKey::new(
+                    &finding.target,
+                    Some(&finding.endpoint),
+                    Some(&finding.parameter),
+                    &finding.vuln_class,
+                );
+                if key == cell {
+                    return true;
+                }
+            }
+            crate::suppression::Scope::Rule { rule, path, target, .. } => {
+                if !target.trim().is_empty()
+                    && normalize_cover_text(target) != normalize_cover_text(&entry.target)
+                {
+                    continue;
+                }
+                let rule_class =
+                    crate::engagement::CoverageKey::new("x", None, None, rule).vuln_class;
+                let rule_matches = rule.eq_ignore_ascii_case(entry.parameter.trim())
+                    || rule_class == cell.vuln_class;
+                if !rule_matches {
+                    continue;
+                }
+                if !path.trim().is_empty() {
+                    let path = normalize_cover_text(path);
+                    let endpoint = normalize_cover_text(&entry.endpoint);
+                    if endpoint != path
+                        && !endpoint.starts_with(&format!("{path}:"))
+                        && !endpoint.starts_with(&format!("{path}::"))
+                    {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Coverage cells an agent marked suppressed that are backed by an active,
+/// unexpired operator-accepted suppression. Unbacked claims stay untested
+/// gaps with their raw status.
+fn suppressed_coverage(data: &ReportData, now: u64) -> Vec<&CoverageEntry> {
     data.coverage
         .iter()
-        .filter(|entry| entry.status != "tested")
+        .filter(|entry| claims_suppressed(entry) && coverage_backed_by_accepted(data, entry, now))
         .collect()
+}
+
+/// Coverage ledger cells that are neither `tested` nor backed suppressed
+/// (accepted risk), in ledger order.
+fn not_covered(data: &ReportData, now: u64) -> Vec<&CoverageEntry> {
+    data.coverage
+        .iter()
+        .filter(|entry| {
+            entry.status != "tested"
+                && !(claims_suppressed(entry) && coverage_backed_by_accepted(data, entry, now))
+        })
+        .collect()
+}
+
+fn has_active_suppression(entries: &[Suppression], finding: &Finding, now: u64) -> bool {
+    entries.iter().any(|entry| {
+        entry.matches(finding) && entry.effective_status(now) == EffectiveStatus::Accepted
+    })
+}
+
+fn finding_suppression_states(
+    entries: &[Suppression],
+    finding: &Finding,
+    now: u64,
+) -> Vec<FindingState> {
+    crate::suppression::finding_states(entries, finding, now)
 }
 
 fn scope_list_hosts(hosts: &[HostRule]) -> String {
@@ -679,13 +824,21 @@ fn push_triage(out: &mut String, triage: &TriageRecord) {
     out.push('\n');
 }
 
-fn push_finding(out: &mut String, finding: &Finding) {
+fn push_finding(
+    out: &mut String,
+    finding: &Finding,
+    suppressions: &[Suppression],
+    now: u64,
+) {
     out.push_str(&format!(
         "### {}: {}\n\n",
         inline(&redact_text(&finding.id)),
         inline(&redact_text(&finding.title))
     ));
     out.push_str(&format!("- Status: {}\n", finding.status.as_str()));
+    for state in finding_suppression_states(suppressions, finding, now) {
+        out.push_str(&format!("- Suppression: {}\n", inline(&redact_text(&state.label()))));
+    }
     out.push_str(&format!("- Class: {}\n", or_not_recorded(&finding.vuln_class)));
     out.push_str(&format!("- Severity: {}\n", or_not_recorded(&finding.severity)));
     out.push_str(&format!("- Effective severity: {}\n", effective_severity(finding)));
@@ -838,6 +991,7 @@ fn push_check(out: &mut String, label: &str, check: &CheckRecord) {
 pub fn markdown(data: &ReportData) -> String {
     let mut out = String::from("# Security assessment report\n\n");
     let counts = counts(data);
+    let now = crate::engagement::unix_now();
     let active: Vec<&Finding> = data
         .findings
         .iter()
@@ -903,10 +1057,27 @@ pub fn markdown(data: &ReportData) -> String {
             refuted.len()
         ));
     }
+    let group_count = |wanted: EffectiveStatus| {
+        data.suppressions
+            .iter()
+            .filter(|entry| entry.effective_status(now) == wanted)
+            .count()
+    };
     out.push_str(&format!(
-        "- Coverage: {} recorded cells, {} tested, {} not covered\n",
+        "- Suppressions: {} active accepted risk(s), {} proposed, {} expired, {} rejected, {} revoked\n",
+        group_count(EffectiveStatus::Accepted),
+        group_count(EffectiveStatus::Proposed),
+        group_count(EffectiveStatus::Expired),
+        group_count(EffectiveStatus::Rejected),
+        group_count(EffectiveStatus::Revoked)
+    ));
+    out.push_str(&format!(
+        "- Coverage: {} recorded cells, {} tested, {} suppressed (accepted risk), {} not covered\n",
         counts.coverage,
-        counts.coverage.saturating_sub(counts.not_covered),
+        counts.coverage
+            .saturating_sub(counts.not_covered)
+            .saturating_sub(counts.suppressed_coverage),
+        counts.suppressed_coverage,
         counts.not_covered
     ));
     out.push_str(&format!(
@@ -970,7 +1141,7 @@ pub fn markdown(data: &ReportData) -> String {
         out.push_str("None.\n\n");
     } else {
         for finding in validated.into_iter().chain(confirmed) {
-            push_finding(&mut out, finding);
+            push_finding(&mut out, finding, &data.suppressions, now);
         }
     }
     out.push_str("### Suspected findings (not validated)\n\n");
@@ -978,7 +1149,7 @@ pub fn markdown(data: &ReportData) -> String {
         out.push_str("None.\n\n");
     } else {
         for finding in &suspected {
-            push_finding(&mut out, finding);
+            push_finding(&mut out, finding, &data.suppressions, now);
         }
     }
     if !refuted.is_empty() {
@@ -988,7 +1159,7 @@ pub fn markdown(data: &ReportData) -> String {
              `dani cyber requeue <id> --reason <why>`.\n\n",
         );
         for finding in &refuted {
-            push_finding(&mut out, finding);
+            push_finding(&mut out, finding, &data.suppressions, now);
         }
     }
     out.push_str("### False positives\n\n");
@@ -1001,8 +1172,76 @@ pub fn markdown(data: &ReportData) -> String {
         out.push_str("None.\n\n");
     } else {
         for finding in &false_positives {
-            push_finding(&mut out, finding);
+            push_finding(&mut out, finding, &data.suppressions, now);
         }
+    }
+
+    // Suppressions and accepted risks
+    out.push_str("## Suppressions and accepted risks\n\n");
+    out.push_str(
+        "Source annotations (`dani-ignore`, `cyber-safe`) are claims to verify, never \
+         suppressors: deterministic built-in rule hits stay reported. Only an operator-accepted, \
+         unexpired entry suppresses anything, and accepted risk never removes a finding or \
+         changes its status; every finding above keeps its suppression state and justification. \
+         Expired, rejected and revoked entries do not suppress anything.\n\n",
+    );
+    for (status, heading) in [
+        (EffectiveStatus::Accepted, "Active accepted risks (by finding)"),
+        (EffectiveStatus::Proposed, "Proposed (pending operator)"),
+        (EffectiveStatus::Expired, "Expired"),
+        (EffectiveStatus::Rejected, "Rejected"),
+        (EffectiveStatus::Revoked, "Revoked"),
+    ] {
+        out.push_str(&format!("### {heading}\n\n"));
+        let group: Vec<&Suppression> = data
+            .suppressions
+            .iter()
+            .filter(|entry| entry.effective_status(now) == status)
+            .collect();
+        if group.is_empty() {
+            out.push_str("None.\n\n");
+            continue;
+        }
+        out.push_str(
+            "| Suppression | Finding | Scope | Effective status | Author | Reason | Created | Expires | Decided by |\n",
+        );
+        out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        for entry in group {
+            let findings: Vec<String> = data
+                .findings
+                .iter()
+                .filter(|finding| entry.matches(finding))
+                .map(|finding| finding.id.clone())
+                .collect();
+            let finding_text = if findings.is_empty() {
+                "-".to_string()
+            } else {
+                inline(&redact_text(&findings.join(", ")))
+            };
+            let scope = match &entry.scope {
+                crate::suppression::Scope::Finding { id } => format!("finding {id}"),
+                crate::suppression::Scope::Rule { .. } => entry.scope.display(),
+            };
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                inline(&redact_text(&entry.id)),
+                finding_text,
+                inline(&redact_text(&scope)),
+                entry.effective_status(now).as_str(),
+                inline(&redact_text(&entry.author)),
+                or_dash_redacted(&entry.reason),
+                or_dash_redacted(&entry.created_at),
+                entry
+                    .expires_at
+                    .as_deref()
+                    .map_or_else(|| "-".to_string(), or_dash_redacted),
+                entry
+                    .decided_by
+                    .as_deref()
+                    .map_or_else(|| "-".to_string(), or_dash_redacted),
+            ));
+        }
+        out.push('\n');
     }
 
     // Assumptions and counterevidence
@@ -1032,37 +1271,93 @@ pub fn markdown(data: &ReportData) -> String {
 
     // Not covered
     out.push_str("## Not covered\n\n");
-    let gaps = not_covered(data);
+    let gaps = not_covered(data, now);
+    let suppressed_cells = suppressed_coverage(data, now);
+    let suppressed_findings: Vec<(&Finding, &Suppression)> = data
+        .findings
+        .iter()
+        .filter_map(|finding| {
+            data.suppressions
+                .iter()
+                .find(|entry| {
+                    entry.matches(finding)
+                        && entry.effective_status(now) == EffectiveStatus::Accepted
+                })
+                .map(|entry| (finding, entry))
+        })
+        .collect();
     if data.coverage.is_empty() {
         out.push_str(
             "No coverage was recorded: nothing can be assumed to be tested, and cells absent \
              from the coverage ledger were not covered.\n\n",
         );
-    } else if gaps.is_empty() {
+    } else if gaps.is_empty() && suppressed_cells.is_empty() {
         out.push_str(&format!(
             "All {} recorded coverage cells are marked `tested`. Cells not recorded in the \
              coverage ledger were not covered.\n\n",
             data.coverage.len()
         ));
+    } else if gaps.is_empty() {
+        out.push_str(&format!(
+            "{} recorded coverage cells: no untested gaps; {} marked `suppressed` (accepted \
+             risk, see Suppressions and accepted risks). Cells not recorded in the coverage \
+             ledger were also not covered.\n\n",
+            data.coverage.len(),
+            suppressed_cells.len()
+        ));
     } else {
         out.push_str(
             "The following coverage ledger cells are not marked `tested` and were not \
-             covered. Cells not recorded in the coverage ledger were also not covered.\n\n",
+             covered. Cells not recorded in the coverage ledger were also not covered. \
+             Suppressed (accepted risk) cells and findings are listed apart from untested \
+             gaps.\n\n",
         );
-        out.push_str("| Target | Endpoint | Parameter | Class | Status | Note |\n");
-        out.push_str("| --- | --- | --- | --- | --- | --- |\n");
-        for entry in &gaps {
-            out.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} |\n",
-                or_dash_redacted(&entry.target),
-                or_dash_redacted(&entry.endpoint),
-                or_dash_redacted(&entry.parameter),
-                or_dash_redacted(&entry.vuln_class),
-                or_dash_redacted(&entry.status),
-                or_dash_redacted(&entry.note),
-            ));
+    }
+    if !data.coverage.is_empty() || !suppressed_findings.is_empty() {
+        out.push_str("### Suppressed (accepted risk)\n\n");
+        if suppressed_cells.is_empty() && suppressed_findings.is_empty() {
+            out.push_str("None.\n\n");
+        } else {
+            for (finding, entry) in &suppressed_findings {
+                out.push_str(&format!(
+                    "- {} — accepted-risk {} ({})\n",
+                    inline(&redact_text(&finding.id)),
+                    inline(&redact_text(&entry.id)),
+                    or_dash_redacted(&entry.reason)
+                ));
+            }
+            for entry in &suppressed_cells {
+                out.push_str(&format!(
+                    "- {} {} {} {} [{}] — {}\n",
+                    or_dash_redacted(&entry.target),
+                    or_dash_redacted(&entry.endpoint),
+                    or_dash_redacted(&entry.parameter),
+                    or_dash_redacted(&entry.vuln_class),
+                    or_dash_redacted(&entry.status),
+                    or_dash_redacted(&entry.note)
+                ));
+            }
+            out.push('\n');
         }
-        out.push('\n');
+        out.push_str("### Not tested\n\n");
+        if gaps.is_empty() {
+            out.push_str("No untested coverage cells were recorded.\n\n");
+        } else {
+            out.push_str("| Target | Endpoint | Parameter | Class | Status | Note |\n");
+            out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+            for entry in &gaps {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} |\n",
+                    or_dash_redacted(&entry.target),
+                    or_dash_redacted(&entry.endpoint),
+                    or_dash_redacted(&entry.parameter),
+                    or_dash_redacted(&entry.vuln_class),
+                    or_dash_redacted(&entry.status),
+                    or_dash_redacted(&entry.note),
+                ));
+            }
+            out.push('\n');
+        }
     }
 
     // Limitations and budgets
@@ -1116,7 +1411,11 @@ pub fn markdown(data: &ReportData) -> String {
         "Suspected findings were not validated by a passing replay and must not be treated \
          as confirmed.",
         "Coverage marked `tested` is the testing agents' claim; cells absent from the \
-         coverage ledger, and cells listed under \"Not covered\", were not covered.",
+         coverage ledger, and cells listed under \"Not tested\", were not covered.",
+        "Accepted-risk suppressions are listed with their justification in \"Suppressions and \
+         accepted risks\" and never remove a finding or change its status; expired, rejected \
+         and revoked entries do not suppress anything, and source annotations are claims to \
+         verify, never suppressors.",
         "Report generation is offline: no network requests or live target checks were made \
          while producing it.",
         "Evidence files are referenced by path and were not inlined, so the report does not \
@@ -1337,6 +1636,7 @@ fn sarif_toolchain(report: Option<&crate::toolchain::Report>) -> Value {
 /// SARIF 2.1.0 document mapping findings, severity/CVSS, locations and
 /// evidence/PoC/negative-control data.
 pub fn sarif(data: &ReportData) -> Value {
+    let now = crate::engagement::unix_now();
     let mut classes: BTreeSet<String> = BTreeSet::new();
     for finding in &data.findings {
         classes.insert(rule_id(finding));
@@ -1402,6 +1702,18 @@ pub fn sarif(data: &ReportData) -> Value {
             if !finding.duplicate_of.trim().is_empty() {
                 properties["duplicateOf"] = json!(redact_text(&finding.duplicate_of));
             }
+            let states = finding_suppression_states(&data.suppressions, finding, now);
+            if !states.is_empty() {
+                properties["suppressions"] = json!(states
+                    .iter()
+                    .map(|state| json!({
+                        "id": redact_text(&state.id),
+                        "status": state.status.as_str(),
+                        "reason": redact_text(&state.reason),
+                        "annotation": state.annotation,
+                    }))
+                    .collect::<Vec<_>>());
+            }
             let mut result = json!({
                 "ruleId": class,
                 "ruleIndex": rule_index(&class),
@@ -1419,19 +1731,36 @@ pub fn sarif(data: &ReportData) -> Value {
                 "partialFingerprints": {"daniFindingId": redact_text(&finding.id)},
                 "properties": properties,
             });
+            let mut suppressions = Vec::new();
             if finding.status == FindingStatus::FalsePositive {
-                result["suppressions"] = json!([{
+                suppressions.push(json!({
                     "kind": "external",
                     "status": "accepted",
                     "justification": "marked false-positive in the engagement ledger",
-                }]);
+                }));
+            }
+            for state in states
+                .iter()
+                .filter(|state| state.status == EffectiveStatus::Accepted)
+            {
+                suppressions.push(json!({
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": redact_text(&format!(
+                        "{}: accepted risk {}",
+                        state.id, state.reason
+                    )),
+                }));
+            }
+            if !suppressions.is_empty() {
+                result["suppressions"] = json!(suppressions);
             }
             result
         })
         .collect();
 
     let counts = counts(data);
-    let gaps: Vec<Value> = not_covered(data)
+    let gaps: Vec<Value> = not_covered(data, now)
         .iter()
         .map(|entry| {
             json!({
@@ -1445,6 +1774,80 @@ pub fn sarif(data: &ReportData) -> Value {
             })
         })
         .collect();
+    let mut coverage = json!({
+        "recorded": counts.coverage,
+        "tested": counts.coverage
+            .saturating_sub(counts.not_covered)
+            .saturating_sub(counts.suppressed_coverage),
+        "notCovered": counts.not_covered,
+    });
+    if counts.suppressed_coverage > 0 {
+        coverage["suppressed"] = json!(counts.suppressed_coverage);
+    }
+    let mut run_properties = json!({
+        "engagement": sarif_engagement(data.engagement.as_ref()),
+        "summary": {
+            "findings": counts.findings,
+            "validated": counts.validated,
+            "confirmed": counts.confirmed,
+            "suspected": counts.suspected,
+            "falsePositive": counts.false_positive,
+            "acceptedRisks": counts.accepted_risks,
+        },
+        "coverage": coverage,
+        "notCovered": gaps,
+        "budget": sarif_budget(data.budget.as_ref()),
+        "toolchain": sarif_toolchain(data.toolchain.as_ref()),
+    });
+    if !data.suppressions.is_empty() {
+        let entries: Vec<Value> = data
+            .suppressions
+            .iter()
+            .map(|entry| {
+                let findings: Vec<String> = data
+                    .findings
+                    .iter()
+                    .filter(|finding| entry.matches(finding))
+                    .map(|finding| finding.id.clone())
+                    .collect();
+                json!({
+                    "id": redact_text(&entry.id),
+                    "status": entry.effective_status(now).as_str(),
+                    "scope": redact_text(&entry.scope.key()),
+                    "findings": findings.iter().map(|id| redact_text(id)).collect::<Vec<_>>(),
+                    "author": redact_text(&entry.author),
+                    "reason": redact_text(&entry.reason),
+                    "createdAt": redact_text(&entry.created_at),
+                    "expiresAt": entry.expires_at.as_deref().map(redact_text),
+                    "decidedBy": entry.decided_by.as_deref().map(redact_text),
+                })
+            })
+            .collect();
+        let mut groups = serde_json::Map::new();
+        for (key, status) in [
+            ("active", EffectiveStatus::Accepted),
+            ("proposed", EffectiveStatus::Proposed),
+            ("expired", EffectiveStatus::Expired),
+            ("rejected", EffectiveStatus::Rejected),
+            ("revoked", EffectiveStatus::Revoked),
+        ] {
+            let ids: Vec<Value> = data
+                .suppressions
+                .iter()
+                .filter(|entry| entry.effective_status(now) == status)
+                .map(|entry| json!(redact_text(&entry.id)))
+                .collect();
+            groups.insert(key.to_string(), json!(ids));
+        }
+        run_properties["suppressions"] = json!({
+            "active": groups["active"],
+            "proposed": groups["proposed"],
+            "expired": groups["expired"],
+            "rejected": groups["rejected"],
+            "revoked": groups["revoked"],
+            "entries": entries,
+        });
+    }
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -1455,24 +1858,7 @@ pub fn sarif(data: &ReportData) -> Value {
                 "rules": rules,
             }},
             "results": results,
-            "properties": {
-                "engagement": sarif_engagement(data.engagement.as_ref()),
-                "summary": {
-                    "findings": counts.findings,
-                    "validated": counts.validated,
-                    "confirmed": counts.confirmed,
-                    "suspected": counts.suspected,
-                    "falsePositive": counts.false_positive,
-                },
-                "coverage": {
-                    "recorded": counts.coverage,
-                    "tested": counts.coverage.saturating_sub(counts.not_covered),
-                    "notCovered": counts.not_covered,
-                },
-                "notCovered": gaps,
-                "budget": sarif_budget(data.budget.as_ref()),
-                "toolchain": sarif_toolchain(data.toolchain.as_ref()),
-            },
+            "properties": run_properties,
         }],
     })
 }
@@ -2071,6 +2457,198 @@ mod tests {
         }
         let text = render(&data, Format::Sarif).unwrap();
         assert_eq!(text, golden("report.sarif"));
+    }
+
+
+    #[test]
+    fn suppression_section_lists_every_state_and_distinguishes_suppressed_from_untested() {
+        let mut data = fixture("suppressions");
+        let project = data.dir.ancestors().nth(3).expect("project").to_path_buf();
+        let registry = crate::suppression::Registry::from_store(Store::open(&project).unwrap());
+        let (active, _) = registry
+            .propose(crate::suppression::SuppressionRequest {
+                finding: Some("F-001".into()),
+                reason: "risk accepted by owner".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        registry.accept(&active.id, "operator", None).unwrap();
+        let (expired, _) = registry
+            .propose(crate::suppression::SuppressionRequest {
+                finding: Some("F-002".into()),
+                reason: "temporary exception".into(),
+                expires_at: Some("2000-01-01T00:00:00+00:00".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            expired.effective_status(crate::engagement::unix_now()),
+            crate::suppression::EffectiveStatus::Expired
+        );
+        let (rejected, _) = registry
+            .propose(crate::suppression::SuppressionRequest {
+                finding: Some("F-003".into()),
+                reason: "claimed false positive".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        registry.reject(&rejected.id, "operator").unwrap();
+        // A coverage cell explicitly marked suppressed is not an untested gap.
+        Store::open(&project)
+            .unwrap()
+            .mark_coverage(CoverageMark {
+                target: "https://app.acme.test".into(),
+                endpoint: Some("/admin".into()),
+                parameter: None,
+                vuln_class: "idor".into(),
+                status: Some("suppressed".into()),
+                note: Some("accepted risk S-001".into()),
+            })
+            .unwrap();
+        data = ReportData::load(&data.dir, data.engagement.clone()).unwrap();
+        let text = markdown(&data);
+        for heading in [
+            "## Suppressions and accepted risks",
+            "### Active accepted risks (by finding)",
+            "### Proposed (pending operator)",
+            "### Expired",
+            "### Rejected",
+            "### Revoked",
+            "### Suppressed (accepted risk)",
+            "### Not tested",
+        ] {
+            assert!(text.contains(heading), "missing {heading}\n{text}");
+        }
+        let active_section = text
+            .split("### Active accepted risks (by finding)")
+            .nth(1)
+            .unwrap()
+            .split("### Proposed")
+            .next()
+            .unwrap();
+        assert!(active_section.contains("S-001"), "{active_section}");
+        assert!(active_section.contains("F-001"), "{active_section}");
+        assert!(active_section.contains("risk accepted by owner"), "{active_section}");
+        let expired_section = text
+            .split("### Expired")
+            .nth(1)
+            .unwrap()
+            .split("### Rejected")
+            .next()
+            .unwrap();
+        assert!(expired_section.contains("S-002") && expired_section.contains("F-002"), "{expired_section}");
+        let rejected_section = text
+            .split("### Rejected")
+            .nth(1)
+            .unwrap()
+            .split("### Revoked")
+            .next()
+            .unwrap();
+        assert!(rejected_section.contains("S-003") && rejected_section.contains("F-003"), "{rejected_section}");
+        // Every finding keeps its status and shows its suppression state with
+        // the visible justification, including the validated one.
+        let finding = |id: &str| {
+            text.split(&format!("### {id}:"))
+                .nth(1)
+                .unwrap()
+                .split("### ")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let first = finding("F-001");
+        assert!(first.contains("- Status: validated"), "{first}");
+        assert!(first.contains("- Suppression: accepted-risk S-001 (risk accepted by owner)"), "{first}");
+        let second = finding("F-002");
+        assert!(second.contains("- Suppression: suppression-expired S-002"), "{second}");
+        assert!(second.contains("finding surfaces again"), "{second}");
+        let third = finding("F-003");
+        assert!(third.contains("- Suppression: suppression-rejected S-003"), "{third}");
+
+        let not_covered = text
+            .split("## Not covered")
+            .nth(1)
+            .unwrap()
+            .split("## Limitations")
+            .next()
+            .unwrap();
+        let suppressed = not_covered
+            .split("### Suppressed (accepted risk)")
+            .nth(1)
+            .unwrap()
+            .split("### Not tested")
+            .next()
+            .unwrap();
+        assert!(suppressed.contains("S-001") && suppressed.contains("/admin"), "{suppressed}");
+        let untested = not_covered.split("### Not tested").nth(1).unwrap();
+        assert!(untested.contains("/search") && untested.contains("/api/users"), "{untested}");
+        assert!(!untested.contains("/admin"), "{untested}");
+        assert_eq!(counts(&data).not_covered, 2);
+        assert_eq!(counts(&data).suppressed_coverage, 1);
+        assert_eq!(counts(&data).accepted_risks, 1);
+
+        // SARIF carries the states, active accepted risk and run-level index.
+        let document = sarif(&data);
+        let properties = &document["runs"][0]["properties"];
+        assert_eq!(properties["suppressions"]["active"][0], "S-001");
+        assert_eq!(properties["suppressions"]["expired"][0], "S-002");
+        assert_eq!(properties["suppressions"]["rejected"][0], "S-003");
+        assert_eq!(properties["coverage"]["suppressed"], 1);
+        let results = document["runs"][0]["results"].as_array().unwrap();
+        let validated = &results[0];
+        assert_eq!(validated["properties"]["suppressions"][0]["id"], "S-001");
+        assert_eq!(validated["suppressions"][0]["status"], "accepted");
+        assert!(format!("{document:#}").contains("risk accepted by owner"));
+    }
+
+
+    #[test]
+    fn coverage_marked_suppressed_without_an_accepted_risk_stays_not_tested() {
+        let project_dir = fixture_dir("unbacked-suppressed");
+        let store = Store::open(&project_dir).unwrap();
+        let mark = |endpoint: &str, class: &str, status: &str, note: &str| {
+            store
+                .mark_coverage(CoverageMark {
+                    target: "https://app.acme.test".into(),
+                    endpoint: Some(endpoint.into()),
+                    parameter: None,
+                    vuln_class: class.into(),
+                    status: Some(status.into()),
+                    note: Some(note.into()),
+                })
+                .unwrap();
+        };
+        // An agent-only claim, with no matching active accepted suppression.
+        mark("/admin", "idor", "suppressed", "agent says accepted risk S-999");
+        let data = ReportData::load(store.dir(), None).unwrap();
+        assert_eq!(counts(&data).suppressed_coverage, 0);
+        assert_eq!(counts(&data).not_covered, 1);
+        let text = markdown(&data);
+        let not_covered = text
+            .split("## Not covered")
+            .nth(1)
+            .unwrap()
+            .split("## Limitations")
+            .next()
+            .unwrap();
+        let untested = not_covered.split("### Not tested").nth(1).unwrap();
+        assert!(
+            untested.contains("| https://app.acme.test | /admin | - | idor | suppressed | agent says accepted risk S-999 |"),
+            "{not_covered}"
+        );
+        let suppressed = not_covered
+            .split("### Suppressed (accepted risk)")
+            .nth(1)
+            .unwrap()
+            .split("### Not tested")
+            .next()
+            .unwrap();
+        assert!(suppressed.contains("None."), "{suppressed}");
+        let document = sarif(&data);
+        let properties = &document["runs"][0]["properties"];
+        assert_eq!(properties["coverage"]["notCovered"], 1);
+        assert_eq!(properties["notCovered"].as_array().unwrap().len(), 1);
+        assert_eq!(properties["notCovered"][0]["endpoint"], "/admin");
     }
 
     #[test]
