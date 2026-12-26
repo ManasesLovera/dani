@@ -72,6 +72,10 @@ pub struct LayerSettings {
     pub push_review: Option<bool>,
     pub cyber_reviews: Option<bool>,
     pub cyber_workers: Option<bool>,
+    /// A second independent pass per cyber worker shard (default off).
+    pub cyber_dual_run: Option<bool>,
+    /// One more worker looking for classes not yet found (default off).
+    pub cyber_second_look: Option<bool>,
     pub deterministic_only: Option<bool>,
     /// Reviews per rolling hour; `<= 0` disables the layer and a non-numeric
     /// value is ignored (the default `20` applies).
@@ -90,6 +94,8 @@ impl LayerSettings {
             && self.push_review.is_none()
             && self.cyber_reviews.is_none()
             && self.cyber_workers.is_none()
+            && self.cyber_dual_run.is_none()
+            && self.cyber_second_look.is_none()
             && self.deterministic_only.is_none()
             && self.max_reviews_per_hour.is_none()
             && self.fallback_model.is_none()

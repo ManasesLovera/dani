@@ -22,8 +22,11 @@ use crate::question;
 use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
+/// Tool calls a triager gets when its lead set no budget.
+const TRIAGE_TOOL_CALLS: u32 = 80;
+
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 33] = [
+const TOOL_DOCS: [(&str, &str); 35] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -37,7 +40,7 @@ const TOOL_DOCS: [(&str, &str); 33] = [
     ("secret_scan", "{\"source\": \"tree\"|\"changes\"|\"push\"|\"history\"?, \"path\": string?, \"range\": string?, \"include_tests\": bool?, \"record\": bool?} scan locally for leaked credentials and private keys; reports file, line, kind, commit and count, never the value; record (cyber only) saves new hits as suspected findings"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
     ("check_tools", "{\"scenario\": string?, \"tools\": [string]?} read-only cyber tool inventory: detect which catalogued tools are available on the host and in the sandbox image; missing tools come with why each helps, the scenarios and skills that use it and install commands per distro; prefer tools in the sandbox image and ask the user with ask_user before installing anything or running an install command"),
-    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer, cyber, cyber-source, cyber-worker and cyber-validator, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer, cyber, cyber-source, cyber-worker, cyber-triager and cyber-validator, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
     ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"planner\", \"coder\", \"reviewer\"] or [\"coder\", \"reviewer\"]; use planner for research and a plan before implementation and coder to implement; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string, \"interrupt\": bool?} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, or with interrupt true right away, stopping its current model stream or tool call (and its child processes) and continuing the same task on the same history with the message, its work so far kept; use interrupt when its current work must stop or its direction changes; a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
     ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
@@ -46,6 +49,8 @@ const TOOL_DOCS: [(&str, &str); 33] = [
     ("stop_task", "{\"task\": number} stop a task; its work so far is kept"),
     ("delete_task", "{\"tasks\": [number]} delete tasks that have ended from the task list, all in one call; only when the user asks for tasks to be deleted; stop a queued or running task first; branches, commits and uncommitted changes are kept, clean worktrees are removed"),
     ("finding_save", "{\"title\": string, \"vuln_class\": string, \"target\": string, \"description\": string, \"id\": string?, \"endpoint\": string?, \"parameter\": string?, \"severity\": string?, \"status\": string?, \"evidence\": string?, \"poc\": string?, \"expected_result\": string?, \"control\": string?, \"control_description\": string?, \"control_expected\": string?, \"cvss_vector\": string?, \"cvss_score\": number?, \"confidence\": string?, \"impact\": string?, \"assumptions\": string?, \"counterevidence\": string?, \"reproduction_steps\": string?, \"fix\": string?, \"references\": string?} save a finding to the engagement findings ledger (cyber only); omit id to create the next F-NNN, pass id to update it in place; evidence lists files under evidence/ one per line, poc and control are shell scripts under pocs/, and only validate_finding sets validated"),
+    ("triage_save", "{\"id\": string, \"verdict\": string, \"reason\": string, \"attacker\": string, \"victim\": string, \"trust_boundary\": string, \"preconditions\": string, \"attacker_influenced\": string, \"category\": string?, \"duplicate_of\": string?} record the refutation pass over a candidate (cyber only); verdict is refuted, needs-validation or cannot-determine, attacker_influenced yes, no or unknown, and a refutation needs category no-path, mitigation-present, pre-existing, self-harm or duplicate"),
+    ("triage_findings", "{\"ids\": [string]?, \"diff_base\": string?, \"model\": string?, \"max_time_secs\": number?, \"max_tool_calls\": number?} (cyber lead only) start a fresh read-only offline triager to refute candidates before validation; then end your turn and you are resumed with its report"),
     ("validate_finding", "{\"id\": string} replay a finding's PoC and negative control in fresh read-only sandboxes through the scope gate (cyber only); needs evidence, poc, expected_result, control, control_description and control_expected, and an approval allow rule for every script command"),
     ("load_test", "{\"url\": string, \"method\": \"GET\"|\"HEAD\"?, \"rate_per_second\": number?, \"concurrency\": number?, \"duration_secs\": number?, \"jitter_ms\": number?} (cyber only) bounded load and rate-limit check on one in-scope URL; ask the user with ask_user first, the trusted engagement needs [load_testing] approved = true and the user must confirm the call; hard caps 50 req/s, 10 concurrent, 60 seconds, 1000 ms jitter; sends only bodyless GET or HEAD; returns metrics and suspected findings (missing rate limiting, lockout weakness, DoS susceptibility) that are never confirmed without validation within agreed bounds"),
     ("finding_list", "{\"status\": string?, \"vuln_class\": string?, \"target\": string?, \"limit\": number?} list saved findings from the engagement ledger (cyber only)"),
@@ -230,6 +235,12 @@ pub struct Conversation {
     cyber_guard: Option<Result<crate::netguard::NetGuard, String>>,
     /// A cyber worker's request allowance, applied to its guard.
     pub request_budget: Option<Arc<crate::netguard::RequestBudget>>,
+    /// The revision a triage run is limited to; anchoring marks the rest
+    /// off-scope.
+    pub triage_diff_base: Option<String>,
+    /// The triager's tool-call budget; None is `TRIAGE_TOOL_CALLS`.
+    pub triage_max_calls: Option<u32>,
+    triage_calls: u32,
     /// Pinned shell approval rules: trusted engagement rules united with the
     /// global `[approval]` config. `Some(Err)` caches a fail-closed error.
     cyber_rules: Option<Result<crate::approval::Rules, String>>,
@@ -308,6 +319,9 @@ impl Conversation {
             cyber_state_root: crate::scope::default_state_root(),
             cyber_guard: None,
             request_budget: None,
+            triage_diff_base: None,
+            triage_max_calls: None,
+            triage_calls: 0,
             cyber_rules: None,
             cyber_tools: None,
             startup_rx: None,
@@ -1356,6 +1370,12 @@ impl Conversation {
             let id = id.clone();
             return self.run_validation(call, id, approved_by_user);
         }
+        if let ToolCall::TriageSave { input } = &call
+            && self.is_cyber_profile()
+        {
+            let input = input.clone();
+            return self.run_triage_save(call, &input);
+        }
         if let ToolCall::LoadTest { .. } = &call
             && self.is_cyber_profile()
         {
@@ -1785,6 +1805,56 @@ impl Conversation {
             .is_some_and(|agent| agent.profile.as_deref() == Some("cyber-source"))
     }
 
+    fn run_triage_save(&mut self, call: ToolCall, input: &crate::triage::TriageInput) {
+        let admission = match self.admit_cyber_tool(&call, false) {
+            Ok(admission) => admission,
+            Err(reason) => {
+                self.push_tool_result(format!("Error: {reason}"));
+                self.stop_cyber_loop(&reason);
+                return;
+            }
+        };
+        let source = self.agent.as_ref().map(|agent| agent.name.clone()).unwrap_or_default();
+        let result = self.cyber_guard().and_then(|guard| {
+            crate::triage::save(
+                &self.cwd,
+                input,
+                guard.scope(),
+                self.triage_diff_base.as_deref(),
+                &source,
+            )
+        });
+        let result = result.unwrap_or_else(|err| format!("Error: {err}"));
+        if let Some(admission) = admission {
+            admission.finish(&result);
+        }
+        self.push_tool_result(result);
+        self.advance_tools();
+    }
+
+    /// The triager is read-only, offline and bounded, whatever a replaced
+    /// agent definition lists. Saving verdicts stays free of the budget.
+    fn triager_refusal(&mut self, name: &str) -> Option<String> {
+        if self.agent.as_ref()?.profile.as_deref() != Some("cyber-triager") {
+            return None;
+        }
+        if !crate::agents::CYBER_TRIAGER_TOOLS.contains(&name) {
+            return Some(format!("the cyber triager is read-only and offline; {name} is refused"));
+        }
+        if name == "triage_save" {
+            return None;
+        }
+        let limit = self.triage_max_calls.unwrap_or(TRIAGE_TOOL_CALLS);
+        if self.triage_calls >= limit {
+            return Some(format!(
+                "the triage budget of {limit} tool calls is spent; record cannot-determine for \
+                 unjudged candidates with triage_save and report"
+            ));
+        }
+        self.triage_calls += 1;
+        None
+    }
+
     /// Why the `cyber-source` profile refuses `call`: it has no network, only
     /// writes engagement working data and does not review its own findings.
     fn source_profile_refusal(&self, call: &ToolCall) -> Option<String> {
@@ -2186,6 +2256,10 @@ impl Conversation {
                      your report.",
                     call.name()
                 ));
+                continue;
+            }
+            if let Some(reason) = self.triager_refusal(call.name()) {
+                self.push_tool_result(format!("Error: {reason}"));
                 continue;
             }
             if call.is_engagement_tool() && !self.is_cyber_profile() {
@@ -3926,6 +4000,18 @@ mod tests {
         let save = crate::tools::Block::native("finding_save", &args.to_string(), false);
         let save = save.call.unwrap();
         assert!(run(&mut chat, save).contains("Saved finding F-001"));
+
+        // A refuted candidate is not replayed until the operator requeues it.
+        let verdict = serde_json::json!({
+            "id": "F-001", "verdict": "refuted", "category": "self-harm", "reason": "only self",
+            "attacker": "user", "victim": "the same user", "trust_boundary": "none",
+            "preconditions": "none", "attacker_influenced": "yes"});
+        let verdict = crate::tools::Block::native("triage_save", &verdict.to_string(), false);
+        assert!(run(&mut chat, verdict.call.unwrap()).contains("Triaged F-001: refuted"));
+        let result = run(&mut chat, ToolCall::ValidateFinding { id: "F-001".into() });
+        assert!(result.contains("triage refuted it: only self"), "{result}");
+        assert!(!log.exists() || !std::fs::read_to_string(&log).unwrap().contains("run --rm"));
+        crate::triage::requeue(&project, "F-001", "other users see it").unwrap();
 
         let result = run(&mut chat, ToolCall::ValidateFinding { id: "F-001".into() });
         assert!(result.contains("passed; status validated"), "{result}");

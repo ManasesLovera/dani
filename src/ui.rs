@@ -930,6 +930,8 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
         }
         ToolCall::StopCyberWorkers { task } => hash_opt_usize(hash, *task),
         ToolCall::ValidateFinding { id } => hash_str(hash, id),
+        ToolCall::TriageSave { input } => hash_str(hash, &format!("{input:?}")),
+        ToolCall::TriageFindings { spec } => hash_str(hash, &format!("{spec:?}")),
         ToolCall::LoadTest {
             url,
             method,

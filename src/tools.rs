@@ -127,6 +127,10 @@ pub enum ToolCall {
         #[serde(default)]
         details: Box<crate::finding::FindingDetails>,
     },
+    /// Cyber-only: record the refutation pass over one candidate (T21).
+    TriageSave { input: Box<crate::triage::TriageInput> },
+    /// Cyber lead only: start a fresh triager over candidates (T21).
+    TriageFindings { spec: TriageSpec },
     /// Cyber-only: replay a finding's PoC and negative control (T6).
     ValidateFinding { id: String },
     /// Cyber-only: bounded load and rate-limit check (T14). Requires the
@@ -188,7 +192,7 @@ pub enum ToolCall {
 
 /// Tools that read or change persistent engagement state. They are only
 /// granted to cyber profiles.
-pub const ENGAGEMENT_TOOLS: [&str; 12] = [
+pub const ENGAGEMENT_TOOLS: [&str; 14] = [
     "finding_save",
     "finding_list",
     "coverage_mark",
@@ -201,7 +205,22 @@ pub const ENGAGEMENT_TOOLS: [&str; 12] = [
     "stop_cyber_workers",
     "load_test",
     "write_report",
+    "triage_save",
+    "triage_findings",
 ];
+
+/// What a cyber lead asks of a triager: which candidates and its budgets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TriageSpec {
+    /// Empty means every untriaged suspected finding.
+    pub ids: Vec<String>,
+    /// The review is limited to what changed since this revision.
+    pub diff_base: Option<String>,
+    pub model: Option<String>,
+    pub max_time_secs: Option<u64>,
+    pub max_tool_calls: Option<u32>,
+}
 
 /// One worker a cyber lead asks for: a shard (vulnerability class and
 /// endpoint group) and its own budgets.
@@ -267,6 +286,8 @@ impl ToolCall {
             ToolCall::SpawnCyberWorkers { .. } => "spawn_cyber_workers",
             ToolCall::StopCyberWorkers { .. } => "stop_cyber_workers",
             ToolCall::ValidateFinding { .. } => "validate_finding",
+            ToolCall::TriageSave { .. } => "triage_save",
+            ToolCall::TriageFindings { .. } => "triage_findings",
             ToolCall::LoadTest { .. } => "load_test",
             ToolCall::WriteReport { .. } => "write_report",
         }
@@ -285,6 +306,8 @@ impl ToolCall {
                 | ToolCall::SecretScan { record: true, .. }
                 | ToolCall::SecurityScan { record: true, .. }
                 | ToolCall::ValidateFinding { .. }
+                | ToolCall::TriageSave { .. }
+                | ToolCall::TriageFindings { .. }
                 | ToolCall::CoverageClaim { .. }
                 | ToolCall::SpawnCyberWorkers { .. }
                 | ToolCall::StopCyberWorkers { .. }
@@ -307,6 +330,7 @@ impl ToolCall {
                 | ToolCall::DeleteTask { .. }
                 | ToolCall::SpawnCyberWorkers { .. }
                 | ToolCall::StopCyberWorkers { .. }
+                | ToolCall::TriageFindings { .. }
         )
     }
 
@@ -482,6 +506,15 @@ impl ToolCall {
                 None => "stop_cyber_workers: all".to_string(),
             },
             ToolCall::ValidateFinding { id } => format!("validate_finding: {id}"),
+            ToolCall::TriageSave { input } => {
+                format!("triage_save: {} {}", input.id, input.verdict)
+            }
+            ToolCall::TriageFindings { spec } if spec.ids.is_empty() => {
+                "triage_findings: untriaged candidates".to_string()
+            }
+            ToolCall::TriageFindings { spec } => {
+                format!("triage_findings: {}", spec.ids.join(", "))
+            }
             ToolCall::LoadTest { url, method, rate_per_second, concurrency, duration_secs, jitter_ms } => {
                 // Always show every bound: the confirmation sheet renders this
                 // summary, and omitted values resolve to these defaults.
@@ -991,6 +1024,12 @@ pub(crate) fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             details: Box::new(finding_details(args)),
         },
         "validate_finding" => ToolCall::ValidateFinding { id: line(args, "id")? },
+        "triage_save" => ToolCall::TriageSave {
+            input: serde_json::from_value(args.clone()).ok()?,
+        },
+        "triage_findings" => ToolCall::TriageFindings {
+            spec: serde_json::from_value(args.clone()).ok()?,
+        },
         "load_test" => {
             let url = args.get("url").and_then(Value::as_str)?.trim();
             if url.is_empty() {
@@ -1397,6 +1436,34 @@ fn all_schemas() -> Value {
                 "jitter_ms": {"type": "integer", "description": "Random delay up to this many ms before each request; default 0, hard cap 1000."},
             }),
             &["url"]),
+        tool("triage_save",
+            "Record the adversarial refutation of one candidate finding. The status is not \
+             changed and nothing is deleted. Refute only on concrete grounds.",
+            json!({
+                "id": {"type": "string"},
+                "verdict": {"type": "string", "description": "refuted, needs-validation or cannot-determine."},
+                "reason": {"type": "string", "description": "Concrete grounds, with file:line or evidence."},
+                "category": {"type": "string", "description": "Required when refuted: no-path, mitigation-present, pre-existing, self-harm or duplicate."},
+                "duplicate_of": {"type": "string", "description": "The finding id a duplicate repeats."},
+                "attacker": {"type": "string"},
+                "victim": {"type": "string"},
+                "trust_boundary": {"type": "string"},
+                "preconditions": {"type": "string", "description": "What must hold; `none` if nothing."},
+                "attacker_influenced": {"type": "string", "description": "Whether the input is attacker-influenced: yes, no or unknown."},
+            }),
+            &["id", "verdict", "reason", "attacker", "victim", "trust_boundary", "preconditions", "attacker_influenced"]),
+        tool("triage_findings",
+            "Cyber lead only: start a fresh read-only offline triager that tries to refute \
+             candidates before validation; then end your turn and you are resumed with its \
+             report.",
+            json!({
+                "ids": {"type": "array", "items": {"type": "string"}, "description": "Findings to triage; default every untriaged suspected one."},
+                "diff_base": {"type": "string", "description": "Git revision; set when only changes since it are under review."},
+                "model": {"type": "string"},
+                "max_time_secs": {"type": "integer"},
+                "max_tool_calls": {"type": "integer"},
+            }),
+            &[]),
         tool("finding_list",
             "List saved findings from the engagement ledger, newest last, optionally filtered. \
              Use it before saving to avoid duplicates and to recover ids after context loss.",
@@ -1760,6 +1827,13 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
 
 fn finding_line(finding: &crate::engagement::Finding) -> String {
     let mut text = format!("{} [{}] {}", finding.id, finding.status, finding.vuln_class);
+    if let Some(triage) = &finding.triage {
+        text.push_str(&format!(
+            " triage={} {}",
+            triage.verdict.as_str(),
+            triage.anchoring.as_str()
+        ));
+    }
     if !finding.target.is_empty() {
         text.push(' ');
         text.push_str(&finding.target);

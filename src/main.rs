@@ -94,6 +94,17 @@ enum CyberAction {
         #[arg(long)]
         json: bool,
     },
+    /// Send a triaged candidate to validation whatever triage said, or opt
+    /// an off-scope one in.
+    Requeue {
+        /// Finding id, such as F-001.
+        id: String,
+        #[arg(long)]
+        reason: String,
+        /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+    },
     /// Run the offline security rules over files of a project.
     Scan {
         /// Files or folders (default: the whole project).
@@ -379,6 +390,12 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
             };
             // A closed pipe (`| head`) is not an error worth reporting.
             let _ = writeln!(stdout(), "{text}");
+            Ok(())
+        }
+        CyberAction::Requeue { id, reason, project } => {
+            let project = resolve_project(project)?;
+            let finding = dani::triage::requeue(&project, &id, &reason)?;
+            println!("Requeued {} for validation", finding.id);
             Ok(())
         }
         CyberAction::Stop { project } => {
@@ -687,6 +704,12 @@ mod tests {
             cli.command,
             Some(Command::Cyber { action: CyberAction::Show { .. } })
         ));
+        let args = ["dani", "cyber", "requeue", "F-001", "--reason", "reachable"];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(Command::Cyber { action: CyberAction::Requeue { .. } })
+        ));
+        assert!(Cli::try_parse_from(["dani", "cyber", "requeue", "F-001"]).is_err());
         let cli = Cli::try_parse_from(["dani", "cyber", "stop"]).unwrap();
         assert!(matches!(
             cli.command,

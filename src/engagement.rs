@@ -52,6 +52,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::finding::{FindingDetails, split_list};
+use crate::triage::{TriageRecord, TriageVerdict};
 
 /// Most characters the prompt summary may take (bytes, including ellipsis).
 pub const SUMMARY_MAX_CHARS: usize = 1200;
@@ -64,6 +65,8 @@ const FINDINGS_FILE: &str = "findings.jsonl";
 const COVERAGE_FILE: &str = "coverage.jsonl";
 const NOTES_FILE: &str = "notes.md";
 const BUDGET_FILE: &str = "budget.json";
+/// Append-only history of every triage verdict and override.
+const TRIAGE_FILE: &str = "triage.jsonl";
 const SUBDIRS: [&str; 3] = ["evidence", "pocs", "runs"];
 
 /// Placeholder written to `engagement.toml` when the file does not exist.
@@ -479,7 +482,7 @@ impl Store {
     pub fn open(cwd: &Path) -> Result<Store, String> {
         let dir = engagement_dir(cwd);
         // Before creating anything: a link here would redirect every write.
-        for name in SUBDIRS.into_iter().chain([LOCK_FILE, MARKER_FILE]) {
+        for name in SUBDIRS.into_iter().chain([LOCK_FILE, MARKER_FILE, TRIAGE_FILE]) {
             crate::scope::refuse_links(&dir.join(name))?;
         }
         fs::create_dir_all(&dir)
@@ -604,6 +607,13 @@ impl Store {
                     })?;
                 let finding = &mut findings[index];
                 let before = finding.replay_key();
+                // A verdict answers one claim; a different one needs its own.
+                if (&finding.vuln_class, &finding.target) != (&vuln_class, &target)
+                    || (endpoint.is_some() && finding.endpoint != endpoint_value)
+                    || (parameter.is_some() && finding.parameter != parameter_value)
+                {
+                    finding.triage = None;
+                }
                 finding.title = title;
                 finding.vuln_class = vuln_class;
                 finding.target = target;
@@ -672,6 +682,35 @@ impl Store {
             .into_iter()
             .find(|finding| finding.id == wanted)
             .ok_or_else(|| format!("unknown finding id {wanted:?}"))
+    }
+
+    /// Replaces the triage record of `id` with what `decide` returns, under
+    /// one lock, and appends it to the audit history.
+    pub fn update_triage(
+        &self,
+        id: &str,
+        decide: impl FnOnce(&Finding, &[Finding]) -> Result<TriageRecord, String>,
+    ) -> Result<Finding, String> {
+        let wanted = id.trim().to_ascii_uppercase();
+        let _lock = lock_exclusive(&self.dir)?;
+        let mut findings = self.read_findings()?;
+        let index = findings
+            .iter()
+            .position(|finding| finding.id == wanted)
+            .ok_or_else(|| format!("unknown finding id {wanted:?}"))?;
+        let record = decide(&findings[index], &findings)?;
+        let mut history = match fs::read_to_string(self.dir.join(TRIAGE_FILE)) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(format!("cannot read {TRIAGE_FILE}: {err}")),
+        };
+        let entry = serde_json::json!({"finding": wanted, "triage": record});
+        history.push_str(&format!("{entry}\n"));
+        atomic_write(&self.dir, TRIAGE_FILE, history.as_bytes())?;
+        findings[index].triage = Some(record);
+        findings[index].updated_at = now_text();
+        self.write_findings(&findings)?;
+        Ok(findings.swap_remove(index))
     }
 
     /// Stores a replay's outcome on the finding it ran, refusing when its
@@ -850,7 +889,11 @@ impl Store {
             .collect();
         order.sort_by_key(|&at| {
             let finding = &findings[at];
-            (finding.status != FindingStatus::Validated, number(&finding.id))
+            let refuted = finding
+                .triage
+                .as_ref()
+                .is_some_and(|triage| triage.verdict == TriageVerdict::Refuted);
+            (finding.status != FindingStatus::Validated, refuted, number(&finding.id))
         });
         let mut primaries = BTreeMap::new();
         let mut pairs = Vec::new();

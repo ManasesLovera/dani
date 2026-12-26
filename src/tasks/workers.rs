@@ -3,6 +3,7 @@
 //! Workers are ordinary tasks, so the per-provider role caps apply to them,
 //! and every command of theirs runs in its own sandbox container.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use super::{Board, Phase, State, Task, cut};
 use crate::app::Role;
 use crate::conversation::Conversation;
 use crate::engagement::{CoverageKey, Store};
-use crate::tools::{ToolCall, WorkerSpec};
+use crate::tools::{ToolCall, TriageSpec, WorkerSpec};
 
 /// Workers one lead may start over its whole life.
 const MAX_WORKERS_PER_LEAD: usize = 8;
@@ -20,8 +21,11 @@ const DEFAULT_MAX_REQUESTS: u64 = 100;
 const MAX_ENDPOINTS: usize = 32;
 const MAX_SHARD_TEXT: usize = 200;
 const MAX_INSTRUCTIONS: usize = 4_000;
+/// Most candidates one triager is given.
+const MAX_TRIAGE_IDS: usize = 50;
 /// Tools a spawned worker never keeps, whatever its definition lists.
-const LEAD_ONLY: [&str; 3] = ["spawn_cyber_workers", "stop_cyber_workers", "validate_finding"];
+const LEAD_ONLY: [&str; 4] =
+    ["spawn_cyber_workers", "stop_cyber_workers", "triage_findings", "validate_finding"];
 
 /// What makes a task a worker: its lead, shard and budgets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +42,19 @@ pub struct Worker {
     pub cwd: PathBuf,
     /// Its result has been handed to the lead.
     pub reported: bool,
+    /// Set for a triager: what it judges instead of testing a shard.
+    #[serde(default)]
+    pub triage: Option<TriageShard>,
+    /// A second look waits until the lead's other workers have ended.
+    #[serde(default)]
+    pub second_look: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriageShard {
+    pub ids: Vec<String>,
+    pub diff_base: Option<String>,
+    pub max_tool_calls: Option<u32>,
 }
 
 impl Worker {
@@ -92,11 +109,17 @@ impl Worker {
             max_requests: spec.max_requests.unwrap_or(DEFAULT_MAX_REQUESTS),
             cwd,
             reported: false,
+            triage: None,
+            second_look: false,
         })
     }
 
     fn overlaps(&self, other: &Worker) -> bool {
-        self.vuln_class == other.vuln_class
+        self.triage.is_none()
+            && other.triage.is_none()
+            && !self.second_look
+            && !other.second_look
+            && self.vuln_class == other.vuln_class
             && self.target == other.target
             && (self.endpoints.is_empty()
                 || other.endpoints.is_empty()
@@ -104,6 +127,9 @@ impl Worker {
     }
 
     fn shard(&self) -> String {
+        if let Some(triage) = &self.triage {
+            return format!("triage of {}", triage.ids.join(", "));
+        }
         let endpoints = if self.endpoints.is_empty() {
             "all endpoints".to_string()
         } else {
@@ -176,12 +202,14 @@ impl Board {
                         name != "cyber-source"
                             && !name.contains("worker")
                             && !name.contains("validator")
+                            && !name.contains("triager")
                     })
             });
         let done = match call {
             _ if !lead => Err("only a cyber lead may manage workers".to_string()),
             ToolCall::SpawnCyberWorkers { workers } => self.spawn_workers(index, workers, main),
             ToolCall::StopCyberWorkers { task } => self.stop_workers(self.tasks[index].id, *task),
+            ToolCall::TriageFindings { spec } => self.spawn_triager(index, spec, main),
             _ => Err(format!("{} is not available to you", call.name())),
         };
         done.unwrap_or_else(|err| format!("Error: {err}"))
@@ -221,20 +249,7 @@ impl Board {
                 ));
             }
             let id = self.next_id + nth;
-            let name = match &spec.model {
-                Some(model) => format!("cyber-worker@{model}#{id}"),
-                None => format!("cyber-worker#{id}"),
-            };
-            let (mut step, _) = self.build_step(&name, main)?;
-            self.check_ready(step.def.model)?;
-            // A replaced definition must not drop the sandbox or add powers.
-            if !step.def.profile.as_deref().is_some_and(|profile| profile.starts_with("cyber")) {
-                return Err("the cyber-worker agent must keep a cyber profile".to_string());
-            }
-            step.def.profile = Some("cyber-worker".to_string());
-            step.def.tools.retain(|tool| !LEAD_ONLY.contains(tool));
-            step.def.worktree = false;
-            step.def.review = false;
+            let step = self.worker_step("cyber-worker", id, spec.model.as_deref(), main)?;
             let prompt = worker.prompt(spec.instructions.as_deref());
             let mut task = Task::new(
                 id,
@@ -245,15 +260,226 @@ impl Board {
             task.worker = Some(worker);
             tasks.push(task);
         }
+        let skipped = self.add_extra_passes(lead, started, specs, &mut tasks, main)?;
         let mut text = String::from("Started workers:");
         for task in &tasks {
             let shard = task.worker.as_ref().map(Worker::shard).unwrap_or_default();
             text.push_str(&format!("\n- task {}: {shard}", task.id));
         }
+        text.push_str(&skipped);
         text.push_str("\nEnd your turn now; you are resumed with their reports.");
         self.next_id += tasks.len();
         self.tasks.append(&mut tasks);
         Ok(text)
+    }
+
+    /// The optional union passes (T21, off by default): a second independent
+    /// pass per shard and one second look. Each needs a free worker slot and
+    /// a review under the hourly cap; what does not fit is named, not fatal.
+    fn add_extra_passes(
+        &mut self,
+        lead: usize,
+        started: usize,
+        specs: &[WorkerSpec],
+        tasks: &mut Vec<Task>,
+        main: &Conversation,
+    ) -> Result<String, String> {
+        let mut skipped = String::new();
+        let cwd = match tasks.first().and_then(|task| task.worker.as_ref()) {
+            Some(worker) => worker.cwd.clone(),
+            None => return Ok(skipped),
+        };
+        let mut extra: Vec<(Option<usize>, &WorkerSpec)> = Vec::new();
+        if self.layers.cyber_dual_run {
+            extra.extend(specs.iter().enumerate().map(|(nth, spec)| (Some(nth), spec)));
+        }
+        let looked = self.workers_of(lead).any(|(_, worker)| worker.second_look);
+        if self.layers.cyber_second_look && !looked {
+            extra.extend(specs.first().map(|spec| (None, spec)));
+        }
+        for (first_pass, spec) in extra {
+            let label = if first_pass.is_some() { "second pass" } else { "second look" };
+            let now = crate::engagement::unix_now();
+            if started + tasks.len() >= MAX_WORKERS_PER_LEAD
+                || !self.layers.allow_review(
+                    &mut self.review_caps,
+                    crate::layers::LAYER_CYBER_REVIEWS,
+                    now,
+                )
+            {
+                skipped.push_str(&format!(
+                    "\nSkipped a {label}: the worker limit or review cap is reached."
+                ));
+                continue;
+            }
+            let mut worker = Worker::new(lead, cwd.clone(), spec)?;
+            let id = self.next_id + tasks.len();
+            let mut step = self.worker_step("cyber-worker", id, spec.model.as_deref(), main)?;
+            let prompt = if first_pass.is_some() {
+                // A different model when one is configured, else fresh context.
+                if let crate::layers::FallbackChoice::Model(other) = self.layers.fallback
+                    && step.def.model != Some(other)
+                    && self.check_ready(Some(other)).is_ok()
+                {
+                    step.def.model = Some(other);
+                    step.origin = Some(other);
+                    step.worker = super::worker_with_model(&step.worker, other);
+                }
+                // Claims and the ledger would tie it to the first pass.
+                step.def.tools.retain(|tool| !["coverage_claim", "finding_list"].contains(tool));
+                format!(
+                    "{}\n\nThis is an independent second pass over a shard another worker also \
+                     tests: do not claim cells; save every candidate you find, duplicates are \
+                     merged later.",
+                    worker.prompt(spec.instructions.as_deref())
+                )
+            } else {
+                worker.second_look = true;
+                worker.vuln_class = "second-look".to_string();
+                worker.endpoints.clear();
+                let targets: BTreeSet<&str> =
+                    specs.iter().map(|spec| spec.target.as_str()).collect();
+                format!(
+                    "Second look for the lead (task {lead}) at: {}. The other workers have ended. \
+                     Call finding_list and coverage_list, then look only for vulnerability \
+                     classes and paths not yet found. Budgets: {} seconds and {} network \
+                     requests. Report what you tested and found.",
+                    targets.into_iter().collect::<Vec<_>>().join(", "),
+                    worker.max_time_secs,
+                    worker.max_requests,
+                )
+            };
+            let mut task = Task::new(
+                id,
+                format!("{label}: {} on {}", worker.vuln_class, worker.target),
+                prompt,
+                vec![step],
+            );
+            task.worker = Some(worker);
+            tasks.push(task);
+        }
+        Ok(skipped)
+    }
+
+    /// The step of a spawned worker, kept to its profile and without any
+    /// lead-only power a replaced definition might add.
+    fn worker_step(
+        &self,
+        agent: &str,
+        id: usize,
+        model: Option<&str>,
+        main: &Conversation,
+    ) -> Result<super::Step, String> {
+        let name = match model {
+            Some(model) => format!("{agent}@{model}#{id}"),
+            None => format!("{agent}#{id}"),
+        };
+        let (mut step, _) = self.build_step(&name, main)?;
+        self.check_ready(step.def.model)?;
+        // A replaced definition must not drop the sandbox or add powers.
+        if !step.def.profile.as_deref().is_some_and(|profile| profile.starts_with("cyber")) {
+            return Err(format!("the {agent} agent must keep a cyber profile"));
+        }
+        step.def.profile = Some(agent.to_string());
+        step.def.tools.retain(|tool| !LEAD_ONLY.contains(tool));
+        step.def.worktree = false;
+        step.def.review = false;
+        Ok(step)
+    }
+
+    /// Starts one fresh triager over `spec`'s candidates.
+    fn spawn_triager(
+        &mut self,
+        index: usize,
+        spec: &TriageSpec,
+        main: &Conversation,
+    ) -> Result<String, String> {
+        let lead = self.tasks[index].id;
+        if self.workers_of(lead).count() >= MAX_WORKERS_PER_LEAD {
+            return Err(format!("a lead starts at most {MAX_WORKERS_PER_LEAD} workers in total"));
+        }
+        let cwd = match &self.tasks[index].step().chat {
+            Some(chat) => chat.cwd.clone(),
+            None => main.cwd.clone(),
+        };
+        let findings = Store::open(&cwd)?.load_findings()?;
+        let busy: BTreeSet<&String> = self
+            .workers_of(lead)
+            .filter(|(task, _)| active(task))
+            .filter_map(|(_, worker)| worker.triage.as_ref())
+            .flat_map(|triage| &triage.ids)
+            .collect();
+        let mut ids: Vec<String> = if spec.ids.is_empty() {
+            findings
+                .iter()
+                .filter(|finding| {
+                    finding.triage.is_none()
+                        && finding.duplicate_of.is_empty()
+                        && finding.status == crate::finding::FindingStatus::Suspected
+                })
+                .map(|finding| finding.id.clone())
+                .collect()
+        } else {
+            spec.ids.iter().map(|id| id.trim().to_ascii_uppercase()).collect()
+        };
+        if let Some(unknown) = ids.iter().find(|id| !findings.iter().any(|f| f.id == **id)) {
+            return Err(format!("unknown finding id {unknown:?}"));
+        }
+        ids.retain(|id| !busy.contains(id));
+        if ids.is_empty() {
+            return Err("there are no candidates to triage".to_string());
+        }
+        let rest = ids.len().saturating_sub(MAX_TRIAGE_IDS);
+        ids.truncate(MAX_TRIAGE_IDS);
+        let shard = WorkerSpec {
+            vuln_class: "triage".to_string(),
+            target: "candidates".to_string(),
+            max_time_secs: spec.max_time_secs,
+            max_requests: Some(0),
+            ..Default::default()
+        };
+        let mut worker = Worker::new(lead, cwd, &shard)?;
+        let prompt = format!(
+            "Triage these candidate findings for the lead (task {lead}): {}. Try to refute each \
+             one and record a verdict with triage_save.{} Budget: {} seconds.",
+            ids.join(", "),
+            spec.diff_base.as_deref().map_or_else(String::new, |base| format!(
+                " Only changes since {base} are under review."
+            )),
+            worker.max_time_secs,
+        );
+        let id = self.next_id;
+        let mut step = self.worker_step("cyber-triager", id, spec.model.as_deref(), main)?;
+        step.def.tools.retain(|tool| crate::agents::CYBER_TRIAGER_TOOLS.contains(tool));
+        worker.triage = Some(TriageShard {
+            ids,
+            diff_base: spec.diff_base.clone(),
+            max_tool_calls: spec.max_tool_calls,
+        });
+        let text = format!(
+            "Started task {id}: {}.{}\nEnd your turn now; you are resumed with its report.",
+            worker.shard(),
+            if rest > 0 {
+                format!(" {rest} more candidates are left for another call.")
+            } else {
+                String::new()
+            }
+        );
+        let mut task = Task::new(id, "candidate triage".to_string(), prompt, vec![step]);
+        task.worker = Some(worker);
+        self.next_id += 1;
+        self.tasks.push(task);
+        Ok(text)
+    }
+
+    /// True for a second look whose lead still has other workers running.
+    pub(super) fn awaits_first_pass(&self, task: &Task) -> bool {
+        task.worker.as_ref().is_some_and(|worker| {
+            worker.second_look
+                && self
+                    .workers_of(worker.lead)
+                    .any(|(task, other)| !other.second_look && active(task))
+        })
     }
 
     fn stop_workers(&mut self, lead: usize, only: Option<usize>) -> Result<String, String> {
@@ -393,8 +619,9 @@ impl Board {
                 }
             }
             text.push_str(
-                "\nAll workers have ended. Check finding_list and coverage_list, validate the \
-                 suspected findings that are not duplicates with validate_finding, then report.",
+                "\nAll workers have ended. Check finding_list and coverage_list, run triage_findings on \
+                 untriaged candidates, validate those triaged needs-validation with \
+                 validate_finding, then report.",
             );
         } else {
             text.push_str(&format!(

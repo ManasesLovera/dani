@@ -162,6 +162,7 @@ fn replay(
 ) -> Result<String, String> {
     let finding = store.finding(id)?;
     check_complete(store, &finding)?;
+    crate::triage::validation_gate(&finding)?;
     check_target(guard, &finding.target)?;
     let control = &finding.negative_control;
     let poc = load_script(store.dir(), &finding.poc, rules, guard)?;

@@ -19,3 +19,5 @@ Use for `scenario = "deployed-app"` (mode `blackbox` or `greybox`) with the `cyb
 7. PoC: for each candidate save evidence under `evidence/`, then a standalone reproduction under `pocs/` (for example a `dani-cyber-poc` JSON file plus the one-line script that runs it) and a negative control: the same check against a case that must not fire (own resource, benign input, protected endpoint). Both scripts must exit 0: the control asserts the safe behaviour. No pipes or redirects in scripts; they run from the project folder, so give paths relative to it.
 8. Record with `finding_save` as suspected, then `validate_finding`. Only a passing positive check with a silent control makes it validated.
 9. Report validated, suspected and not-covered items separately, including skipped ports, databases and endpoints.
+
+See the `recall-first` skill for candidate generation; every candidate is triaged (`triage_save` or `triage_findings`) before replay.

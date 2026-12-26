@@ -47,6 +47,7 @@ pub mod tasks;
 pub mod theme;
 pub mod toolchain;
 pub mod tools;
+pub mod triage;
 pub mod ui;
 pub mod untrusted;
 pub mod usage;
