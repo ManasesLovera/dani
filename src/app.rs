@@ -3742,6 +3742,8 @@ mod runner_client_tests {
                     review_approved: false,
                     elapsed_ms: None,
                     ended: true,
+                    worker: None,
+                    awaiting_workers: false,
                 }],
                 next_id: 8,
             };
@@ -3843,6 +3845,8 @@ mod runner_client_tests {
                     review_approved: false,
                 elapsed_ms: None,
                 ended: true,
+                worker: None,
+                awaiting_workers: false,
             }],
             next_id: 2,
         };

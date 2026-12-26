@@ -176,6 +176,49 @@ enum GuardState {
     Targeted(Arc<Scope>),
 }
 
+/// A worker's own request allowance, shared by every clone of its guard
+/// (tool fetches and sandbox egress gates).
+#[derive(Debug)]
+pub struct RequestBudget {
+    max: u64,
+    used: AtomicU64,
+    exceeded: AtomicBool,
+}
+
+impl RequestBudget {
+    pub fn new(max: u64) -> Self {
+        Self { max, used: AtomicU64::new(0), exceeded: AtomicBool::new(false) }
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed).min(self.max)
+    }
+
+    /// True once a request was refused for lack of budget.
+    pub fn exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Relaxed)
+    }
+
+    fn reserve(&self) -> bool {
+        if self.used.fetch_add(1, Ordering::Relaxed) < self.max {
+            return true;
+        }
+        self.release();
+        self.exceeded.store(true, Ordering::Relaxed);
+        false
+    }
+
+    /// Spends the whole allowance and records a refusal.
+    #[cfg(test)]
+    pub fn exhaust(&self) {
+        while self.reserve() {}
+    }
+
+    fn release(&self) {
+        self.used.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Scope-enforcing gate for network access from cyber tools.
 #[derive(Clone)]
 pub struct NetGuard {
@@ -187,6 +230,8 @@ pub struct NetGuard {
     /// Pinned operational governor (budgets, rate limits, kill switch,
     /// audit). Set when the guard is loaded from a trusted engagement.
     governor: Option<crate::governor::Governor>,
+    /// Per-worker request allowance, on top of the engagement budgets.
+    budget: Option<Arc<RequestBudget>>,
 }
 
 impl NetGuard {
@@ -198,6 +243,7 @@ impl NetGuard {
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
             governor: None,
+            budget: None,
         }
     }
 
@@ -209,6 +255,7 @@ impl NetGuard {
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
             governor: None,
+            budget: None,
         }
     }
 
@@ -220,6 +267,7 @@ impl NetGuard {
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
             governor: None,
+            budget: None,
         }
     }
 
@@ -277,6 +325,12 @@ impl NetGuard {
         }
     }
 
+    /// Limits this guard and its clones to a worker's request allowance.
+    pub fn with_budget(mut self, budget: Arc<RequestBudget>) -> NetGuard {
+        self.budget = Some(budget);
+        self
+    }
+
     /// Asks the governor for a request slot (budget, rate, concurrency,
     /// kill switch) and sleeps the configured jitter. Returns the held
     /// admission; dropping it releases the concurrency slot.
@@ -286,12 +340,21 @@ impl NetGuard {
         method: &str,
         target: &str,
     ) -> Result<Option<crate::governor::RequestAdmission>, String> {
+        if let Some(budget) = &self.budget
+            && !budget.reserve()
+        {
+            return Err(format!("Blocked: worker request budget ({}) reached", budget.max));
+        }
         let Some(governor) = &self.governor else {
             return Ok(None);
         };
-        let admission = governor
-            .admit_request(host, method, target)
-            .map_err(|err| format!("Blocked by governor: {err}"))?;
+        let admission = governor.admit_request(host, method, target).map_err(|err| {
+            // A request the engagement refused does not use up the worker's.
+            if let Some(budget) = &self.budget {
+                budget.release();
+            }
+            format!("Blocked by governor: {err}")
+        })?;
         let jitter = admission.jitter();
         if !jitter.is_zero() {
             std::thread::sleep(jitter);
@@ -1466,6 +1529,20 @@ excluded_hosts = ["203.0.113.10"]"#,
         .with_resolver(FakeResolver::new(&[("mixed.test", &["203.0.113.10"])]));
         let err = guard.check_host_port("mixed.test", 443).unwrap_err();
         assert!(err.contains("excluded"), "{err}");
+    }
+
+    #[test]
+    fn a_worker_request_budget_is_shared_by_guard_clones() {
+        let budget = Arc::new(RequestBudget::new(2));
+        let guard = NetGuard::closed().with_budget(budget.clone());
+        let clone = guard.clone();
+        assert!(guard.admit_network("a.test", "GET", "http://a.test/").is_ok());
+        assert!(clone.admit_network("a.test", "GET", "http://a.test/").is_ok());
+        assert!(!budget.exceeded());
+        let err = guard.admit_network("a.test", "GET", "http://a.test/").unwrap_err();
+        assert!(err.contains("worker request budget (2) reached"), "{err}");
+        assert!(budget.exceeded());
+        assert_eq!(budget.used(), 2);
     }
 
     #[test]

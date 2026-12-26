@@ -55,6 +55,8 @@ use crate::finding::{FindingDetails, split_list};
 
 /// Most characters the prompt summary may take (bytes, including ellipsis).
 pub const SUMMARY_MAX_CHARS: usize = 1200;
+/// How long a coverage claim holds: the longest a worker may run.
+pub const CLAIM_TTL_SECS: u64 = 3600;
 
 const LOCK_FILE: &str = ".lock";
 const MARKER_FILE: &str = "engagement.toml";
@@ -185,6 +187,12 @@ pub struct CoverageEntry {
     pub status: String,
     #[serde(default)]
     pub note: String,
+    /// The agent holding the claim on this cell, empty when unclaimed.
+    #[serde(default)]
+    pub owner: String,
+    /// Unix seconds after which another agent may take over the claim.
+    #[serde(default)]
+    pub claim_expires: u64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -718,12 +726,129 @@ impl Store {
             vuln_class: key.vuln_class,
             status,
             note,
+            owner: String::new(),
+            claim_expires: 0,
             created_at: now.clone(),
             updated_at: now,
         };
         entries.push(entry.clone());
         self.write_coverage(&entries)?;
         Ok((entry, true))
+    }
+
+    /// Claims a coverage cell for `owner` for `ttl_secs`, under the same
+    /// exclusive lock as every writer, so only one agent can win a cell.
+    /// Refused when the cell is already tested or another agent holds an
+    /// unexpired claim.
+    pub fn claim_coverage(
+        &self,
+        key: CoverageKey,
+        owner: &str,
+        ttl_secs: u64,
+    ) -> Result<CoverageEntry, String> {
+        if key.target.is_empty() || key.vuln_class.is_empty() {
+            return Err("coverage target and vuln_class must not be empty".to_string());
+        }
+        if key.vuln_class.chars().count() > 64 {
+            return Err("coverage vuln_class is longer than 64 characters".to_string());
+        }
+        let id = key.id();
+        let _lock = lock_exclusive(&self.dir)?;
+        let mut entries = self.read_coverage()?;
+        let (now, stamp) = (unix_now(), now_text());
+        let expires = now.saturating_add(ttl_secs);
+        let found = entries.iter().position(|entry| {
+            CoverageKey::new(
+                &entry.target,
+                Some(&entry.endpoint),
+                Some(&entry.parameter),
+                &entry.vuln_class,
+            ) == key
+        });
+        let index = match found {
+            Some(index) => {
+                let entry = &mut entries[index];
+                if entry.owner != owner {
+                    if entry.status == "tested" {
+                        return Err(format!("{} is already tested; pick another cell", entry.id));
+                    }
+                    if !entry.owner.is_empty() && entry.claim_expires > now {
+                        return Err(format!(
+                            "{} is claimed by {}; pick another cell",
+                            entry.id, entry.owner
+                        ));
+                    }
+                    entry.status = "claimed".to_string();
+                }
+                entry.owner = owner.to_string();
+                entry.claim_expires = expires;
+                entry.updated_at = stamp;
+                index
+            }
+            None => {
+                entries.push(CoverageEntry {
+                    id,
+                    target: key.target,
+                    endpoint: key.endpoint,
+                    parameter: key.parameter,
+                    vuln_class: key.vuln_class,
+                    status: "claimed".to_string(),
+                    note: String::new(),
+                    owner: owner.to_string(),
+                    claim_expires: expires,
+                    created_at: stamp.clone(),
+                    updated_at: stamp,
+                });
+                entries.len() - 1
+            }
+        };
+        let saved = entries[index].clone();
+        self.write_coverage(&entries)?;
+        Ok(saved)
+    }
+
+    /// Links findings with the same target, endpoint, parameter and class to
+    /// one primary (a validated one first, else the oldest id) through
+    /// `duplicate_of`. Nothing is deleted and no replay input changes.
+    /// Without an endpoint the title must match too. Returns the
+    /// `(duplicate, primary)` pairs found now.
+    pub fn dedupe_findings(&self) -> Result<Vec<(String, String)>, String> {
+        let _lock = lock_exclusive(&self.dir)?;
+        let mut findings = self.read_findings()?;
+        let number = |id: &str| id.strip_prefix("F-").and_then(|n| n.parse::<u32>().ok());
+        let mut order: Vec<usize> = (0..findings.len())
+            .filter(|&at| findings[at].status != FindingStatus::FalsePositive)
+            .collect();
+        order.sort_by_key(|&at| {
+            let finding = &findings[at];
+            (finding.status != FindingStatus::Validated, number(&finding.id))
+        });
+        let mut primaries = BTreeMap::new();
+        let mut pairs = Vec::new();
+        for at in order {
+            let finding = &findings[at];
+            let title = if finding.endpoint.is_empty() {
+                finding.title.to_lowercase()
+            } else {
+                String::new()
+            };
+            let key = (
+                finding.target.clone(),
+                finding.endpoint.clone(),
+                finding.parameter.clone(),
+                finding.vuln_class.clone(),
+                title,
+            );
+            let primary = primaries.entry(key).or_insert_with(|| finding.id.clone()).clone();
+            if primary != finding.id && finding.duplicate_of != primary {
+                pairs.push((finding.id.clone(), primary.clone()));
+                findings[at].duplicate_of = primary;
+            }
+        }
+        if !pairs.is_empty() {
+            self.write_findings(&findings)?;
+        }
+        Ok(pairs)
     }
 
     /// Appends one timestamped entry to `notes.md`.
@@ -1635,6 +1760,60 @@ mod tests {
         let text = fs::read_to_string(engagement_dir(&project).join("coverage.jsonl")).unwrap();
         assert_eq!(text.lines().count(), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_one_concurrent_agent_wins_a_coverage_claim() {
+        let root = temp_root("claims");
+        let store = Store::open(&root).unwrap();
+        let key = || CoverageKey::new("a.test", Some("/login"), None, "xss");
+        let winners: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|n| {
+                    let store = store.clone();
+                    scope.spawn(move || {
+                        let owner = format!("cyber-worker#{n}");
+                        store.claim_coverage(key(), &owner, 60).map(|_| owner)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|handle| handle.join().unwrap().ok()).collect()
+        });
+        assert_eq!(winners.len(), 1);
+        assert_eq!(store.load_coverage().unwrap().len(), 1);
+
+        // The owner may renew; a tested cell is closed to others.
+        store.claim_coverage(key(), &winners[0], 60).unwrap();
+        store.mark_coverage(mark("a.test", Some("/login"), None, "xss")).unwrap();
+        let err = store.claim_coverage(key(), "late", 60).unwrap_err();
+        assert!(err.contains("already tested"), "{err}");
+
+        // A claim left behind by a dead agent expires.
+        let other = || CoverageKey::new("a.test", Some("/search"), None, "xss");
+        store.claim_coverage(other(), "dead", 0).unwrap();
+        assert_eq!(store.claim_coverage(other(), "next", 60).unwrap().owner, "next");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dedupe_links_repeats_without_deleting_them() {
+        let root = temp_root("dedupe");
+        let store = Store::open(&root).unwrap();
+        let at = |title: &str, endpoint: Option<&str>| FindingDraft {
+            endpoint: endpoint.map(str::to_string),
+            ..draft(title)
+        };
+        store.save_finding(None, at("one", Some("/a"))).unwrap();
+        store.save_finding(None, at("same place", Some("/a"))).unwrap();
+        store.save_finding(None, at("elsewhere", Some("/b"))).unwrap();
+        store.save_finding(None, at("no place", None)).unwrap();
+        store.save_finding(None, at("another with no place", None)).unwrap();
+        assert_eq!(store.dedupe_findings().unwrap(), [("F-002".to_string(), "F-001".to_string())]);
+        assert!(store.dedupe_findings().unwrap().is_empty());
+        let findings = store.load_findings().unwrap();
+        assert_eq!(findings.len(), 5);
+        assert_eq!(findings[1].duplicate_of, "F-001");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

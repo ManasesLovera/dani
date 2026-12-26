@@ -582,7 +582,12 @@ fn detail(call: &ToolCall) -> String {
             Some(id) => format!("{id} · {title}"),
             None => title.clone(),
         },
-        ToolCall::FindingList { .. } | ToolCall::CoverageList { .. } | ToolCall::BudgetStatus => {
+        ToolCall::FindingList { .. }
+        | ToolCall::CoverageList { .. }
+        | ToolCall::BudgetStatus
+        | ToolCall::CoverageClaim { .. }
+        | ToolCall::SpawnCyberWorkers { .. }
+        | ToolCall::StopCyberWorkers { .. } => {
             call.summary()
         }
         ToolCall::CoverageMark { target, vuln_class, .. } => {
@@ -647,7 +652,8 @@ fn failed(call: &ToolCall, text: &str) -> bool {
             | ToolCall::CoverageMark { .. }
             | ToolCall::CoverageList { .. }
             | ToolCall::EngagementNote { .. }
-            | ToolCall::BudgetStatus => starts(&["Engagement state error", "Error: "]),
+            | ToolCall::BudgetStatus
+            | ToolCall::CoverageClaim { .. } => starts(&["Engagement state error", "Error: "]),
             // Only the first line is dani's; later ones quote target output.
             ToolCall::ValidateFinding { .. } => !text.lines().next().is_some_and(|line| {
                 line.starts_with("Validation V-") && line.contains(": passed; status ")

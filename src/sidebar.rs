@@ -397,6 +397,7 @@ fn state_text(app: &App, task: &Task) -> String {
         State::Running if task.needs_answer() => "needs answer".to_string(),
         State::Running if task.rounds > 0 => format!("round {}", task.rounds + 1),
         State::Running => "running".to_string(),
+        State::Queued if task.awaiting_workers => "waiting for workers".to_string(),
         State::Queued => match app.board.waits_for(task) {
             Some(id) => format!("after task {id}"),
             None => "queued".to_string(),
