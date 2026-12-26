@@ -192,6 +192,8 @@ pub struct Conversation {
     approved_by_user: bool,
     /// Admission ticket of the tool call currently running on a thread.
     running_ticket: Option<crate::governor::ToolAdmission>,
+    /// Admission ticket of an `ask_user` call waiting for its answer.
+    question_ticket: Option<crate::governor::ToolAdmission>,
     /// Tests point sandbox detection at a fake PATH; None uses the real one.
     #[cfg(test)]
     pub sandbox_path: Option<std::ffi::OsString>,
@@ -254,6 +256,7 @@ impl Conversation {
             startup_rx: None,
             approved_by_user: false,
             running_ticket: None,
+            question_ticket: None,
             #[cfg(test)]
             sandbox_path: None,
             pending_model: None,
@@ -279,7 +282,12 @@ impl Conversation {
         self.board_call = None;
         self.sandbox_prompt = None;
         self.approved_by_user = false;
-        self.running_ticket = None;
+        if let Some(ticket) = self.running_ticket.take() {
+            ticket.abort("conversation stopped before the tool finished");
+        }
+        if let Some(ticket) = self.question_ticket.take() {
+            ticket.abort("conversation stopped before the question was answered");
+        }
         self.tool_queue.clear();
         if std::mem::take(&mut self.claude_inflight) {
             self.claude_session = None;
@@ -388,7 +396,12 @@ impl Conversation {
         self.board_call = None;
         self.sandbox_prompt = None;
         self.approved_by_user = false;
-        self.running_ticket = None;
+        if let Some(ticket) = self.running_ticket.take() {
+            ticket.abort("new turn started before the tool finished");
+        }
+        if let Some(ticket) = self.question_ticket.take() {
+            ticket.abort("new turn started before the question was answered");
+        }
         self.tool_queue.clear();
         self.turn_started = Some(Instant::now());
         self.turn_tokens = 0;
@@ -399,6 +412,13 @@ impl Conversation {
         if self.is_cyber_profile() {
             let _ = self.cyber_guard();
             let _ = self.cyber_rules();
+            // A stopped engagement (kill switch, exhausted budget or a prior
+            // automatic stop) never starts a provider request or the startup
+            // probe; report the reason instead.
+            if let Some(reason) = self.request_block_reason() {
+                self.refuse_request(reason);
+                return;
+            }
             if self.cyber_tools.is_none() {
                 self.start_startup_check();
                 return;
@@ -445,6 +465,13 @@ impl Conversation {
 
     pub fn send_request(&mut self) {
         self.apply_pending_model();
+        // Provider requests are refused when the engagement is stopped, not
+        // only tool calls: a kill switch, exhausted budget or automatic stop
+        // must not spend tokens or keep task retries looping.
+        if let Some(reason) = self.request_block_reason() {
+            self.refuse_request(reason);
+            return;
+        }
         self.failure = None;
         self.failure_kind = None;
         let messages = self.chat_history();
@@ -573,6 +600,12 @@ impl Conversation {
         self.question = None;
         self.board_call = None;
         self.sandbox_prompt = None;
+        if let Some(ticket) = self.running_ticket.take() {
+            ticket.abort("failed reply discarded before the tool finished");
+        }
+        if let Some(ticket) = self.question_ticket.take() {
+            ticket.abort("failed reply discarded before the question was answered");
+        }
         self.tool_queue.clear();
         self.turn_started = None;
         if self.messages.last().is_some_and(|message| message.role == Role::Assistant) {
@@ -809,6 +842,7 @@ impl Conversation {
             self.scroll = 0;
             self.sandbox_prompt = None;
             self.tool_queue.clear();
+            self.finish_question_ticket("Interrupted.");
             self.push_tool_result("Interrupted.".to_string());
             return true;
         }
@@ -844,6 +878,9 @@ impl Conversation {
             }
             self.tool_rx = None;
             self.tool_queue.clear();
+            if let Some(ticket) = self.running_ticket.take() {
+                ticket.abort("tool interrupted by the user");
+            }
             self.push_tool_result("Interrupted.".to_string());
             return;
         }
@@ -921,6 +958,50 @@ impl Conversation {
         match &self.cyber_guard {
             Some(Ok(guard)) => guard.governor().map(|governor| governor.status_summary()),
             _ => None,
+        }
+    }
+
+    /// Why a provider request or startup check must not start, if the
+    /// pinned trusted engagement fails to load or the governor is stopped.
+    fn request_block_reason(&mut self) -> Option<String> {
+        if !self.is_cyber_profile() {
+            return None;
+        }
+        if let Err(err) = self.cyber_guard() {
+            return Some(format!("Engagement scope error: {err}"));
+        }
+        let root = self.cyber_state_root.clone();
+        for flag in [
+            crate::governor::global_stop_path(&root),
+            crate::governor::engagement_stop_path(&root, &self.cwd),
+        ] {
+            if flag.is_file() {
+                return Some(format!(
+                    "engagement stopped by governor: kill switch flag {}",
+                    flag.display()
+                ));
+            }
+        }
+        let governor = self.governor()?;
+        governor.check_ready().err()
+    }
+
+    /// Reports a refused provider request in the conversation and records
+    /// the failure so task supervisors stop or reschedule it.
+    fn refuse_request(&mut self, reason: String) {
+        self.streaming = false;
+        self.stream_rx = None;
+        self.stream_cancel = None;
+        self.startup_rx = None;
+        self.failure = Some(reason.clone());
+        self.failure_kind = Some(llm::ErrorKind::Unknown);
+        self.system(format!("Request not sent: {reason}"));
+    }
+
+    /// Completes the pending `ask_user` admission with its answer.
+    pub fn finish_question_ticket(&mut self, output: &str) {
+        if let Some(ticket) = self.question_ticket.take() {
+            ticket.finish(output);
         }
     }
 
@@ -1133,8 +1214,9 @@ impl Conversation {
                 };
                 if let Err(err) = precheck {
                     let reason = format!("Blocked by engagement scope: {err}");
+                    let scope_violation = crate::governor::is_scope_reason(&err);
                     let source = self.audit_approval_source(&call, approved_by_user);
-                    self.audit_cyber_refusal(&call, "denied", source, &reason, true);
+                    self.audit_cyber_refusal(&call, "denied", source, &reason, scope_violation);
                     self.push_tool_result(reason);
                     self.advance_tools();
                     return;
@@ -1612,7 +1694,19 @@ impl Conversation {
                 self.board_call = Some(call);
                 return;
             }
-            if let ToolCall::AskUser { questions } = call {
+            if matches!(&call, ToolCall::AskUser { .. }) {
+                let admission = match self.admit_cyber_tool(&call, false) {
+                    Ok(admission) => admission,
+                    Err(reason) => {
+                        self.push_tool_result(format!("Error: {reason}"));
+                        self.stop_cyber_loop(&reason);
+                        return;
+                    }
+                };
+                self.question_ticket = admission;
+                let ToolCall::AskUser { questions } = call else {
+                    unreachable!("a non-AskUser call matched above");
+                };
                 self.question = Some(question::Prompt::new(questions));
                 self.scroll = 0;
                 return;
@@ -4173,4 +4267,163 @@ exit 0
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn stopped_engagement_refuses_provider_requests() {
+        let root = crate::sandbox::test_support::temp_dir("conv-governor-stop-request");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        import_root_scope(&project, "mode = \"source\"\n");
+        let state = cyber_state_root(&project);
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.backend = Arc::new(move |_request, _tx, _cancel| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        crate::governor::set_global_stop(&state).unwrap();
+        chat.send_prompt("audit".into(), Vec::new(), "t0".into());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(chat.failure.is_some());
+        let last = chat.messages.last().unwrap().text.clone();
+        assert!(last.contains("Request not sent"), "{last}");
+        assert!(last.contains("kill switch"), "{last}");
+        crate::governor::clear_global_stop(&state).unwrap();
+
+        // A persisted automatic stop also blocks provider requests.
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.backend = Arc::new(move |_request, _tx, _cancel| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let _ = chat.cyber_guard().unwrap();
+        let governor = chat.governor().unwrap();
+        governor.request_stop("budget exhausted: test stop");
+        chat.send_prompt("audit".into(), Vec::new(), "t0".into());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let last = chat.messages.last().unwrap().text.clone();
+        assert!(last.contains("Request not sent") && last.contains("test stop"), "{last}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ask_user_is_admitted_and_audited() {
+        let root = crate::sandbox::test_support::temp_dir("conv-governor-ask");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        import_root_scope(
+            &project,
+            "id = \"acme\"\nmode = \"source\"\n[scope]\nmax_tool_calls = 0\n",
+        );
+        let ask = || {
+            tools::parse(&tools::canonical_block(
+                "ask_user",
+                &serde_json::json!({
+                    "questions": [{
+                        "header": "Pick",
+                        "question": "Choose one?",
+                        "options": [
+                            {"label": "A", "description": "first"},
+                            {"label": "B", "description": "second"},
+                        ],
+                    }],
+                }),
+            ))
+            .unwrap()
+        };
+
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.agent.as_mut().unwrap().tools.push("ask_user");
+        let _ = chat.cyber_guard().unwrap();
+        chat.tool_queue = ask().calls.into();
+        chat.advance_tools();
+        assert!(chat.question.is_none(), "zero tool budget must refuse ask_user");
+        let refused = last_tool(&chat);
+        assert!(refused.contains("tool-call budget is zero"), "{refused}");
+        let audit = project.join(".dani/cyber/acme/runs/audit.jsonl");
+        let text = std::fs::read_to_string(&audit).unwrap();
+        assert!(text.contains("tool_refused") && text.contains("\"tool\":\"ask_user\""), "{text}");
+
+        // With budget, ask_user is admitted, counted and finished with its answer.
+        let root = crate::sandbox::test_support::temp_dir("conv-governor-ask-ok");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        import_root_scope(
+            &project,
+            "id = \"acme\"\nmode = \"source\"\n[scope]\nmax_tool_calls = 5\n",
+        );
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.agent.as_mut().unwrap().tools.push("ask_user");
+        let _ = chat.cyber_guard().unwrap();
+        chat.tool_queue = ask().calls.into();
+        chat.advance_tools();
+        assert!(chat.question.is_some(), "ask_user should present the question");
+        assert_eq!(chat.governor().unwrap().status().tool_calls, 1);
+        chat.question = None;
+        chat.finish_question_ticket("User picked A");
+        let audit = project.join(".dani/cyber/acme/runs/audit.jsonl");
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&audit)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let allowed = entries
+            .iter()
+            .find(|entry| entry["event"] == "tool_allowed")
+            .expect("ask_user admission");
+        assert_eq!(allowed["tool"], "ask_user");
+        let call_id = allowed["call_id"].as_str().unwrap().to_string();
+        let finished = entries
+            .iter()
+            .find(|entry| entry["event"] == "tool_finished" && entry["call_id"] == call_id)
+            .expect("ask_user completion");
+        let output_ref = finished["output_ref"].as_str().expect("output ref");
+        assert_eq!(
+            std::fs::read_to_string(project.join(".dani/cyber/acme/runs").join(output_ref)).unwrap(),
+            "User picked A"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_tool_gets_a_terminal_audit_entry() {
+        let root = crate::sandbox::test_support::temp_dir("conv-governor-interrupt");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        import_root_scope(
+            &project,
+            "id = \"acme\"\nmode = \"source\"\n",
+        );
+        let mut chat = cyber_chat(&project, None, "cyber");
+        let _ = chat.cyber_guard().unwrap();
+        let governor = chat.governor().unwrap();
+        let ticket = governor
+            .admit_tool("bash", vec!["bash".into(), "-c".into(), "sleep 9".into()], "allowed", "allowlist")
+            .unwrap();
+        chat.running_ticket = Some(ticket);
+        chat.running_tool = Some(ToolCall::Bash { command: "sleep 9".into() });
+        chat.interrupt();
+        assert!(chat.running_tool.is_none());
+        assert_eq!(last_tool(&chat), "Interrupted.");
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(
+            project.join(".dani/cyber/acme/runs/audit.jsonl"),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+        let finished = entries
+            .iter()
+            .find(|entry| entry["event"] == "tool_finished")
+            .expect("terminal audit entry for the interrupted tool");
+        assert!(finished["reason"].as_str().unwrap().contains("interrupted"), "{finished}");
+        assert!(finished["duration_ms"].is_u64(), "{finished}");
+        let output_ref = finished["output_ref"].as_str().expect("output ref");
+        assert!(project.join(".dani/cyber/acme/runs").join(output_ref).is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -972,12 +972,11 @@ impl App {
                 || crate::governor::engagement_stop_active(&root, &cwd));
         if stopped && !self.kill_switch_noticed {
             self.kill_switch_noticed = true;
-            if self.busy() {
+            if self.chat.is_cyber_profile() && self.busy() {
                 self.interrupt();
             }
-            if !self.board.tasks.is_empty() || self.runner_enabled {
-                self.stop_all_tasks();
-            }
+            // Local board polls and the detached runner observe the flag and
+            // stop cyber workers themselves; non-cyber work is untouched.
             self.system(format!(
                 "Kill switch is active ({}); cyber tools and workers are stopped. \
                  Resume with `/resume` or `dani cyber resume`.",
@@ -1155,9 +1154,8 @@ impl App {
                 if self.busy() {
                     self.interrupt();
                 }
-                if !self.board.tasks.is_empty() || self.runner_enabled {
-                    self.stop_all_tasks();
-                }
+                // Local board polls and the detached runner observe the STOP
+                // flag and stop cyber workers; non-cyber work is untouched.
                 self.system(format!(
                     "Kill switch engaged ({}). Cyber tools and workers are stopped until \
                      `/resume` or `dani cyber resume`.",
@@ -2655,17 +2653,23 @@ impl App {
             return;
         }
         if outcome == Outcome::Submit {
-            chat.push_tool_result(prompt.result(provider));
+            let result = prompt.result(provider);
+            chat.finish_question_ticket(&result);
+            chat.push_tool_result(result);
             chat.advance_tools();
         } else if from_agent {
-            chat.push_tool_result(format!(
+            let declined = format!(
                 "{} Do nothing that needed their consent; otherwise take the sensible option \
                  and say so in your report.",
                 question::DECLINED
-            ));
+            );
+            chat.finish_question_ticket(&declined);
+            chat.push_tool_result(declined);
             chat.advance_tools();
         } else {
-            chat.push_tool_result(question::DECLINED.to_string());
+            let declined = question::DECLINED.to_string();
+            chat.finish_question_ticket(&declined);
+            chat.push_tool_result(declined);
             chat.tool_queue.clear();
         }
         self.agent_prompt = None;

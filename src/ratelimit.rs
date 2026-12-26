@@ -44,6 +44,32 @@ impl TokenBucket {
         self.tokens
     }
 
+    /// Rebuilds a bucket from persisted state at `now_ms` (milliseconds since
+    /// the Unix epoch): tokens refill for the elapsed time since `last_ms`
+    /// and the bucket clock starts now. Used by the governor so every worker
+    /// and process shares the same per-host bucket.
+    pub fn from_persisted(
+        rate_per_sec: f64,
+        burst: f64,
+        tokens: f64,
+        last_ms: u64,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        let now = Instant::now();
+        let mut bucket = Self::new_at(rate_per_sec, burst, now)?;
+        if tokens.is_finite() && tokens >= 0.0 {
+            let elapsed = now_ms.saturating_sub(last_ms) as f64 / 1000.0;
+            bucket.tokens = (tokens + elapsed * rate_per_sec).min(burst);
+        }
+        bucket.last = now;
+        Ok(bucket)
+    }
+
+    /// Tokens available after the last refill or take.
+    pub fn tokens(&self) -> f64 {
+        self.tokens
+    }
+
     fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         if elapsed > 0.0 {
@@ -172,12 +198,16 @@ impl RateLimiter {
     }
 
     /// Acquires a token and concurrency slot for `host` at `Instant::now()`.
+    /// Shared helpers without persisted state (T10/T14) use this; the T15
+    /// governor keeps the authoritative buckets in trusted host state.
+    #[allow(dead_code)]
     pub fn acquire(&self, host: &str) -> Result<(Permit, Duration), LimitError> {
         self.acquire_at(host, Instant::now())
     }
 
     /// Acquires a token and concurrency slot for `host` at `now`, returning
     /// the permit and the jitter to sleep before sending the request.
+    #[allow(dead_code)]
     pub fn acquire_at(&self, host: &str, now: Instant) -> Result<(Permit, Duration), LimitError> {
         let mut hosts = self
             .hosts
@@ -267,6 +297,18 @@ mod tests {
         assert!(TokenBucket::new_at(f64::NAN, 1.0, now).is_err());
         assert!(TokenBucket::new_at(1.0, 0.0, now).is_err());
         assert!(TokenBucket::new_at(1.0, 0.5, now).is_err());
+    }
+
+    #[test]
+    fn persisted_bucket_state_refills_and_consumes() {
+        let mut bucket = TokenBucket::from_persisted(2.0, 3.0, 1.0, 1_000, 1_500).unwrap();
+        assert!((bucket.tokens() - 2.0).abs() < 1e-9);
+        assert!(bucket.try_take_at(Instant::now()).is_ok());
+        assert!((bucket.tokens() - 1.0).abs() < 0.01);
+        // Refill is capped at the burst even after a long idle time.
+        let bucket = TokenBucket::from_persisted(2.0, 3.0, 0.0, 1_000, 100_000).unwrap();
+        assert!((bucket.tokens() - 3.0).abs() < 1e-9);
+        assert!(TokenBucket::from_persisted(0.0, 1.0, 0.0, 0, 0).is_err());
     }
 
     #[test]

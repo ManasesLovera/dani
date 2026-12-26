@@ -255,6 +255,13 @@ impl NetGuard {
     }
 
     fn note_scope_violation(&self, reason: &str) {
+        // Only policy denials (host/port/path/method/IP/exclusion/source
+        // mode or raw-tunnel scope) are scope violation attempts; malformed
+        // URLs, unsupported schemes and transient DNS failures are ordinary
+        // failed calls and must not halt the engagement.
+        if !crate::governor::is_scope_reason(reason) {
+            return;
+        }
         if let Some(governor) = &self.governor {
             governor.record_scope_violation(reason);
         }
@@ -432,17 +439,22 @@ impl NetGuard {
 
     /// Builds an HTTP client pinned to the validated addresses, with
     /// redirects disabled and environment proxies ignored.
-    pub fn client_for(&self, raw_url: &str, method: &str) -> Result<(Client, Url), String> {
+    /// Builds an HTTP client for one guarded request. The returned request
+    /// admission must be held until the response (and its body) has been
+    /// read so the governor's concurrency lease covers the whole request.
+    pub fn client_for(
+        &self,
+        raw_url: &str,
+        method: &str,
+    ) -> Result<(Client, Url, Option<crate::governor::RequestAdmission>), String> {
         let checked = self.check_url(raw_url, method).map_err(|err| {
             self.note_scope_violation(&err);
             err
         })?;
         let url = checked.url.clone().expect("check_url sets the URL");
-        // Admit the request before building the client; the concurrency slot
-        // is released when this call returns (one request per client_for).
-        let _admission = self.admit_network(&checked.host_string, method, raw_url)?;
+        let admission = self.admit_network(&checked.host_string, method, raw_url)?;
         let client = build_client(&checked, Duration::from_secs(30), None)?;
-        Ok((client, url))
+        Ok((client, url, admission))
     }
 
     /// Fetches a URL through the scope gate, following redirects manually and
@@ -2359,5 +2371,59 @@ ports = [{port}]
         assert!(dir.join(GATE_SOCKET_FILE).exists());
         drop(gate);
         assert!(!dir.exists(), "the sandbox gate must remove its directory on drop");
+    }
+
+    #[test]
+    fn governor_admission_and_scope_classification_in_the_network_gate() {
+        let root = std::env::temp_dir().join(format!("dani-netguard-governor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let state = root.join("state");
+        let cyber = project.join(".dani").join("cyber");
+        fs::create_dir_all(&cyber).unwrap();
+        let template = cyber.join("engagement.toml");
+        fs::write(
+            &template,
+            "id = \"acme\"\nmode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\", \"app.test\"]\nports = [1]\npaths = [\"/ok\"]\nmethods = [\"GET\"]\nmax_rate = 10\nmax_burst = 10\nmax_concurrency = 1\nmax_requests = 10\n",
+        )
+        .unwrap();
+        crate::scope::import_engagement_in(&state, &project, Some(&template)).unwrap();
+        let guard = NetGuard::for_cyber_in(&project, &state).unwrap();
+        let governor = guard.governor().unwrap().clone();
+
+        // Malformed URLs, unsupported schemes and DNS errors are ordinary
+        // failed calls, not scope violation attempts.
+        assert!(guard.fetch("not a url", "ua").is_err());
+        assert!(guard.fetch("ftp://127.0.0.1/ok", "ua").is_err());
+        let dns_guard = NetGuard::for_cyber_in(&project, &state)
+            .unwrap()
+            .with_resolver(FakeResolver::new(&[]));
+        let err = dns_guard.fetch("http://app.test:1/ok", "ua").unwrap_err();
+        assert!(err.contains("could not resolve host"), "{err}");
+        let status = governor.status();
+        assert_eq!(status.scope_violations, 0, "{status:?}");
+        assert!(status.stop_reason.is_none(), "{status:?}");
+
+        // client_for returns the admission, so holding it keeps the
+        // concurrency lease until the request/response completes.
+        let (_, _, first) = guard.client_for("http://127.0.0.1:1/ok", "GET").unwrap();
+        assert!(first.is_some());
+        let err = guard.client_for("http://127.0.0.1:1/ok", "GET").unwrap_err();
+        assert!(err.contains("concurrency limit reached for host 127.0.0.1"), "{err}");
+        drop(first);
+        let (_, _, again) = guard.client_for("http://127.0.0.1:1/ok", "GET").unwrap();
+        assert!(again.is_some());
+        drop(again);
+
+        // An actual policy denial records a scope violation and stops.
+        let err = guard.fetch("http://127.0.0.1:1/admin", "ua").unwrap_err();
+        assert!(err.contains("path"), "{err}");
+        let status = governor.status();
+        assert_eq!(status.scope_violations, 1);
+        assert!(
+            status.stop_reason.as_deref().unwrap().contains("scope violation attempt"),
+            "{status:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

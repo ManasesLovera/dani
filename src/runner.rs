@@ -630,15 +630,18 @@ fn answer_task(board: &mut Board, task: usize, result: Option<String>) -> Result
     }
     match result {
         Some(text) => {
+            chat.finish_question_ticket(&text);
             chat.push_tool_result(text);
             chat.advance_tools();
         }
         None => {
-            chat.push_tool_result(format!(
+            let declined = format!(
                 "{} Do nothing that needed their consent; otherwise take the sensible option \
                  and say so in your report.",
                 question::DECLINED
-            ));
+            );
+            chat.finish_question_ticket(&declined);
+            chat.push_tool_result(declined);
             chat.advance_tools();
         }
     }
@@ -1055,4 +1058,52 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn supervisor_poll_honors_kill_switch_for_cyber_tasks_only() {
+        let dir = temp_dir("kill-switch");
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let state = dir.join("state");
+        let mut main = main_chat(&project);
+        main.cyber_state_root = state.clone();
+        let cyber = TaskSpec {
+            title: "scan".into(),
+            prompt: "scan".into(),
+            steps: vec!["cyber".into()],
+            after: None,
+        };
+        let coder = TaskSpec {
+            title: "code".into(),
+            prompt: "code".into(),
+            steps: vec!["coder".into()],
+            after: None,
+        };
+        let mut board = board_for(&project);
+        board.handle(
+            &ToolCall::CreateTasks { tasks: vec![cyber.clone(), coder] },
+            &main,
+        );
+        crate::governor::set_global_stop(&state).unwrap();
+        let stopped = board.stop_cyber_for_kill_switch(&main);
+        assert_eq!(stopped, 1);
+        assert_eq!(board.tasks[0].state, crate::tasks::State::Stopped);
+        assert_eq!(board.tasks[1].state, crate::tasks::State::Queued);
+        assert!(
+            board.notices.iter().any(|notice| notice.contains("kill switch")),
+            "{:?}",
+            board.notices
+        );
+        crate::governor::clear_global_stop(&state).unwrap();
+
+        // The same observation runs at the start of poll_checked, the loop
+        // the detached supervisor calls every tick.
+        let mut board = board_for(&project);
+        board.handle(&ToolCall::CreateTasks { tasks: vec![cyber] }, &main);
+        crate::governor::set_global_stop(&state).unwrap();
+        board.poll_checked(&main, false);
+        assert_eq!(board.tasks[0].state, crate::tasks::State::Stopped);
+        crate::governor::clear_global_stop(&state).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
