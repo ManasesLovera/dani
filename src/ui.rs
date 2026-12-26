@@ -796,6 +796,13 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
                 }
             }
         }
+        ToolCall::CheckTools { scenario, tools } => {
+            hash_opt_str(hash, scenario.as_deref());
+            hash_bytes(hash, &(tools.len() as u64).to_le_bytes());
+            for tool in tools {
+                hash_str(hash, tool);
+            }
+        }
         ToolCall::SpawnAgent { agent, title, prompt, model } => {
             hash_str(hash, agent);
             hash_str(hash, title);

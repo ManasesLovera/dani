@@ -237,6 +237,7 @@ mod tests {
                 replace_all: false,
             },
             ToolCall::AskUser { questions: Vec::new() },
+            ToolCall::CheckTools { scenario: None, tools: Vec::new() },
             ToolCall::ListTasks,
         ];
         for call in &local {

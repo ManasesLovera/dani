@@ -50,6 +50,16 @@ pub enum ToolCall {
     },
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
+    /// Read-only cyber tool inventory: detects host and sandbox tools and
+    /// reports missing ones with why they help and how to install them.
+    CheckTools {
+        /// Only tools used by this scenario id.
+        #[serde(default)]
+        scenario: Option<String>,
+        /// Only these tool names.
+        #[serde(default)]
+        tools: Vec<String>,
+    },
     // The task board carries out the ones below.
     SpawnAgent {
         agent: String,
@@ -107,6 +117,7 @@ impl ToolCall {
             ToolCall::Glob { .. } => "glob",
             ToolCall::Grep { .. } => "grep",
             ToolCall::AskUser { .. } => "ask_user",
+            ToolCall::CheckTools { .. } => "check_tools",
             ToolCall::SpawnAgent { .. } => "spawn_agent",
             ToolCall::CreateTasks { .. } => "create_tasks",
             ToolCall::MessageAgent { .. } => "message_agent",
@@ -191,6 +202,20 @@ impl ToolCall {
             ToolCall::AskUser { questions } => {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
+            }
+            ToolCall::CheckTools { scenario, tools } => {
+                let mut parts = Vec::new();
+                if let Some(scenario) = scenario {
+                    parts.push(format!("scenario {scenario}"));
+                }
+                if !tools.is_empty() {
+                    parts.push(tools.join(", "));
+                }
+                if parts.is_empty() {
+                    "check_tools".to_string()
+                } else {
+                    format!("check_tools: {}", parts.join("; "))
+                }
             }
             ToolCall::SpawnAgent { agent, title, model, .. } => {
                 let model = model.as_ref().map(|model| format!(", {model}")).unwrap_or_default();
@@ -583,6 +608,22 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
         "ask_user" | "question" => ToolCall::AskUser {
             questions: question::from_args(args)?,
         },
+        "check_tools" => ToolCall::CheckTools {
+            scenario: opt_str(args, "scenario"),
+            tools: args
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|tool| !tool.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
         "spawn_agent" => ToolCall::SpawnAgent {
             agent: opt_str(args, "agent").unwrap_or_else(|| "general".to_string()),
             title: line(args, "title")?,
@@ -751,6 +792,22 @@ fn all_schemas() -> Value {
                 },
             }),
             &["questions"]),
+        tool("check_tools",
+            "Read-only cyber tool inventory: detect which catalogued tools are available on \
+             the host and inside the sandbox image. Missing tools are returned with why each \
+             helps, the scenarios and skills that use it, its package names and install \
+             commands per distro. Prefer tools already in the sandbox image and the Rust \
+             helpers. This never installs anything: ask the user with ask_user before \
+             installing a tool or running any install command.",
+            json!({
+                "scenario": {"type": "string", "description": "Only tools used by this scenario id."},
+                "tools": {
+                    "type": "array",
+                    "description": "Only these catalogued tool names.",
+                    "items": {"type": "string"},
+                },
+            }),
+            &[]),
         tool("spawn_agent",
             "Start an agent in the background on one piece of work. It cannot see this chat, so \
              the prompt must hold everything it needs. Agents use a default model for this \
@@ -879,6 +936,12 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
             run_grep(cwd, pattern, path.as_deref(), glob.as_deref(), *ignore_case)
         }
         ToolCall::AskUser { .. } => question::DECLINED.to_string(),
+        ToolCall::CheckTools { scenario, tools } => crate::toolchain::execute_check_tools(
+            cwd,
+            &crate::toolchain::DetectEnv::resolve(),
+            scenario.as_deref(),
+            tools,
+        ),
         _ => format!("{} is not available here.", call.name()),
     }
 }
@@ -2290,6 +2353,50 @@ mod tests {
         );
         assert!(out.contains("Blocked by engagement scope") && out.contains("path"), "{out}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_tools_parses_describes_and_never_needs_approval() {
+        let text = canonical_block(
+            "check_tools",
+            &json!({"scenario": "web-assessment", "tools": [" semgrep ", "trivy", ""]}),
+        );
+        let parsed = parse(&text).expect("parses");
+        match first(parsed) {
+            call @ ToolCall::CheckTools { .. } => {
+                let ToolCall::CheckTools { scenario, tools } = &call else { unreachable!() };
+                assert_eq!(scenario.as_deref(), Some("web-assessment"));
+                assert_eq!(tools, &["semgrep", "trivy"]);
+                assert_eq!(call.name(), "check_tools");
+                assert_eq!(call.summary(), "check_tools: scenario web-assessment; semgrep, trivy");
+                assert!(!call.for_board());
+                for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+                    assert_eq!(decision(mode, &call), ToolDecision::Allow, "{mode}");
+                }
+            }
+            other => panic!("expected check_tools, got {other:?}"),
+        }
+        let empty = build_call("check_tools", &json!({})).expect("all fields optional");
+        assert_eq!(empty.summary(), "check_tools");
+        let schema = schemas(None);
+        let tool = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| {
+                tool.pointer("/function/name").and_then(Value::as_str) == Some("check_tools")
+            })
+            .expect("schema entry");
+        let required = tool
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(required.is_empty(), "{required:?}");
+        let about = tool.pointer("/function/description").and_then(Value::as_str).unwrap();
+        assert!(
+            about.contains("Read-only") && about.contains("ask_user") && about.contains("never installs"),
+            "{about}"
+        );
     }
 
     #[test]

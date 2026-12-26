@@ -29,6 +29,7 @@ mod sessions;
 mod sidebar;
 mod tasks;
 mod theme;
+mod toolchain;
 mod tools;
 mod ui;
 mod untrusted;
