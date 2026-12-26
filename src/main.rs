@@ -16,8 +16,8 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use dani::app::App;
 use dani::input::{InputEvent, MouseInput, MouseKind};
 use dani::{
-    accounting, auth, catalog, config, display_path, governor, herdr, input, llm, process, rules,
-    runner, scope, secrets, ui, viewer,
+    accounting, auth, catalog, config, display_path, governor, herdr, input, llm, process, report,
+    rules, runner, scope, secrets, ui, viewer,
 };
 
 #[derive(Debug, Parser)]
@@ -135,6 +135,26 @@ enum CyberAction {
         #[arg(long)]
         project: Option<std::path::PathBuf>,
         /// Print the summary and entries as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export the engagement report from its working data (offline).
+    Report {
+        /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+        /// Engagement folder id under .dani/cyber/<id> (default: this
+        /// project's engagement folder).
+        #[arg(long)]
+        engagement: Option<String>,
+        /// Report format: markdown, sarif or both (default: both, or markdown
+        /// with --out).
+        #[arg(long)]
+        format: Option<String>,
+        /// Write the document to this file instead of the engagement folder.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        /// Print the outcome as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -395,6 +415,75 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
             }
             Ok(())
         }
+        CyberAction::Report { project, engagement: id, format, out, json } => {
+            let project = resolve_project(project)?;
+            let data = report::load_for(&project, id.as_deref())?;
+            let requested: Option<Vec<report::Format>> = match format.as_deref().map(str::trim) {
+                None => None,
+                Some(raw) if raw.eq_ignore_ascii_case("both") => {
+                    Some(vec![report::Format::Markdown, report::Format::Sarif])
+                }
+                Some(raw) => Some(vec![report::Format::parse(raw)?]),
+            };
+            let mut written: Vec<String> = Vec::new();
+            match out {
+                Some(path) => {
+                    let formats =
+                        requested.unwrap_or_else(|| vec![report::Format::Markdown]);
+                    if formats.len() != 1 {
+                        return Err(
+                            "--out writes one format; use --format markdown or --format sarif"
+                                .to_string(),
+                        );
+                    }
+                    let text = report::render(&data, formats[0])?;
+                    std::fs::write(&path, text)
+                        .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+                    written.push(path.display().to_string());
+                }
+                None => {
+                    let formats = requested.unwrap_or_else(|| {
+                        vec![report::Format::Markdown, report::Format::Sarif]
+                    });
+                    for chosen in formats {
+                        let path = report::write_report(&data, chosen)?;
+                        written.push(path.display().to_string());
+                    }
+                }
+            }
+            let counts = report::counts(&data);
+            if json {
+                let value = serde_json::json!({
+                    "findings": counts.findings,
+                    "validated": counts.validated,
+                    "confirmed": counts.confirmed,
+                    "suspected": counts.suspected,
+                    "falsePositive": counts.false_positive,
+                    "coverage": counts.coverage,
+                    "notCovered": counts.not_covered,
+                    "written": written,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?
+                );
+            } else {
+                for path in &written {
+                    println!("Wrote {path}");
+                }
+                println!(
+                    "Findings: {} ({} validated, {} confirmed, {} suspected, {} false positive);                      coverage: {} cells, {} not covered",
+                    counts.findings,
+                    counts.validated,
+                    counts.confirmed,
+                    counts.suspected,
+                    counts.false_positive,
+                    counts.coverage,
+                    counts.not_covered
+                );
+            }
+            Ok(())
+        }
         CyberAction::Show { project } => {
             let project = resolve_project(project)?;
             let path = scope::trusted_engagement_path(&project);
@@ -554,6 +643,7 @@ fn run<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dani::{engagement, finding};
     use ratatui::backend::TestBackend;
     use std::time::Instant;
 
@@ -617,6 +707,114 @@ mod tests {
             cli.command,
             Some(Command::Cyber { action: CyberAction::Resume { project: Some(_) } })
         ));
+    }
+
+    #[test]
+    fn cyber_report_parses_and_writes_reports() {
+        let dir = std::env::temp_dir().join(format!("dani-report-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = engagement::Store::open(&dir).unwrap();
+        store
+            .save_finding(
+                None,
+                engagement::FindingDraft {
+                    title: "Open redirect".to_string(),
+                    vuln_class: "open redirect".to_string(),
+                    target: "https://app.test".to_string(),
+                    endpoint: Some("/go".to_string()),
+                    parameter: Some("next".to_string()),
+                    severity: Some("medium".to_string()),
+                    status: Some("confirmed".to_string()),
+                    description: "Redirects off-site.".to_string(),
+                    evidence: None,
+                    poc: None,
+                    details: finding::FindingDetails {
+                        cvss_vector: Some(
+                            "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N".to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let project_dir = dir.to_str().unwrap();
+        let run = |extra: &[&str]| {
+            let args = ["dani", "cyber", "report", "--project", project_dir];
+            Cli::try_parse_from(args.iter().copied().chain(extra.iter().copied())).unwrap()
+        };
+        match run(&[]).command {
+            Some(Command::Cyber { action: CyberAction::Report { project, engagement, format, out, json } }) => {
+                assert_eq!(project.as_deref(), Some(std::path::Path::new(project_dir)));
+                assert!(engagement.is_none());
+                assert!(format.is_none());
+                assert!(out.is_none());
+                assert!(!json);
+            }
+            _ => panic!("expected cyber report"),
+        }
+        let args = ["dani", "cyber", "report", "--engagement", "acme", "--format", "sarif", "--out", "x.sarif", "--json"];
+        match Cli::try_parse_from(args).unwrap().command {
+            Some(Command::Cyber { action: CyberAction::Report { engagement, format, out, json, .. } }) => {
+                assert_eq!(engagement.as_deref(), Some("acme"));
+                assert_eq!(format.as_deref(), Some("sarif"));
+                assert_eq!(out.as_deref(), Some(std::path::Path::new("x.sarif")));
+                assert!(json);
+            }
+            _ => panic!("expected cyber report"),
+        }
+
+        // Default invocation writes report.md and report.sarif into the
+        // project's engagement directory.
+        let action = |extra: &[&str]| match run(extra).command {
+            Some(Command::Cyber { action }) => action,
+            _ => panic!("expected cyber report"),
+        };
+        run_cyber_command(action(&[])).unwrap();
+        let md = std::fs::read_to_string(store.dir().join("report.md")).unwrap();
+        assert!(md.starts_with("# Security assessment report\n"), "{md}");
+        assert!(md.contains("### F-001: Open redirect"), "{md}");
+        let sarif: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store.dir().join("report.sarif")).unwrap())
+                .unwrap();
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["level"], "warning");
+        assert_eq!(sarif["runs"][0]["results"][0]["properties"]["cvssScore"], 6.1);
+
+        // Selecting the folder by engagement id and writing one format to --out.
+        let id = store.dir().file_name().unwrap().to_str().unwrap();
+        let out = dir.join("chosen.sarif");
+        let extra = [
+            "--engagement",
+            id,
+            "--format",
+            "sarif",
+            "--out",
+            out.to_str().unwrap(),
+            "--json",
+        ];
+        assert!(run_cyber_command(action(&extra)).is_ok());
+        let chosen: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(chosen["version"], "2.1.0");
+
+        // --out needs one format.
+        assert!(run_cyber_command(action(&[
+            "--format", "both", "--out", out.to_str().unwrap()
+        ]))
+        .is_err());
+
+        // Invalid ids, formats and missing folders are refused.
+        assert!(run_cyber_command(action(&["--engagement", "../escape"])).is_err());
+        assert!(run_cyber_command(action(&["--format", "pdf"])).is_err());
+        let missing = dir.join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        let args = ["dani", "cyber", "report", "--project", missing.to_str().unwrap()];
+        match Cli::try_parse_from(args).unwrap().command {
+            Some(Command::Cyber { action }) => assert!(run_cyber_command(action).is_err()),
+            _ => panic!("expected cyber report"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

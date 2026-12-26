@@ -1,0 +1,384 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "properties": {
+        "budget": {
+          "rateTokens": 12,
+          "recorded": true,
+          "requests": 12,
+          "startedAt": 1767000000,
+          "timeSpentSecs": 300,
+          "toolCalls": 7,
+          "updatedAt": 1767000300
+        },
+        "coverage": {
+          "notCovered": 2,
+          "recorded": 3,
+          "tested": 1
+        },
+        "engagement": {
+          "allowedDomains": [],
+          "allowedHosts": [
+            "app.acme.test",
+            "10.0.0.0/24"
+          ],
+          "excludedHosts": [
+            "admin.acme.test"
+          ],
+          "id": "acme-web",
+          "maxConcurrency": 2,
+          "maxHostTimeSecs": null,
+          "maxRate": 5.0,
+          "maxRequests": 100,
+          "maxTimeSecs": 3600,
+          "maxTokens": null,
+          "maxToolCalls": 50,
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "mode": "blackbox",
+          "name": "Acme web",
+          "paths": [
+            "/api/*",
+            "/login"
+          ],
+          "ports": [
+            "80",
+            "443",
+            "8000"
+          ],
+          "recorded": true,
+          "scenario": null,
+          "targetUrls": [
+            "https://app.acme.test/login"
+          ]
+        },
+        "notCovered": [
+          {
+            "endpoint": "/search",
+            "id": "C-9b781a90dca0bd2b",
+            "note": "out of time",
+            "parameter": "q",
+            "status": "skipped",
+            "target": "https://app.acme.test",
+            "vulnClass": "xss"
+          },
+          {
+            "endpoint": "/api/users",
+            "id": "C-f524b467995d7b2e",
+            "note": "needs account",
+            "parameter": "",
+            "status": "planned",
+            "target": "https://app.acme.test",
+            "vulnClass": "idor"
+          }
+        ],
+        "summary": {
+          "confirmed": 1,
+          "falsePositive": 1,
+          "findings": 4,
+          "suspected": 1,
+          "validated": 1
+        },
+        "toolchain": {
+          "checkedAt": "2026-12-01T09:00:00+00:00",
+          "environment": "sandbox",
+          "missing": [
+            "nmap",
+            "zap"
+          ],
+          "recorded": true
+        }
+      },
+      "results": [
+        {
+          "kind": "fail",
+          "level": "error",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "https://app.acme.test/login"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "SQL injection in login\n\nUnion-based injection; contact [redacted:email] with token abc."
+          },
+          "partialFingerprints": {
+            "daniFindingId": "F-001"
+          },
+          "properties": {
+            "assumptions": "No WAF in front of the login endpoint.",
+            "confidence": "high",
+            "confirmed": true,
+            "counterevidence": "Rate limiting slows guessing but does not stop SQLi.",
+            "createdAt": "2026-12-01T09:00:00+00:00",
+            "cvssScore": 9.8,
+            "cvssVector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "effectiveSeverity": "high",
+            "endpoint": "/login",
+            "evidence": [
+              "evidence/F-001/request.txt"
+            ],
+            "expectedResult": "LEAKED",
+            "falsePositive": false,
+            "fix": "Use bound parameters in the login query.",
+            "id": "F-001",
+            "impact": "Attacker reads any account row; password=[redacted]",
+            "negativeControl": {
+              "description": "Inert payload must render the login page.",
+              "expected": "clean",
+              "result": "passed",
+              "script": "pocs/f001-control.sh"
+            },
+            "parameter": "user",
+            "poc": "pocs/f001.sh",
+            "references": [
+              "https://owasp.org/sqli"
+            ],
+            "reproductionSteps": "1. POST /login with user=' OR 1=1--",
+            "severity": "high",
+            "status": "validated",
+            "statusLabel": "validated",
+            "target": "https://app.acme.test",
+            "updatedAt": "2026-12-01T10:00:05+00:00",
+            "validated": true,
+            "validation": {
+              "negative": {
+                "exitCode": 0,
+                "finishedAt": "2026-12-01T10:00:03+00:00",
+                "output": "runs/V-001/negative.txt",
+                "passed": true,
+                "scriptSha256": "038c198a13c85a2fb7313594dcc6a7ca840c229c0ea35edff1982a1df8958d74",
+                "startedAt": "2026-12-01T10:00:02+00:00"
+              },
+              "negativeResult": "passed",
+              "positive": {
+                "exitCode": 0,
+                "finishedAt": "2026-12-01T10:00:01+00:00",
+                "output": "runs/V-001/positive.txt",
+                "passed": true,
+                "scriptSha256": "80dd060dbdaf6a828ca0996bcbd6bd09a9c71ff4f5f31244ce84f6a5a668d100",
+                "startedAt": "2026-12-01T10:00:00+00:00"
+              },
+              "runId": "V-001",
+              "verdict": "passed"
+            },
+            "vulnClass": "sql-injection"
+          },
+          "ruleId": "sql-injection",
+          "ruleIndex": 1
+        },
+        {
+          "kind": "fail",
+          "level": "warning",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "https://app.acme.test/"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Missing CSP header\n\nNo Content-Security-Policy header."
+          },
+          "partialFingerprints": {
+            "daniFindingId": "F-002"
+          },
+          "properties": {
+            "assumptions": "",
+            "confidence": "",
+            "confirmed": true,
+            "counterevidence": "",
+            "createdAt": "2026-12-01T09:05:00+00:00",
+            "cvssScore": 4.3,
+            "cvssVector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:N/A:N",
+            "duplicateOf": "F-001",
+            "effectiveSeverity": "medium",
+            "endpoint": "/",
+            "evidence": [],
+            "expectedResult": "",
+            "falsePositive": false,
+            "fix": "",
+            "id": "F-002",
+            "impact": "",
+            "negativeControl": {
+              "description": "",
+              "expected": "",
+              "result": "not replayed (no validation record)",
+              "script": ""
+            },
+            "parameter": "",
+            "poc": "",
+            "references": [],
+            "reproductionSteps": "",
+            "severity": "medium",
+            "status": "confirmed",
+            "statusLabel": "confirmed",
+            "target": "https://app.acme.test",
+            "updatedAt": "2026-12-01T09:10:00+00:00",
+            "validated": false,
+            "validation": {
+              "verdict": "not-replayed"
+            },
+            "vulnClass": "security-misconfiguration"
+          },
+          "ruleId": "security-misconfiguration",
+          "ruleIndex": 0
+        },
+        {
+          "kind": "review",
+          "level": "error",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "https://app.acme.test/search"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Reflected XSS in search\n\nSearch reflects q unencoded; token=[redacted] in response."
+          },
+          "partialFingerprints": {
+            "daniFindingId": "F-003"
+          },
+          "properties": {
+            "assumptions": "User content is rendered as HTML.",
+            "confidence": "",
+            "confirmed": false,
+            "counterevidence": "",
+            "createdAt": "2026-12-01T09:15:00+00:00",
+            "cvssScore": 9.8,
+            "cvssVector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "effectiveSeverity": "critical",
+            "endpoint": "/search",
+            "evidence": [
+              "evidence/F-003/search.txt"
+            ],
+            "expectedResult": "",
+            "falsePositive": false,
+            "fix": "",
+            "id": "F-003",
+            "impact": "",
+            "negativeControl": {
+              "description": "",
+              "expected": "",
+              "result": "not replayed (no validation record)",
+              "script": ""
+            },
+            "parameter": "q",
+            "poc": "",
+            "references": [],
+            "reproductionSteps": "",
+            "severity": "moderate",
+            "status": "suspected",
+            "statusLabel": "suspected",
+            "target": "https://app.acme.test",
+            "updatedAt": "2026-12-01T09:20:00+00:00",
+            "validated": false,
+            "validation": {
+              "verdict": "not-replayed"
+            },
+            "vulnClass": "xss"
+          },
+          "ruleId": "xss",
+          "ruleIndex": 3
+        },
+        {
+          "kind": "informational",
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "https://app.acme.test/fetch"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "SSRF through redirect\n\nTested and rejected by the URL allowlist."
+          },
+          "partialFingerprints": {
+            "daniFindingId": "F-004"
+          },
+          "properties": {
+            "assumptions": "",
+            "confidence": "",
+            "confirmed": false,
+            "counterevidence": "",
+            "createdAt": "2026-12-01T09:25:00+00:00",
+            "cvssScore": null,
+            "cvssVector": "",
+            "effectiveSeverity": "low",
+            "endpoint": "/fetch",
+            "evidence": [],
+            "expectedResult": "",
+            "falsePositive": true,
+            "fix": "",
+            "id": "F-004",
+            "impact": "",
+            "negativeControl": {
+              "description": "",
+              "expected": "",
+              "result": "not replayed (no validation record)",
+              "script": ""
+            },
+            "parameter": "url",
+            "poc": "",
+            "references": [],
+            "reproductionSteps": "",
+            "severity": "low",
+            "status": "false-positive",
+            "statusLabel": "false positive",
+            "target": "https://app.acme.test",
+            "updatedAt": "2026-12-01T09:30:00+00:00",
+            "validated": false,
+            "validation": {
+              "verdict": "not-replayed"
+            },
+            "vulnClass": "ssrf"
+          },
+          "ruleId": "ssrf",
+          "ruleIndex": 2,
+          "suppressions": [
+            {
+              "justification": "marked false-positive in the engagement ledger",
+              "kind": "external",
+              "status": "accepted"
+            }
+          ]
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "dani-cyber",
+          "rules": [
+            {
+              "id": "security-misconfiguration"
+            },
+            {
+              "id": "sql-injection"
+            },
+            {
+              "id": "ssrf"
+            },
+            {
+              "id": "xss"
+            }
+          ],
+          "version": "0.1.0"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

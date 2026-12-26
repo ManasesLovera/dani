@@ -31,6 +31,7 @@ pub mod process;
 pub mod question;
 pub mod question_view;
 pub mod ratelimit;
+pub mod report;
 pub mod rules;
 pub mod runner;
 pub mod sandbox;

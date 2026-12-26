@@ -178,11 +178,17 @@ pub enum ToolCall {
     SpawnCyberWorkers { workers: Vec<WorkerSpec> },
     /// Cyber lead only: stop one of its workers, or all of them.
     StopCyberWorkers { task: Option<usize> },
+    /// Cyber-only: write the engagement report into report.md/report.sarif (T16).
+    WriteReport {
+        /// `markdown`, `sarif` or `both`; omitted means `both`.
+        #[serde(default)]
+        format: Option<String>,
+    },
 }
 
 /// Tools that read or change persistent engagement state. They are only
 /// granted to cyber profiles.
-pub const ENGAGEMENT_TOOLS: [&str; 11] = [
+pub const ENGAGEMENT_TOOLS: [&str; 12] = [
     "finding_save",
     "finding_list",
     "coverage_mark",
@@ -194,6 +200,7 @@ pub const ENGAGEMENT_TOOLS: [&str; 11] = [
     "spawn_cyber_workers",
     "stop_cyber_workers",
     "load_test",
+    "write_report",
 ];
 
 /// One worker a cyber lead asks for: a shard (vulnerability class and
@@ -261,6 +268,7 @@ impl ToolCall {
             ToolCall::StopCyberWorkers { .. } => "stop_cyber_workers",
             ToolCall::ValidateFinding { .. } => "validate_finding",
             ToolCall::LoadTest { .. } => "load_test",
+            ToolCall::WriteReport { .. } => "write_report",
         }
     }
 
@@ -281,6 +289,7 @@ impl ToolCall {
                 | ToolCall::SpawnCyberWorkers { .. }
                 | ToolCall::StopCyberWorkers { .. }
                 | ToolCall::LoadTest { .. }
+                | ToolCall::WriteReport { .. }
         )
     }
 
@@ -485,6 +494,10 @@ impl ToolCall {
                     jitter_ms.unwrap_or(0),
                 )
             }
+            ToolCall::WriteReport { format } => match format {
+                Some(format) => format!("write_report: {format}"),
+                None => "write_report".to_string(),
+            },
         }
     }
 }
@@ -1007,6 +1020,7 @@ pub(crate) fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
                 jitter_ms,
             }
         }
+        "write_report" => ToolCall::WriteReport { format: opt_str(args, "format") },
         "finding_list" => ToolCall::FindingList {
             status: opt_str(args, "status"),
             vuln_class: opt_str(args, "vuln_class"),
@@ -1456,6 +1470,20 @@ fn all_schemas() -> Value {
             "Cyber lead only. Stop one of your workers, or all of them when `task` is omitted.",
             json!({"task": {"type": "integer", "description": "Worker task number."}}),
             &[]),
+        tool("write_report",
+            "Generate the engagement report from the ledger and write it into the engagement \
+             directory: `report.md` (Markdown) and/or `report.sarif` (SARIF 2.1.0). The report \
+             separates validated/confirmed, suspected and false-positive findings, lists \
+             negative-control results, coverage gaps, budgets and limitations, and is redacted \
+             for secrets and personal data. It is offline and changes no findings.",
+            json!({
+                "format": {
+                    "type": "string",
+                    "enum": ["markdown", "md", "sarif", "both"],
+                    "description": "`both` (default) writes report.md and report.sarif.",
+                },
+            }),
+            &[]),
     ])
 }
 
@@ -1483,7 +1511,8 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         | ToolCall::CoverageList { .. }
         | ToolCall::EngagementNote { .. }
         | ToolCall::BudgetStatus
-        | ToolCall::CoverageClaim { .. } => run_engagement(call, cwd),
+        | ToolCall::CoverageClaim { .. }
+        | ToolCall::WriteReport { .. } => run_engagement(call, cwd),
         ToolCall::SecurityScan { path, min_severity, record } => {
             run_security_scan(cwd, path.as_deref(), min_severity.as_deref(), *record, cancel)
         }
@@ -1682,6 +1711,49 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
             }
             Err(err) => format!("Engagement state error: {err}"),
         },
+        ToolCall::WriteReport { format } => {
+            let formats: Vec<crate::report::Format> = match format
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                None | Some("both") => {
+                    vec![crate::report::Format::Markdown, crate::report::Format::Sarif]
+                }
+                Some("markdown" | "md") => vec![crate::report::Format::Markdown],
+                Some("sarif") => vec![crate::report::Format::Sarif],
+                Some(other) => {
+                    return format!(
+                        "Error: unknown report format {other:?}; use markdown, sarif or both"
+                    );
+                }
+            };
+            let data = match crate::report::load_for(cwd, None) {
+                Ok(data) => data,
+                Err(err) => return format!("Engagement state error: {err}"),
+            };
+            let mut written = Vec::new();
+            for format in formats {
+                match crate::report::write_report(&data, format) {
+                    Ok(path) => written.push(
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("report")
+                            .to_string(),
+                    ),
+                    Err(err) => return format!("Engagement state error: {err}"),
+                }
+            }
+            let counts = crate::report::counts(&data);
+            format!(
+                "Wrote {} ({} findings, {} coverage cells, {} not covered)",
+                written.join(" and "),
+                counts.findings,
+                counts.coverage,
+                counts.not_covered
+            )
+        }
         _ => format!("{} is not available here.", call.name()),
     }
 }
@@ -3625,6 +3697,14 @@ mod tests {
         assert_eq!(budget.name(), "budget_status");
         assert_eq!(budget.summary(), "budget_status");
 
+        let report = first(parse(&block("write_report", json!({"format": "sarif"}))).unwrap());
+        assert_eq!(report.name(), "write_report");
+        assert!(report.is_engagement_tool());
+        assert_eq!(report.summary(), "write_report: sarif");
+        let default_report = build_call("write_report", &json!({})).expect("write_report parses");
+        assert_eq!(default_report.summary(), "write_report");
+        assert!(matches!(default_report, ToolCall::WriteReport { format: None }));
+
         let main_schema = schemas(None);
         let main_names: Vec<&str> = main_schema
             .as_array()
@@ -3825,6 +3905,23 @@ mod tests {
         assert!(dir.join("notes.md").is_file());
         assert!(dir.join("budget.json").is_file());
         assert!(dir.join("engagement.toml").is_file());
+
+        // write_report writes both formats into the engagement directory.
+        let out = execute(&ToolCall::WriteReport { format: None }, &project, &cancel);
+        assert!(out.starts_with("Wrote report.md and report.sarif"), "{out}");
+        assert!(out.contains("(1 findings, 1 coverage cells, 1 not covered)"), "{out}");
+        let markdown = std::fs::read_to_string(dir.join("report.md")).unwrap();
+        assert!(markdown.starts_with("# Security assessment report\n"), "{markdown}");
+        assert!(markdown.contains("### F-001: Login SQL injection"), "{markdown}");
+        let sarif: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("report.sarif")).unwrap())
+                .unwrap();
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["properties"]["status"], "false-positive");
+        let out = execute(&ToolCall::WriteReport { format: Some("sarif".into()) }, &project, &cancel);
+        assert_eq!(out, "Wrote report.sarif (1 findings, 1 coverage cells, 1 not covered)");
+        let out = execute(&ToolCall::WriteReport { format: Some("pdf".into()) }, &project, &cancel);
+        assert!(out.starts_with("Error: unknown report format"), "{out}");
         for sub in ["evidence", "pocs", "runs"] {
             assert!(dir.join(sub).is_dir(), "{sub}");
         }

@@ -18,12 +18,13 @@ const READ_ONLY: [&str; 8] = [
 /// inventory (T9) and persistent engagement state tools (T5). Runtime gating
 /// in `conversation.rs` refuses the engagement tools to every non-cyber chat
 /// or agent.
-const CYBER_TOOLS: [&str; 24] = [
+const CYBER_TOOLS: [&str; 25] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
     "ask_user", "load_skill", "check_tools", "security_scan", "secret_scan", "finding_save",
     "finding_list", "coverage_mark", "coverage_list", "engagement_note", "budget_status",
     "validate_finding", "coverage_claim", "spawn_cyber_workers", "stop_cyber_workers",
     "load_test",
+    "write_report",
 ];
 /// Workers test and record evidence but never validate findings themselves.
 const CYBER_WORKER_TOOLS: [&str; 21] = [
@@ -39,14 +40,14 @@ const CYBER_VALIDATOR_TOOLS: [&str; 12] = [
 ];
 /// Source auditors are offline, never change the repository and cannot lead
 /// workers, which would run with a writable workspace.
-const CYBER_SOURCE_TOOLS: [&str; 19] = [
+const CYBER_SOURCE_TOOLS: [&str; 20] = [
     "bash", "read_file", "write_file", "edit_file", "glob", "grep", "ask_user", "load_skill",
     "check_tools", "security_scan", "secret_scan", "finding_save", "finding_list",
     "coverage_mark", "coverage_list", "engagement_note", "budget_status", "validate_finding",
-    "coverage_claim",
+    "coverage_claim", "write_report",
 ];
 /// Every tool name a custom agent may list in its `tools:` header.
-const KNOWN_TOOLS: [&str; 24] = CYBER_TOOLS;
+const KNOWN_TOOLS: [&str; 25] = CYBER_TOOLS;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 const CODER: &str = "\
@@ -126,7 +127,8 @@ validate_finding (use the cyber-validator profile for a replay role). Only valid
 are confirmed; never present a suspected finding as confirmed.
 6. Report honestly: give severity, location, evidence, realistic impact, fix and how to verify \
 it, and separate confirmed, suspected and not-covered items, listing what was not covered. \
-Never invent findings or pad coverage.
+Never invent findings or pad coverage. Write the deliverables into the engagement directory \
+with write_report (report.md and report.sarif) and summarize the result for the user.
 7. Parallel work: when the scope has several vulnerability classes or endpoint groups, you may \
 lead up to 8 workers with spawn_cyber_workers, one non-overlapping shard each, with time and \
 request budgets and English instructions that stand alone. Then end your turn and do not test \
@@ -726,7 +728,12 @@ mod tests {
         }
         let worker = agents.iter().find(|agent| agent.name == "cyber-worker").expect("worker");
         // Validating and managing workers belong to the lead.
-        let lead_only = ["validate_finding", "spawn_cyber_workers", "stop_cyber_workers"];
+        let lead_only = [
+            "validate_finding",
+            "spawn_cyber_workers",
+            "stop_cyber_workers",
+            "write_report",
+        ];
         for tool in crate::tools::ENGAGEMENT_TOOLS {
             if lead_only.contains(&tool) {
                 assert!(!worker.tools.contains(&tool), "cyber-worker must not have {tool}");

@@ -1,7 +1,6 @@
 //! CVSS v3.0/v3.1/v4.0 vector validation and scoring (no network).
 
-use cvss::Cvss;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{Failure, Outcome};
 
@@ -19,59 +18,7 @@ pub struct Args {
 }
 
 pub fn score(vector: &str) -> Result<Value, String> {
-    let parsed: Cvss = vector
-        .parse()
-        .map_err(|err| format!("invalid CVSS vector {vector:?}: {err}"))?;
-    Ok(match &parsed {
-        Cvss::CvssV30(v3) | Cvss::CvssV31(v3) => {
-            // The parser accepts missing base metrics and scores them as 0.
-            let present = [
-                v3.av.is_some(),
-                v3.ac.is_some(),
-                v3.pr.is_some(),
-                v3.ui.is_some(),
-                v3.s.is_some(),
-                v3.c.is_some(),
-                v3.i.is_some(),
-                v3.a.is_some(),
-            ];
-            if present.contains(&false) {
-                return Err(format!(
-                    "invalid CVSS vector {vector:?}: all of AV, AC, PR, UI, S, C, I and A are \
-                     required"
-                ));
-            }
-            let base = v3.base_score();
-            let mut report = json!({
-                "version": format!("3.{}", v3.minor_version),
-                "vector": parsed.to_string(),
-                "base_score": base.value(),
-                "severity": base.severity().as_str(),
-            });
-            if v3.e.is_some() || v3.rl.is_some() || v3.rc.is_some() {
-                report["temporal_score"] = json!(v3.temporal_score().value());
-            }
-            let upper = vector.to_ascii_uppercase();
-            let environmental = upper.split('/').any(|metric| {
-                let name = metric.split(':').next().unwrap_or_default();
-                matches!(name, "CR" | "IR" | "AR") || (name.len() > 1 && name.starts_with('M'))
-            });
-            if environmental {
-                report["environmental_score"] = json!(v3.environmental_score().value());
-            }
-            report
-        }
-        Cvss::CvssV40(v4) => {
-            json!({
-                "version": "4.0",
-                "vector": parsed.to_string(),
-                "score": v4.score().value(),
-                "severity": v4.score().severity().as_str(),
-                "nomenclature": v4.nomenclature().to_string(),
-            })
-        }
-        _ => return Err("only CVSS 3.0, 3.1 and 4.0 are supported".to_string()),
-    })
+    dani::report::cvss_score(vector)
 }
 
 pub fn run(args: &Args) -> Result<Outcome, Failure> {

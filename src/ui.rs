@@ -945,6 +945,7 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             hash_bytes(hash, &duration_secs.unwrap_or(0).to_le_bytes());
             hash_bytes(hash, &jitter_ms.unwrap_or(0).to_le_bytes());
         }
+        ToolCall::WriteReport { format } => hash_opt_str(hash, format.as_deref()),
     }
 }
 
