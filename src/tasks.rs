@@ -34,7 +34,7 @@ const MAX_TASKS: usize = 50;
 
 /// Models a sub-task may fall back to when its provider is unavailable.
 /// Claude is explicitly never a fallback model.
-const FALLBACK_MODELS: [(ProviderId, &str); 2] = [
+pub(crate) const FALLBACK_MODELS: [(ProviderId, &str); 2] = [
     (ProviderId::OpencodeGo, "deepseek-v4.1-flash"),
     (ProviderId::Antigravity, "gemini-helium"),
 ];
@@ -492,6 +492,14 @@ impl Task {
             chat.cwd = cwd.unwrap_or_else(|| main.cwd.clone());
             chat.backend = main.backend.clone();
             chat.cyber_state_root = main.cyber_state_root.clone();
+            chat.guard.caps = main.guard.caps.clone();
+            chat.guard.ready = ready;
+            // A task with a branch of its own is reviewed against its start.
+            if def.worktree
+                && let Some(space) = &self.workspace
+            {
+                chat.guard.set_base(&chat.cwd, &space.base);
+            }
             chat.agent = Some(AgentRole {
                 name: step.worker.clone(),
                 prompt: def.prompt.clone(),
@@ -548,6 +556,7 @@ impl Task {
             chat.limit_triage(triage.diff_base, triage.max_tool_calls);
         }
         chat.mode_override = Some(main.mode());
+        chat.guard.switch = main.guard.switch;
         chat.send_prompt(text, Vec::new(), timestamp());
         self.phase = Phase::Working;
         Ok(notices)
@@ -2249,6 +2258,7 @@ impl Board {
                 let (failed, created, governed_stop) = {
                     let Some(chat) = step.chat.as_mut() else { return };
                     chat.mode_override = Some(main.mode());
+                    chat.guard.switch = main.guard.switch;
                     chat.poll_llm();
                     let before = chat.messages.len();
                     let running = chat.running_tool.clone();
@@ -2295,10 +2305,16 @@ impl Board {
                     return;
                 }
                 let Some(chat) = step.chat.as_mut() else { return };
-                if chat.awaiting() {
+                let review = chat.poll_review();
+                if let Some(review) = &review {
+                    chat.system(review.clone());
+                }
+                if chat.awaiting() || chat.reviewing() {
                     return;
                 }
                 if !step.inbox.is_empty() {
+                    // A review that just ended reaches the agent with them.
+                    step.inbox.extend(review);
                     let text = std::mem::take(&mut step.inbox).join("\n\n");
                     return chat.send_prompt(text, Vec::new(), timestamp());
                 }
@@ -2313,6 +2329,10 @@ impl Board {
                     None
                 };
                 step.report = report.map(|message| message.text.trim().to_string());
+                // The review goes with the report to the next agent and the user.
+                if let (Some(report), Some(review)) = (&mut step.report, review) {
+                    report.push_str(&format!("\n\n{review}"));
+                }
                 if let Some(found) = report_pr {
                     task.pr = Some(found);
                 }

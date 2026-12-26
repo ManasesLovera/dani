@@ -33,6 +33,10 @@ pub struct Config {
     /// Layer switches, review caps and model fallback (T20).
     #[serde(skip_serializing_if = "LayerSettings::is_empty")]
     pub layers: LayerSettings,
+    /// Advisory security guardrails for coding chats (T23); the table's
+    /// presence opts in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<GuardrailSettings>,
 }
 
 /// The `[egress]` table: content filtering before source or target content is
@@ -100,6 +104,32 @@ impl LayerSettings {
             && self.max_reviews_per_hour.is_none()
             && self.fallback_model.is_none()
     }
+}
+
+/// The `[guardrails]` table, also read from `.dani/guardrails.toml`. Once
+/// opted in, `pattern_warnings` and `commit_secret_scan` default on and the
+/// model reviews, `diff_review` and `push_review`, default off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardrailSettings {
+    pub enabled: Option<bool>,
+    pub pattern_warnings: Option<bool>,
+    pub diff_review: Option<bool>,
+    pub commit_secret_scan: Option<bool>,
+    pub push_review: Option<bool>,
+    /// `<provider>/<id>` of the reviewing model; the chat's by default.
+    pub model: Option<String>,
+    /// Never above `[layers] max_reviews_per_hour`; `<= 0` disables reviews.
+    pub max_reviews_per_hour: Option<i64>,
+    /// Tool calls one review may make (default 30).
+    pub max_tool_calls: Option<u32>,
+    /// Bytes of diff sent to the model (default 131072).
+    pub max_diff_bytes: Option<usize>,
+    /// Seconds one model may take (default 300).
+    pub max_review_secs: Option<u64>,
+    /// Path prefixes or suffixes left out of every check.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_paths: Vec<String>,
 }
 
 /// Deserializers that ignore a value of the wrong shape or a non-numeric
@@ -512,6 +542,7 @@ mod tests {
             auto_clean_worktree: false,
         };
         let config = Config {
+            guardrails: None,
             provider: Some("claude".into()),
             model: Some("claude-sonnet-5-6".into()),
             theme: Some("midnight".into()),

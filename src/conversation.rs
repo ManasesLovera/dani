@@ -258,6 +258,10 @@ pub struct Conversation {
     /// Background startup tool check; `send_request` waits for it so the
     /// prompt gets a stable summary without blocking the event loop.
     startup_rx: Option<Receiver<String>>,
+    /// Security guardrails of a coding chat (T23).
+    pub guard: crate::guardrails::Session,
+    /// Set in a guardrail review chat: the tool calls it has left.
+    pub review_budget: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// Set when the user explicitly approved the pending call, so the audit
     /// log records `user` as the approval source.
     approved_by_user: bool,
@@ -334,6 +338,8 @@ impl Conversation {
             cyber_rules: None,
             cyber_tools: None,
             startup_rx: None,
+            guard: Default::default(),
+            review_budget: None,
             approved_by_user: false,
             running_ticket: None,
             deterministic_noticed: false,
@@ -357,6 +363,7 @@ impl Conversation {
         self.streaming = false;
         self.flush_pending_usage();
         self.compacting = None;
+        self.guard.cancel();
         self.tool_rx = None;
         self.startup_rx = None;
         self.running_tool = None;
@@ -388,6 +395,7 @@ impl Conversation {
 
     /// Forgets the whole chat but keeps its settings.
     pub fn reset(&mut self) {
+        self.guard.clear();
         self.stop();
         self.sandbox_consent = sandbox::Consent::Unasked;
         self.cyber_guard = None;
@@ -2042,8 +2050,12 @@ impl Conversation {
         );
         let secret_feedback = layers.secret_feedback_enabled(push);
         let cyber = self.is_cyber_profile().then(|| (self.cwd.clone(), self.running_tool.clone()));
+        let guard = self.guard_hook().zip(self.running_tool.clone());
         thread::spawn(move || {
-            let mut result = job(&cancel);
+            let mut result = match guard {
+                Some((hook, call)) => hook.run(&call, || job(&cancel)),
+                None => job(&cancel),
+            };
             if let Some((cwd, Some(call))) = cyber {
                 result = crate::secrets::Scanner::for_project(&cwd).redact(&result);
                 if secret_feedback && let Some(notes) = crate::secrets::feedback(&cwd, &call) {
@@ -2234,6 +2246,8 @@ impl Conversation {
                 };
                 self.push_tool_result(problem.to_string());
                 self.continue_after_tool();
+            } else {
+                self.maybe_review();
             }
             return;
         };
@@ -2338,6 +2352,10 @@ impl Conversation {
                 continue;
             }
             if let Some(reason) = self.triager_refusal(call.name()) {
+                self.push_tool_result(format!("Error: {reason}"));
+                continue;
+            }
+            if let Some(reason) = self.review_refusal(&call) {
                 self.push_tool_result(format!("Error: {reason}"));
                 continue;
             }
@@ -2550,7 +2568,7 @@ impl Conversation {
         let Some(pending) = self.pending_usage.take() else {
             return;
         };
-        if pending.is_empty() || !self.is_cyber_profile() {
+        if pending.is_empty() || !(self.is_cyber_profile() || self.review_budget.is_some()) {
             return;
         }
         let entry = crate::accounting::UsageEntry::model(
@@ -2562,7 +2580,13 @@ impl Conversation {
             pending.cost_usd,
             self.agent.as_ref().map(|_| "agent").or(Some("chat")),
         );
-        let _ = crate::accounting::append(&self.cwd, &entry);
+        // Reviews of a coding chat leave nothing in the project.
+        let _ = if self.review_budget.is_some() {
+            let log = self.cyber_state_root.join(crate::guardrails::USAGE_LOG);
+            crate::accounting::append_to(&log, &entry)
+        } else {
+            crate::accounting::append(&self.cwd, &entry)
+        };
     }
 
     /// Records what the Claude session now holds after a Claude request ends.

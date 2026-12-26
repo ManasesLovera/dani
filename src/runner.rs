@@ -173,6 +173,9 @@ pub struct MainContext {
     /// Settings saved in `/settings`, applied to the runner's board.
     #[serde(default)]
     pub tasks: config::TaskSettings,
+    /// The `/guard` switch of the session.
+    #[serde(default)]
+    pub guardrails: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -603,6 +606,7 @@ fn apply_context(board: &mut Board, main: &mut Conversation, context: &MainConte
         .find(|value| *value == context.effort)
         .unwrap_or("medium");
     main.mode_index = context.mode_index;
+    main.guard.switch = context.guardrails;
     if !context.cwd.as_os_str().is_empty() {
         main.cwd = context.cwd.clone();
     }
@@ -986,6 +990,7 @@ pub(crate) mod tests {
                     cwd: project.clone(),
                     path: crate::display_path(&project),
                     tasks: config::TaskSettings::default(),
+                    guardrails: None,
                 },
             },
             &mut dirty,
@@ -1064,6 +1069,7 @@ pub(crate) mod tests {
                     cwd: project.clone(),
                     path: crate::display_path(&project),
                     tasks: tasks.clone(),
+                    guardrails: None,
                 }),
             },
             &mut dirty,

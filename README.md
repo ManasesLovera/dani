@@ -79,6 +79,8 @@ streaming; use `/quit` to exit.
 | `/mode` | Cycle the provider agent mode |
 | `/effort` | Cycle effort through low, medium, high and xhigh |
 | `/compact [@model] [instructions]` | Replace the history with a summary written by any provider's model; without arguments, pick the model and add instructions in a popup |
+| `/review [base]` | Security review of this branch's changes ([guardrails](#security-guardrails-for-coding-agents)) |
+| `/guard [on\|off]` | Show or switch the security guardrails |
 | `/theme` | Open the Claude theme picker |
 | `/sessions` | Switch to another session or a new one; `Ctrl+D` twice deletes one |
 | `/settings` | Task settings (default models per agent, auto squash merge, worktree cleanup) in `~/.config/dani/config.toml`, and the OpenRouter API key in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
@@ -480,6 +482,30 @@ Each review layer has an independent switch in `[layers]` and an environment ove
 Review caps count reviews, not tokens or cost. A non-numeric value is ignored (the default applies); `0` or less disables the review layers. A review past the cap is skipped cleanly without a message and without affecting normal work; the task continues and ends normally. Reviewer and worker failure can optionally retry on the configured `fallback_model` (or the built-in chain when unset), logging the reason; fallback only changes the model of the same step and never widens scope, approvals or permissions.
 
 **Deterministic-only mode** applies when no model credentials are configured, every LLM layer is off, or `deterministic_only` is set. It skips every LLM-dependent layer (diff/commit/push review, cyber reviews and cyber workers) while deterministic pattern rules and T19 secret feedback keep running (unless their own switch says otherwise). The deterministic features keep running without a model or network: offline security rules (`dani cyber scan`, `security_scan`), the secret scanner (`dani cyber secrets`, `secret_scan`), git baseline checks (T17) and reports. The user is told once, clearly, that LLM diff/commit reviews and cyber workers are skipped; deterministic features never fail or silently disappear.
+
+## Security guardrails for coding agents
+
+Opt-in, advisory checks for ordinary (non-cyber) chats and task agents. Nothing is blocked, no file is edited and no history is rewritten. Opt in with a `[guardrails]` table in `~/.config/dani/config.toml`, a `.dani/guardrails.toml` in the project, `--guardrails`, `/guard on` or `DANI_GUARDRAILS=1`.
+
+```toml
+# In .dani/guardrails.toml the keys are top level, without the table header.
+[guardrails]
+enabled = true              # default once the table or file exists
+pattern_warnings = true     # default on: rule and secret notes after write_file/edit_file
+commit_secret_scan = true   # default on: secrets in what git commit/push sends (file, line, kind only)
+diff_review = false         # default off: model review of the changes at the end of a turn
+push_review = false         # default off: the same review after a commit or push
+model = "opencode-go/glm-5.3"  # default: the chat's model
+max_reviews_per_hour = 20   # never above [layers]; 0 disables model reviews
+max_tool_calls = 30         # per review
+max_diff_bytes = 131072
+max_review_secs = 300       # per model tried
+exclude_paths = ["vendor/", ".snap"]  # path prefixes or suffixes
+```
+
+Later sources win: user config, project file, `DANI_GUARDRAILS`, then the session switch (`--guardrails`, `--no-guardrails`, `/guard on|off`). The project file is read on every use, so edits apply without a restart. It is part of the repository, so a repository you open can turn model reviews on or the guardrails off; the environment variable and the session switch override it. The `[layers]` switches and the `STOP` kill switch apply too. `/guard` shows what is on and why, and every warning names its check and source.
+
+The review covers what changed since the chat's first file change or shell command, or since the branch point of a task worktree. In a shared checkout it can include another agent's concurrent edits. A recall pass seeded with rule and secret hits is followed by a refutation pass, both read-only, inside the repository and filtered by `[egress]`. Without credentials only the deterministic hits are shown, and a failed or capped review is covered by a later one. Run it on demand with `/review [base]` or `dani security-review [--project <dir>] [--base <rev>]`. Model usage goes to `~/.local/state/dani/cyber/guardrails-usage.jsonl`, never into the project.
 
 ## Usage accounting and cost
 

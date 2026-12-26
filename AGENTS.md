@@ -28,6 +28,7 @@ cargo build          # build
 cargo test           # run all tests (tests live beside the code in #[cfg(test)] modules)
 cargo run -- <dir>   # run the TUI in <dir>
 cargo run -- --list-models
+cargo run -- security-review [--project <dir>] [--base <rev>] # advisory model review of a diff
 cargo run -- cyber import [--project <dir>] [--template <file>]  # install trusted engagement scope
 cargo run -- cyber show [--project <dir>]                        # show trusted engagement path and mode
 cargo run -- cyber scan [paths] [--severity <level>] [--json]    # offline security rules
@@ -62,6 +63,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/validate.rs` | `validate_finding`: sandboxed PoC and negative-control replay |
 | `src/rules.rs` | deterministic security rules (`assets/cyber/rules/`), project additions in `.dani/cyber/rules.toml`, `security_scan` tool |
 | `src/secrets.rs` | secret scanner (`assets/cyber/secrets.toml`, additions in `.dani/cyber/secrets.toml`), redaction, `secret_scan` tool |
+| `src/guardrails.rs` | opt-in advisory guardrails for coding chats: edit warnings, diff review and commit/push secret notes (T23) |
 | `src/netguard.rs` | network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
 | `src/skills.rs` | cyber skill library: embedded `assets/cyber/skills/**` playbooks, `load_skill`, prompt hints and user/project overrides |
 | `src/suppression.rs` | inline suppression annotations, `suppressions.jsonl` registry and accepted-risk state (T22) |

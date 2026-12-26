@@ -216,8 +216,12 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
 /// Appends one entry to the local usage log under an exclusive lock. The log
 /// is never truncated and is never uploaded.
 pub fn append(cwd: &Path, entry: &UsageEntry) -> Result<(), String> {
-    let path = log_path(cwd);
-    crate::scope::refuse_links(&path)?;
+    append_to(&log_path(cwd), entry)
+}
+
+/// `append` to a log at `path`.
+pub fn append_to(path: &Path, entry: &UsageEntry) -> Result<(), String> {
+    crate::scope::refuse_links(path)?;
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
@@ -227,7 +231,7 @@ pub fn append(cwd: &Path, entry: &UsageEntry) -> Result<(), String> {
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
     let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     file.lock()
