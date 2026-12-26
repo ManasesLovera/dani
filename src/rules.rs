@@ -577,10 +577,10 @@ fn language(path: &str) -> &'static str {
     // Files with a real language extension keep it, even under an `nginx`
     // or `apache` folder: nginx/sites-enabled/default is config, but
     // src/nginx/helper.py is Python and .github/workflows/nginx.yml is YAML.
-    const OTHER_LANGUAGES: [&str; 31] = [
+    const OTHER_LANGUAGES: [&str; 33] = [
         "rs", "js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte", "py", "pyw", "pyi", "go",
         "java", "kt", "php", "phtml", "cs", "rb", "erb", "sh", "bash", "zsh", "yml", "yaml",
-        "json", "toml", "tf", "hcl", "tfvars", "config",
+        "json", "toml", "tf", "hcl", "tfvars", "config", "dockerfile", "containerfile",
     ];
     let code_extension = matches!(extension, "html" | "htm" | "xml")
         || OTHER_LANGUAGES.contains(&extension);
@@ -617,7 +617,7 @@ fn language(path: &str) -> &'static str {
         "json" => "json",
         "toml" => "toml",
         "tf" | "hcl" | "tfvars" => "hcl",
-        "dockerfile" => "dockerfile",
+        "dockerfile" | "containerfile" => "dockerfile",
         "html" | "htm" => "html",
         "xml" | "config" => "xml",
         "conf" | "cnf" | "ini" | "properties" | "env" => {
@@ -1223,11 +1223,24 @@ jobs:
     }
 
     #[test]
+    fn dockerfiles_keep_their_language_under_server_paths() {
+        let path = "deploy/nginx.dockerfile";
+        let content = "FROM alpine:latest\nENV DB_PASSWORD=hunter2hunter2\n";
+        for rule in ["docker.unpinned-or-remote", "docker.env-secret", "docker.no-user"] {
+            fires(rule, path, content);
+        }
+        assert_eq!(language("nginx.conf"), "nginx");
+        assert_eq!(language("apache.dockerfile"), "dockerfile");
+    }
+
+    #[test]
     fn server_paths_do_not_override_code_or_workflow_languages() {
         for (path, rule, line) in [
             ("src/nginx/helper.py", "py.os-system", "os.system(cmd)"),
             ("apache/tool.py", "py.os-system", "os.system(cmd)"),
             ("nginx_parser.py", "py.os-system", "os.system(cmd)"),
+            ("deploy/nginx.dockerfile", "docker.no-user", "FROM alpine:3.20\nRUN apk add curl"),
+            ("apache/containerfile", "docker.no-user", "FROM alpine:3.20\nRUN apk add curl"),
             ("tools/nginx/app.js", "js.eval", "eval(x)"),
             (".github/workflows/nginx.yml", "gha.unpinned-action", "      - uses: actions/checkout@v6"),
             (".github/workflows/nginx.yml", "gha.write-all", "permissions: write-all"),
