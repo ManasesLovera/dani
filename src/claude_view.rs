@@ -541,6 +541,11 @@ fn detail(call: &ToolCall) -> String {
         ToolCall::FetchWeb { url } => url.clone(),
         ToolCall::Glob { pattern, path } => search_args(pattern, path, &None),
         ToolCall::Grep { pattern, path, glob, .. } => search_args(pattern, path, glob),
+        ToolCall::LoadSkill { name, query } => match (name, query) {
+            (Some(name), _) => name.clone(),
+            (None, Some(query)) => format!("search \"{query}\""),
+            (None, None) => call.summary(),
+        },
         ToolCall::AskUser { .. } | ToolCall::ListTasks => call.summary(),
         ToolCall::SpawnAgent { agent, title, model, .. } => {
             let model = model.as_ref().map(|model| format!(" · {model}")).unwrap_or_default();

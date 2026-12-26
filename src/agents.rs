@@ -6,22 +6,23 @@ use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config;
 
 /// Tools an agent may be given. Agents never start other agents.
-const TOOLS: [&str; 9] = [
+const TOOLS: [&str; 10] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user",
+    "ask_user", "load_skill",
+];
+const READ_ONLY: [&str; 8] = [
+    "bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user", "load_skill",
 ];
 /// Tools granted to cyber profiles: the common set plus persistent engagement
 /// state tools (T5). Runtime gating in `conversation.rs` refuses these six to
 /// every non-cyber chat or agent.
-const CYBER_TOOLS: [&str; 15] = [
+const CYBER_TOOLS: [&str; 16] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user", "finding_save", "finding_list", "coverage_mark", "coverage_list",
+    "ask_user", "load_skill", "finding_save", "finding_list", "coverage_mark", "coverage_list",
     "engagement_note", "budget_status",
 ];
 /// Every tool name a custom agent may list in its `tools:` header.
-const KNOWN_TOOLS: [&str; 15] = CYBER_TOOLS;
-const READ_ONLY: [&str; 7] =
-    ["bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user"];
+const KNOWN_TOOLS: [&str; 16] = CYBER_TOOLS;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 const CODER: &str = "\
@@ -473,5 +474,14 @@ mod tests {
             assert!(read("docs", text).is_err(), "{text}");
         }
         assert!(read("a b", "x").is_err());
+    }
+
+    #[test]
+    fn load_skill_is_available_to_every_built_in_agent() {
+        for agent in built_in() {
+            assert!(agent.tools.contains(&"load_skill"), "{} lacks load_skill", agent.name);
+        }
+        let custom = read("auditor", "---\ntools: read_file, load_skill\n---\nAudit.").unwrap();
+        assert_eq!(custom.tools, ["read_file", "load_skill"]);
     }
 }

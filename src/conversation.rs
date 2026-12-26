@@ -23,7 +23,7 @@ use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 23] = [
+const TOOL_DOCS: [(&str, &str); 24] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -32,6 +32,7 @@ const TOOL_DOCS: [(&str, &str); 23] = [
     ("fetch_web", "{\"url\": string} fetch a web page and return it as markdown"),
     ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
     ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
+    ("load_skill", "{\"name\": string?, \"query\": string?} load a cybersecurity skill playbook by name, or search the skill library by keywords or tags when unsure of the name; returns the skill or a list of matching names to load"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
     ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer and cyber, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
     ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"planner\", \"coder\", \"reviewer\"] or [\"coder\", \"reviewer\"]; use planner for research and a plan before implementation and coder to implement; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
@@ -1642,6 +1643,11 @@ impl Conversation {
                     "Nobody can answer questions while you work: pick the sensible option and \
                      mention it in the report."
                 };
+                let skills = if self.is_cyber_profile() {
+                    format!("{}\n", crate::skills::prompt_block(&self.cwd))
+                } else {
+                    String::new()
+                };
                 let untrusted = if self.is_cyber_profile() {
                     format!("{}\n", crate::untrusted::PROMPT_RULES)
                 } else {
@@ -1655,7 +1661,7 @@ impl Conversation {
                 format!(
                     "The main agent gave you a task and reads your last message as your report, \
                      so end with what it needs to know. {questions} Stay in the working \
-                     directory, apart from temporary files.\n{}\n{engagement}{untrusted}{tags}",
+                     directory, apart from temporary files.\n{}\n{skills}{engagement}{untrusted}{tags}",
                     agent.prompt
                 )
             }
@@ -3228,6 +3234,27 @@ mod tests {
         assert_eq!(last_tool_message(&cyber).text, "Wrote 4 bytes to written.txt");
         assert!(!last_tool_turn(&cyber).contains("UNTRUSTED DATA"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_prompt_hints_skills_but_other_prompts_do_not() {
+        let root = crate::sandbox::test_support::temp_dir("conv-skills");
+        let cyber = cyber_chat(&root, None, "cyber");
+        let prompt = cyber.system_prompt();
+        assert!(prompt.contains("Security skill library:"), "{prompt}");
+        assert!(prompt.contains("- authz — "), "{prompt}");
+        assert!(prompt.contains("- ssrf — "), "{prompt}");
+        assert!(prompt.contains(crate::untrusted::PROMPT_RULES));
+        let agent_at = prompt.find("Audit.").unwrap();
+        let skills_at = prompt.find("Security skill library:").unwrap();
+        let untrusted_at = prompt.find("Untrusted tool output:").unwrap();
+        assert!(agent_at < skills_at && skills_at < untrusted_at, "{prompt}");
+        assert_eq!(prompt, cyber.system_prompt(), "skill hints stay deterministic");
+
+        let coder = cyber_chat(&root, None, "coder");
+        assert!(!coder.system_prompt().contains("Security skill library:"));
+        let main = Conversation::new(ProviderId::OpencodeGo, "deepseek-v4.1-flash", "high");
+        assert!(!main.system_prompt().contains("Security skill library:"));
     }
 
     #[test]

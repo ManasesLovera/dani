@@ -48,6 +48,11 @@ pub enum ToolCall {
         glob: Option<String>,
         ignore_case: bool,
     },
+    /// Loads a cyber playbook from the skill library by name or query.
+    LoadSkill {
+        name: Option<String>,
+        query: Option<String>,
+    },
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
     // The task board carries out the ones below.
@@ -156,6 +161,7 @@ impl ToolCall {
             ToolCall::FetchWeb { .. } => "fetch_web",
             ToolCall::Glob { .. } => "glob",
             ToolCall::Grep { .. } => "grep",
+            ToolCall::LoadSkill { .. } => "load_skill",
             ToolCall::AskUser { .. } => "ask_user",
             ToolCall::SpawnAgent { .. } => "spawn_agent",
             ToolCall::CreateTasks { .. } => "create_tasks",
@@ -257,6 +263,11 @@ impl ToolCall {
                 }
                 text
             }
+            ToolCall::LoadSkill { name, query } => match (name, query) {
+                (Some(name), _) => format!("load_skill: {name}"),
+                (None, Some(query)) => format!("load_skill: query {query:?}"),
+                (None, None) => "load_skill".to_string(),
+            },
             ToolCall::AskUser { questions } => {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
@@ -694,6 +705,15 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         },
+        "load_skill" => ToolCall::LoadSkill {
+            name: line(args, "name"),
+            query: args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+                .map(str::to_string),
+        },
         "ask_user" | "question" => ToolCall::AskUser {
             questions: question::from_args(args)?,
         },
@@ -889,6 +909,17 @@ fn all_schemas() -> Value {
                 "ignore_case": {"type": "boolean"},
             }),
             &["pattern"]),
+        tool("load_skill",
+            "Load a cybersecurity playbook (Markdown skill) by name, or search the skill \
+             library with keywords or tags when unsure of the name. Skills cover \
+             vulnerability classes, stacks, tool syntax, scenario playbooks, negative \
+             controls, CVSS and report templates; project and user skills replace built-ins \
+             of the same name. Load only the skills you need.",
+            json!({
+                "name": {"type": "string", "description": "Exact skill name such as `authz`, `ssrf` or `injection-sql`; case, a directory prefix and `.md` are ignored."},
+                "query": {"type": "string", "description": "Keywords or tags when the name is unknown, such as `ssrf`, `sql injection` or `report template`. Returns matching skill names when several fit."},
+            }),
+            &[]),
         tool("ask_user",
             "Ask the user 1 to 4 multiple-choice questions and wait for the answers. Only for \
              decisions that block the work and are the user's to make. A free-text choice is \
@@ -1113,6 +1144,9 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         ToolCall::Glob { pattern, path } => run_glob(cwd, pattern, path.as_deref()),
         ToolCall::Grep { pattern, path, glob, ignore_case } => {
             run_grep(cwd, pattern, path.as_deref(), glob.as_deref(), *ignore_case)
+        }
+        ToolCall::LoadSkill { name, query } => {
+            crate::skills::execute(name.as_deref(), query.as_deref(), cwd)
         }
         ToolCall::FindingSave { .. }
         | ToolCall::FindingList { .. }
@@ -2748,6 +2782,43 @@ mod tests {
         assert!(missing.call.unwrap_err().contains("Required: path, content. Received: path"));
         let unknown = Block::native("teleport", "", false);
         assert!(unknown.call.unwrap_err().contains("Available tools: bash"));
+    }
+
+    #[test]
+    fn load_skill_parses_is_read_only_and_returns_skill_content() {
+        let named = build_call("load_skill", &json!({"name": "authz"})).unwrap();
+        assert!(matches!(&named, ToolCall::LoadSkill { name: Some(name), query: None } if name == "authz"));
+        assert_eq!(named.name(), "load_skill");
+        assert_eq!(named.summary(), "load_skill: authz");
+        for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+            assert_eq!(decision(mode, &named), ToolDecision::Allow, "{mode}");
+        }
+        assert!(!crate::untrusted::is_untrusted_tool(&named));
+
+        let queried = build_call("load_skill", &json!({"query": " sql injection "})).unwrap();
+        assert!(
+            matches!(&queried, ToolCall::LoadSkill { name: None, query: Some(q) } if q == "sql injection")
+        );
+        let empty = build_call("load_skill", &json!({})).unwrap();
+        assert!(matches!(&empty, ToolCall::LoadSkill { name: None, query: None }));
+
+        let schema = schemas(Some(&["load_skill"]));
+        assert_eq!(schema.as_array().unwrap().len(), 1);
+        assert_eq!(schema.pointer("/0/function/name").and_then(Value::as_str), Some("load_skill"));
+        assert!(schema.pointer("/0/function/parameters/properties/name").is_some());
+        assert!(schema.pointer("/0/function/parameters/properties/query").is_some());
+
+        let dir = std::env::temp_dir().join(format!("dani-load-skill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run = |call: ToolCall| execute(&call, &dir, &AtomicBool::new(false));
+        let loaded = run(ToolCall::LoadSkill { name: Some("vuln/authz.md".into()), query: None });
+        assert!(loaded.starts_with("Skill: authz — category: vuln — source: built-in"), "{loaded}");
+        let queried = run(ToolCall::LoadSkill { name: None, query: Some("sql injection".into()) });
+        assert!(queried.starts_with("Skill: injection-sql — "), "{queried}");
+        let missing = run(empty);
+        assert!(missing.starts_with("Error: load_skill needs a name or a query"), "{missing}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
