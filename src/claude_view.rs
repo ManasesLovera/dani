@@ -597,6 +597,9 @@ fn detail(call: &ToolCall) -> String {
         }
         ToolCall::EngagementNote { .. } => call.summary(),
         ToolCall::ValidateFinding { id } => id.clone(),
+        ToolCall::LoadTest { url, method, .. } => {
+            format!("{} {url}", method.as_deref().unwrap_or("GET"))
+        }
     }
 }
 

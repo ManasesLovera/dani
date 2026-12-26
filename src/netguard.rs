@@ -46,6 +46,10 @@ pub struct GateLimits {
     pub methods: Vec<String>,
     pub max_rate: Option<f64>,
     pub max_concurrency: Option<u32>,
+    /// The trusted engagement's `[load_testing] approved` flag. A read-only
+    /// hint for the load helper; the host tool checks the trusted guard.
+    #[serde(default)]
+    pub load_testing: bool,
 }
 
 impl GateLimits {
@@ -59,6 +63,7 @@ impl GateLimits {
             methods: scope.methods.clone(),
             max_rate: scope.max_rate,
             max_concurrency: scope.max_concurrency,
+            load_testing: false,
         }
     }
 
@@ -282,6 +287,8 @@ pub struct NetGuard {
     governor: Option<crate::governor::Governor>,
     /// Per-worker request allowance, on top of the engagement budgets.
     budget: Option<Arc<RequestBudget>>,
+    /// True when the trusted engagement set `[load_testing] approved = true`.
+    load_testing: bool,
 }
 
 impl NetGuard {
@@ -294,6 +301,7 @@ impl NetGuard {
             approval: crate::approval::Rules::default(),
             governor: None,
             budget: None,
+            load_testing: false,
         }
     }
 
@@ -306,6 +314,7 @@ impl NetGuard {
             approval: crate::approval::Rules::default(),
             governor: None,
             budget: None,
+            load_testing: false,
         }
     }
 
@@ -318,6 +327,7 @@ impl NetGuard {
             approval: crate::approval::Rules::default(),
             governor: None,
             budget: None,
+            load_testing: false,
         }
     }
 
@@ -329,6 +339,7 @@ impl NetGuard {
             NetGuard::targeted(engagement.scope.clone())
         };
         guard.approval = engagement.approval.clone();
+        guard.load_testing = engagement.load_testing;
         guard.mode = match engagement.mode {
             Mode::Source => Some("source"),
             Mode::Blackbox => Some("blackbox"),
@@ -354,6 +365,13 @@ impl NetGuard {
                 Ok(guard)
             }
         }
+    }
+
+    /// True when the trusted engagement explicitly approved load testing
+    /// (`[load_testing] approved = true`). Each run still needs its own user
+    /// confirmation.
+    pub fn load_testing_approved(&self) -> bool {
+        self.load_testing
     }
 
     /// The pinned operational governor, when loaded from a trusted
@@ -458,11 +476,20 @@ impl NetGuard {
                 "mode = {} (white-box source audit; no network access; scenario = source-audit)",
                 self.mode.unwrap_or("source")
             ),
-            GuardState::Targeted(scope) => format!(
-                "mode = {}; {}",
-                self.mode.unwrap_or("targeted"),
-                scope.summary_text()
-            ),
+            GuardState::Targeted(scope) => {
+                let mut text = format!(
+                    "mode = {}; {}",
+                    self.mode.unwrap_or("targeted"),
+                    scope.summary_text()
+                );
+                if self.load_testing {
+                    text.push_str(
+                        "; load_testing = approved (explicit engagement flag; each load test \
+                         still needs user confirmation)",
+                    );
+                }
+                text
+            }
         }
     }
 
@@ -713,7 +740,9 @@ impl NetGuard {
                     gate.dir = Some(dir);
                     if let Some(scope) = self.scope() {
                         let path = socket.with_file_name(GATE_LIMITS_FILE);
-                        serde_json::to_vec(&GateLimits::from_scope(scope))
+                        let mut limits = GateLimits::from_scope(scope);
+                        limits.load_testing = self.load_testing;
+                        serde_json::to_vec(&limits)
                             .map_err(io::Error::from)
                             .and_then(|data| fs::write(&path, data))
                             .map_err(|err| {
@@ -2553,10 +2582,27 @@ ports = [{port}]
         let text = fs::read_to_string(gate.gate_dir().unwrap().join(GATE_LIMITS_FILE)).unwrap();
         let limits: GateLimits = serde_json::from_str(&text).unwrap();
         assert_eq!(limits, GateLimits::from_scope(&engagement.scope));
+        assert!(!limits.load_testing);
+        assert!(!NetGuard::from_engagement(&engagement).load_testing_approved());
         assert_eq!(limits.to_scope().max_rate, Some(2.0));
         assert!(limits.to_scope().check_path("/admin").is_err());
         assert!(limits.to_scope().check_host_port("127.0.0.1", 8080).is_ok());
         assert!(limits.to_scope().check_host_port("localhost", 8080).is_err());
+
+        // The trusted [load_testing] approval is propagated to the helper
+        // through the gate limits, and shown in the scope summary.
+        let approved = parse_engagement(
+            "mode = \"blackbox\"\n[load_testing]\napproved = true\n\
+             [scope]\nallowed_hosts = [\"127.0.0.1\"]\nports = [8080]\n",
+        )
+        .unwrap();
+        let guard = NetGuard::from_engagement(&approved);
+        assert!(guard.load_testing_approved());
+        assert!(guard.scope_summary().contains("load_testing = approved"));
+        let gate = guard.start_sandbox_gate().unwrap();
+        let text = fs::read_to_string(gate.gate_dir().unwrap().join(GATE_LIMITS_FILE)).unwrap();
+        let limits: GateLimits = serde_json::from_str(&text).unwrap();
+        assert!(limits.load_testing);
     }
 
     #[test]

@@ -129,6 +129,17 @@ pub enum ToolCall {
     },
     /// Cyber-only: replay a finding's PoC and negative control (T6).
     ValidateFinding { id: String },
+    /// Cyber-only: bounded load and rate-limit check (T14). Requires the
+    /// trusted engagement's `[load_testing] approved = true` and an explicit
+    /// per-run user confirmation before any request is sent.
+    LoadTest {
+        url: String,
+        method: Option<String>,
+        rate_per_second: Option<f64>,
+        concurrency: Option<u32>,
+        duration_secs: Option<u64>,
+        jitter_ms: Option<u64>,
+    },
     FindingList {
         status: Option<String>,
         vuln_class: Option<String>,
@@ -171,7 +182,7 @@ pub enum ToolCall {
 
 /// Tools that read or change persistent engagement state. They are only
 /// granted to cyber profiles.
-pub const ENGAGEMENT_TOOLS: [&str; 10] = [
+pub const ENGAGEMENT_TOOLS: [&str; 11] = [
     "finding_save",
     "finding_list",
     "coverage_mark",
@@ -182,6 +193,7 @@ pub const ENGAGEMENT_TOOLS: [&str; 10] = [
     "coverage_claim",
     "spawn_cyber_workers",
     "stop_cyber_workers",
+    "load_test",
 ];
 
 /// One worker a cyber lead asks for: a shard (vulnerability class and
@@ -248,6 +260,7 @@ impl ToolCall {
             ToolCall::SpawnCyberWorkers { .. } => "spawn_cyber_workers",
             ToolCall::StopCyberWorkers { .. } => "stop_cyber_workers",
             ToolCall::ValidateFinding { .. } => "validate_finding",
+            ToolCall::LoadTest { .. } => "load_test",
         }
     }
 
@@ -267,6 +280,7 @@ impl ToolCall {
                 | ToolCall::CoverageClaim { .. }
                 | ToolCall::SpawnCyberWorkers { .. }
                 | ToolCall::StopCyberWorkers { .. }
+                | ToolCall::LoadTest { .. }
         )
     }
 
@@ -459,6 +473,22 @@ impl ToolCall {
                 None => "stop_cyber_workers: all".to_string(),
             },
             ToolCall::ValidateFinding { id } => format!("validate_finding: {id}"),
+            ToolCall::LoadTest { url, method, rate_per_second, concurrency, duration_secs, jitter_ms } => {
+                let mut parts = vec![method.clone().unwrap_or_else(|| "GET".to_string()), url.clone()];
+                if let Some(rate) = rate_per_second {
+                    parts.push(format!("{rate}/s"));
+                }
+                if let Some(concurrency) = concurrency {
+                    parts.push(format!("concurrency {concurrency}"));
+                }
+                if let Some(duration) = duration_secs {
+                    parts.push(format!("{duration}s"));
+                }
+                if let Some(jitter) = jitter_ms {
+                    parts.push(format!("jitter {jitter}ms"));
+                }
+                format!("load_test: {}", parts.join(" "))
+            }
         }
     }
 }
@@ -477,6 +507,7 @@ pub fn decision(mode: &str, call: &ToolCall) -> ToolDecision {
             | ToolCall::WriteFile { .. }
             | ToolCall::EditFile { .. }
             | ToolCall::ValidateFinding { .. }
+            | ToolCall::LoadTest { .. }
     );
 
     match mode {
@@ -951,6 +982,35 @@ pub(crate) fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             details: Box::new(finding_details(args)),
         },
         "validate_finding" => ToolCall::ValidateFinding { id: line(args, "id")? },
+        "load_test" => {
+            let url = args.get("url").and_then(Value::as_str)?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let method = match args.get("method") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(method)) => {
+                    let method = method.trim().to_ascii_uppercase();
+                    (!method.is_empty()).then_some(method)
+                }
+                _ => return None,
+            };
+            let rate_per_second = opt_number(args, "rate_per_second")?;
+            let concurrency = match opt_number_u64(args, "concurrency")? {
+                None => None,
+                Some(value) => Some(u32::try_from(value).ok()?),
+            };
+            let duration_secs = opt_number_u64(args, "duration_secs")?;
+            let jitter_ms = opt_number_u64(args, "jitter_ms")?;
+            ToolCall::LoadTest {
+                url: url.to_string(),
+                method,
+                rate_per_second,
+                concurrency,
+                duration_secs,
+                jitter_ms,
+            }
+        }
         "finding_list" => ToolCall::FindingList {
             status: opt_str(args, "status"),
             vuln_class: opt_str(args, "vuln_class"),
@@ -1307,6 +1367,26 @@ fn all_schemas() -> Value {
              scripts needs an approval allow rule. A pass sets the status to `validated`.",
             json!({"id": {"type": "string", "description": "Finding id, such as `F-001`."}}),
             &["id"]),
+        tool("load_test",
+            "Bounded, opt-in load and rate-limit check against one in-scope URL (cyber only). \
+             Never call it before asking the user with ask_user: the trusted engagement must \
+             have [load_testing] approved = true and the user must confirm the shown call. \
+             Hard ceilings: rate_per_second 50, concurrency 10, duration_secs 60, jitter_ms \
+             1000; the engagement [scope] max_rate/max_concurrency may only lower them and \
+             values above any ceiling are refused. Sends only bodyless GET or HEAD, never \
+             destructive payloads. Detects 429/Retry-After, throttling, lockout thresholds and \
+             backoff, stops on error rate, latency, budget or user stop, returns metrics and \
+             files suspected findings (missing rate limiting, lockout weakness, DoS \
+             susceptibility) that are never confirmed without validation within agreed bounds.",
+            json!({
+                "url": {"type": "string", "description": "In-scope http(s) URL."},
+                "method": {"type": "string", "enum": ["GET", "HEAD"], "description": "GET (default) or HEAD; no request body."},
+                "rate_per_second": {"type": "number", "description": "Requests per second; default 5, hard cap 50."},
+                "concurrency": {"type": "integer", "description": "Parallel workers; default 2, hard cap 10."},
+                "duration_secs": {"type": "integer", "description": "Seconds to run; default 10, hard cap 60."},
+                "jitter_ms": {"type": "integer", "description": "Random delay up to this many ms before each request; default 0, hard cap 1000."},
+            }),
+            &["url"]),
         tool("finding_list",
             "List saved findings from the engagement ledger, newest last, optionally filtered. \
              Use it before saving to avoid duplicates and to recover ids after context loss.",
@@ -1768,6 +1848,34 @@ fn number(value: &Value) -> Option<usize> {
         .as_u64()
         .or_else(|| value.as_str()?.trim().parse().ok())
         .and_then(|number| usize::try_from(number).ok())
+}
+
+/// Optional finite number, accepting a numeric string from the model.
+fn opt_number(args: &Value, key: &str) -> Option<Option<f64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => {
+            let parsed = value.as_f64().or_else(|| match value {
+                Value::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            });
+            parsed.filter(|number| number.is_finite()).map(Some)
+        }
+    }
+}
+
+/// Optional non-negative integer, accepting a numeric string from the model.
+fn opt_number_u64(args: &Value, key: &str) -> Option<Option<u64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => {
+            let parsed = value.as_u64().or_else(|| match value {
+                Value::String(text) => text.trim().parse::<u64>().ok(),
+                _ => None,
+            });
+            parsed.map(Some)
+        }
+    }
 }
 
 const MAX_GLOB_RESULTS: usize = 200;
@@ -2619,6 +2727,84 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(required, ["task", "model"]);
+    }
+
+    #[test]
+    fn load_test_parses_describes_and_is_always_confirmed() {
+        let text = canonical_block(
+            "load_test",
+            &json!({
+                "url": "http://127.0.0.1:8080/limited",
+                "method": "head",
+                "rate_per_second": "20",
+                "concurrency": 2,
+                "duration_secs": 5,
+                "jitter_ms": 25,
+            }),
+        );
+        let call = first(parse(&text).expect("parses"));
+        match &call {
+            ToolCall::LoadTest {
+                url,
+                method,
+                rate_per_second,
+                concurrency,
+                duration_secs,
+                jitter_ms,
+            } => {
+                assert_eq!(url, "http://127.0.0.1:8080/limited");
+                assert_eq!(method.as_deref(), Some("HEAD"));
+                assert_eq!(*rate_per_second, Some(20.0));
+                assert_eq!(*concurrency, Some(2));
+                assert_eq!(*duration_secs, Some(5));
+                assert_eq!(*jitter_ms, Some(25));
+            }
+            other => panic!("expected load_test, got {other:?}"),
+        }
+        assert_eq!(call.name(), "load_test");
+        assert!(call.is_engagement_tool());
+        assert!(!call.for_board());
+        assert_eq!(
+            call.summary(),
+            "load_test: HEAD http://127.0.0.1:8080/limited 20/s concurrency 2 5s jitter 25ms"
+        );
+        assert_eq!(decision("plan", &call), ToolDecision::Block);
+        for mode in ["manual", "ask", "acceptEdits", "auto", "build"] {
+            assert_ne!(decision(mode, &call), ToolDecision::Block, "{mode}");
+        }
+        let minimal = first(
+            parse(&canonical_block("load_test", &json!({"url": "https://a.test/"})))
+                .expect("parses"),
+        );
+        assert_eq!(minimal.summary(), "load_test: GET https://a.test/");
+        assert!(build_call("load_test", &json!({"url": " "})).is_none());
+        assert!(build_call("load_test", &json!({"url": "http://a.test/", "concurrency": -1})).is_none());
+        assert!(build_call("load_test", &json!({"url": "http://a.test/", "rate_per_second": "fast"})).is_none());
+
+        // The schema is offered only to cyber profiles (never to the main chat).
+        let schema = schemas(Some(&["load_test"]));
+        let entry = schema.as_array().unwrap().iter().next().expect("schema entry");
+        assert_eq!(entry.pointer("/function/name").and_then(Value::as_str), Some("load_test"));
+        let required: Vec<&str> = entry
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["url"]);
+        let names = |schemas: Value| -> Vec<String> {
+            schemas
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| {
+                    tool.pointer("/function/name").and_then(Value::as_str).map(str::to_string)
+                })
+                .collect()
+        };
+        assert!(names(schemas(None)).iter().all(|name| name != "load_test"));
+        assert!(names(schemas(Some(&["load_test"]))).contains(&"load_test".to_string()));
     }
 
     #[test]

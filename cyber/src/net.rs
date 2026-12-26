@@ -66,6 +66,7 @@ pub struct Net {
     rate: f64,
     timeout: Duration,
     max_concurrency: Option<u32>,
+    load_testing: bool,
 }
 
 /// A buffered HTTP response.
@@ -216,9 +217,11 @@ impl Net {
                         .to_string(),
                 ));
             };
-            let limits = GateLimits::from_scope(scope);
+            let mut limits = GateLimits::from_scope(scope);
+            limits.load_testing = guard.load_testing_approved();
             (Mode::Direct(Box::new(guard)), limits)
         };
+        let load_testing = limits.load_testing;
         let rate = effective_rate(args.rate, limits.max_rate, default_rate)?;
         if let (Some(wanted), Some(max)) = (concurrency, limits.max_concurrency)
             && wanted > max
@@ -241,6 +244,7 @@ impl Net {
             rate,
             timeout: Duration::from_secs(args.timeout),
             max_concurrency: limits.max_concurrency,
+            load_testing,
         })
     }
 
@@ -255,6 +259,18 @@ impl Net {
 
     pub fn max_concurrency(&self) -> Option<u32> {
         self.max_concurrency
+    }
+
+    /// The engagement's per-host `max_rate` limit, when configured.
+    pub fn scope_max_rate(&self) -> Option<f64> {
+        self.restrictions.max_rate
+    }
+
+    /// True when the trusted engagement approved load testing
+    /// (`[load_testing] approved = true`); gated helpers read the flag from
+    /// the host-written gate limits.
+    pub fn load_testing_approved(&self) -> bool {
+        self.load_testing
     }
 
     pub fn timeout(&self) -> Duration {

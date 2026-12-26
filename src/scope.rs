@@ -54,26 +54,42 @@ impl Mode {
 pub enum Scenario {
     /// White-box source audit: scope mode `source`, `cyber-source` profile.
     SourceAudit,
+    /// Opt-in bounded load and rate-limit checks in a targeted mode. Requires
+    /// `[load_testing] approved = true`.
+    LoadTesting,
 }
 
 impl Scenario {
     pub fn parse(value: &str) -> Result<Scenario, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "source-audit" => Ok(Scenario::SourceAudit),
-            other => Err(format!("unknown scenario {other:?}; use \"source-audit\"")),
+            "load-testing" => Ok(Scenario::LoadTesting),
+            other => Err(format!(
+                "unknown scenario {other:?}; use \"source-audit\" or \"load-testing\""
+            )),
         }
     }
 
     pub fn id(self) -> &'static str {
         match self {
             Scenario::SourceAudit => "source-audit",
+            Scenario::LoadTesting => "load-testing",
         }
     }
 
-    /// The engagement mode the scenario runs in.
-    pub fn mode(self) -> Mode {
+    /// The engagement mode used when `mode` is omitted for the scenario.
+    pub fn default_mode(self) -> Mode {
         match self {
             Scenario::SourceAudit => Mode::Source,
+            Scenario::LoadTesting => Mode::Blackbox,
+        }
+    }
+
+    /// True when the scenario can run in `mode`.
+    pub fn runs_in(self, mode: Mode) -> bool {
+        match self {
+            Scenario::SourceAudit => mode == Mode::Source,
+            Scenario::LoadTesting => matches!(mode, Mode::Blackbox | Mode::Greybox),
         }
     }
 }
@@ -90,6 +106,10 @@ pub struct Engagement {
     /// Shell approval rules (`[approval]`); empty rules deny unmatched
     /// commands in cyber profiles.
     pub approval: crate::approval::Rules,
+    /// True when the trusted engagement explicitly approved bounded load
+    /// testing (`[load_testing] approved = true`). Each run still needs its
+    /// own user confirmation.
+    pub load_testing: bool,
 }
 
 /// A host entry in `allowed_hosts` or `excluded_hosts`.
@@ -782,6 +802,8 @@ struct RawEngagement {
     scope: RawScope,
     #[serde(default)]
     approval: RawApproval,
+    #[serde(default)]
+    load_testing: RawLoadTesting,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -789,6 +811,13 @@ struct RawEngagement {
 struct RawApproval {
     allow: Vec<String>,
     confirm: Vec<String>,
+}
+
+/// `[load_testing]`: explicit per-engagement opt-in for bounded load checks.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct RawLoadTesting {
+    approved: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -832,14 +861,15 @@ pub fn parse_engagement(text: &str) -> Result<Engagement, String> {
     let raw: RawEngagement = toml::from_str(text).map_err(|err| err.to_string())?;
     let named = raw.scenario.as_deref().map(Scenario::parse).transpose()?;
     let mode = match (raw.mode.as_deref().map(Mode::parse).transpose()?, named) {
-        (Some(mode), Some(scenario)) if mode != scenario.mode() => {
+        (Some(mode), Some(scenario)) if !scenario.runs_in(mode) => {
             return Err(format!("scenario {:?} does not run in this mode", scenario.id()));
         }
         (Some(mode), _) => mode,
-        (None, Some(scenario)) => scenario.mode(),
+        (None, Some(scenario)) => scenario.default_mode(),
         (None, None) => return Err("missing field `mode` (or `scenario`)".to_string()),
     };
     let scenario = named.or(mode.is_source().then_some(Scenario::SourceAudit));
+    let load_testing = raw.load_testing.approved;
 
     let text_field = |value: Option<String>, field: &str| -> Result<Option<String>, String> {
         match value {
@@ -866,12 +896,26 @@ pub fn parse_engagement(text: &str) -> Result<Engagement, String> {
                     .to_string(),
             );
         }
+        if load_testing {
+            return Err(
+                "source mode has no network scope; remove [load_testing] (load testing needs a \
+                 targeted engagement with [load_testing] approved = true)"
+                    .to_string(),
+            );
+        }
         let scope = parse_source_scope(raw.scope)?;
-        return Ok(Engagement { id, name, mode, scenario, scope, approval });
+        return Ok(Engagement { id, name, mode, scenario, scope, approval, load_testing });
+    }
+    if scenario == Some(Scenario::LoadTesting) && !load_testing {
+        return Err(
+            "scenario \"load-testing\" requires [load_testing] approved = true in the trusted \
+             engagement"
+                .to_string(),
+        );
     }
 
     let scope = parse_scope(raw.scope)?;
-    Ok(Engagement { id, name, mode, scenario, scope, approval })
+    Ok(Engagement { id, name, mode, scenario, scope, approval, load_testing })
 }
 
 fn parse_scope(raw: RawScope) -> Result<Scope, String> {
@@ -1627,6 +1671,58 @@ max_time = "1h30m"
             (
                 "scenario = \"source-audit\"\n[scope]\nallowed_hosts = [\"a.test\"]\n",
                 "no network scope",
+            ),
+        ] {
+            let err = parse_engagement(text).unwrap_err();
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn load_testing_scenario_requires_targeted_mode_and_explicit_approval() {
+        // The scenario defaults to blackbox and works in greybox too.
+        let engagement = parse(
+            "scenario = \"load-testing\"\n[load_testing]\napproved = true\n[scope]\n\
+             allowed_hosts = [\"a.test\"]\n",
+        );
+        assert_eq!(engagement.mode, Mode::Blackbox);
+        assert_eq!(engagement.scenario, Some(Scenario::LoadTesting));
+        assert!(engagement.load_testing);
+        let greybox = parse(
+            "mode = \"greybox\"\nscenario = \"load-testing\"\n\
+             [load_testing]\napproved = true\n[scope]\nallowed_hosts = [\"a.test\"]\n",
+        );
+        assert_eq!(greybox.mode, Mode::Greybox);
+        assert!(greybox.load_testing);
+
+        // A targeted engagement may approve load testing without the scenario.
+        let approved = parse(
+            "mode = \"blackbox\"\n[load_testing]\napproved = true\n\
+             [scope]\nallowed_hosts = [\"a.test\"]\n",
+        );
+        assert!(approved.load_testing);
+        assert_eq!(approved.scenario, None);
+        // The flag defaults off and unknown keys fail closed.
+        let off = parse("mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"a.test\"]\n");
+        assert!(!off.load_testing);
+        assert!(parse_engagement(
+            "mode = \"blackbox\"\n[load_testing]\nallowed = true\n\
+             [scope]\nallowed_hosts = [\"a.test\"]\n"
+        )
+        .is_err());
+
+        for (text, needle) in [
+            (
+                "scenario = \"load-testing\"\n[scope]\nallowed_hosts = [\"a.test\"]\n",
+                "requires [load_testing] approved = true",
+            ),
+            (
+                "mode = \"source\"\n[load_testing]\napproved = true\n",
+                "source mode has no network scope",
+            ),
+            (
+                "scenario = \"load-testing\"\nmode = \"source\"\n",
+                "does not run in this mode",
             ),
         ] {
             let err = parse_engagement(text).unwrap_err();

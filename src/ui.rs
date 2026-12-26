@@ -930,6 +930,21 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
         }
         ToolCall::StopCyberWorkers { task } => hash_opt_usize(hash, *task),
         ToolCall::ValidateFinding { id } => hash_str(hash, id),
+        ToolCall::LoadTest {
+            url,
+            method,
+            rate_per_second,
+            concurrency,
+            duration_secs,
+            jitter_ms,
+        } => {
+            hash_str(hash, url);
+            hash_opt_str(hash, method.as_deref());
+            hash_bytes(hash, &rate_per_second.unwrap_or(0.0).to_bits().to_le_bytes());
+            hash_bytes(hash, &(concurrency.unwrap_or(0) as u64).to_le_bytes());
+            hash_bytes(hash, &duration_secs.unwrap_or(0).to_le_bytes());
+            hash_bytes(hash, &jitter_ms.unwrap_or(0).to_le_bytes());
+        }
     }
 }
 

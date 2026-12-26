@@ -37,6 +37,10 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../assets/cyber/skills/playbook/blackbox-web.md"),
     ),
     (
+        "playbook/load-testing.md",
+        include_str!("../assets/cyber/skills/playbook/load-testing.md"),
+    ),
+    (
         "playbook/negative-controls.md",
         include_str!("../assets/cyber/skills/playbook/negative-controls.md"),
     ),
@@ -688,7 +692,7 @@ mod tests {
         let usage = library.answer(None, None);
         assert!(usage.starts_with("Error: load_skill needs a name or a query"), "{usage}");
         assert!(usage.contains("\"name\": \"authz\""), "{usage}");
-        assert!(usage.contains("search 34 skills"), "{usage}");
+        assert!(usage.contains("search 35 skills"), "{usage}");
 
         let _ = std::fs::remove_dir_all(&project);
     }
