@@ -93,6 +93,56 @@ pub enum Confidence {
     High,
 }
 
+/// Saves each hit as a suspected finding with its file and line as evidence.
+/// A hit already recorded for the same rule and place is left alone.
+pub fn record(cwd: &Path, report: &Report) -> Result<String, String> {
+    let store = crate::engagement::Store::open(cwd)?;
+    let mut known: HashSet<(String, String)> = store
+        .load_findings()?
+        .into_iter()
+        .map(|finding| (finding.parameter, finding.endpoint))
+        .collect();
+    let mut saved = 0;
+    for hit in &report.findings {
+        let place = format!("{}:{}", hit.path, hit.line);
+        // The stored values are redacted, so compare them redacted.
+        let redact = crate::secrets::redact;
+        if !known.insert((redact(&hit.rule_id), redact(&place))) {
+            continue;
+        }
+        let name = crate::finding::sha256_hex(format!("{}\0{place}", hit.rule_id).as_bytes());
+        let evidence = store.write_evidence(
+            &format!("rule-{}.txt", &name[..16]),
+            &format!("rule: {}\nat: {place}\nline: {}\n", hit.rule_id, redact(&hit.evidence)),
+        )?;
+        let severity = serde_json::to_value(hit.severity).map_err(|err| err.to_string())?;
+        store.save_finding(
+            None,
+            crate::engagement::FindingDraft {
+                title: format!("{} at {place}", hit.rule_id),
+                vuln_class: hit.category.clone(),
+                target: "repository".to_string(),
+                endpoint: Some(place),
+                parameter: Some(hit.rule_id.clone()),
+                severity: severity.as_str().map(str::to_string),
+                status: Some("suspected".to_string()),
+                description: hit.explanation.clone(),
+                evidence: Some(evidence),
+                poc: None,
+                details: crate::finding::FindingDetails {
+                    fix: Some(hit.remediation.clone()),
+                    ..Default::default()
+                },
+            },
+        )?;
+        saved += 1;
+    }
+    Ok(format!(
+        "Recorded {saved} new suspected finding(s); {} already known.",
+        report.findings.len() - saved
+    ))
+}
+
 /// One candidate finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hit {

@@ -12,7 +12,8 @@
 //!
 //! Classification is advisory: it labels paths, and blocks nothing.
 
-// No caller yet: the source-audit scenario (T12) and change review use it.
+// The source-audit scenario (T12) only reports the revision; change review
+// uses the rest.
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;

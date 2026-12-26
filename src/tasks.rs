@@ -178,7 +178,7 @@ fn slot_role(worker: &str) -> Option<SlotRole> {
         "reviewer" => Some(SlotRole::Review),
         "general" => Some(SlotRole::General),
         "planner" => Some(SlotRole::Planner),
-        "cyber" | "cyber-worker" | "cyber-validator" => Some(SlotRole::Cyber),
+        "cyber" | "cyber-source" | "cyber-worker" | "cyber-validator" => Some(SlotRole::Cyber),
         _ => None,
     }
 }
@@ -7151,7 +7151,7 @@ pub mod tests {
         let (tx, rx) = channel();
         let project_copy = project.clone();
         thread::spawn(move || {
-            let call = ToolCall::SecurityScan { path: None, min_severity: None };
+            let call = ToolCall::SecurityScan { path: None, min_severity: None, record: false };
             let _ = tx.send(crate::tools::execute(&call, &project_copy, &std::sync::atomic::AtomicBool::new(false)));
         });
         assert!(!rx.recv().unwrap().is_empty());

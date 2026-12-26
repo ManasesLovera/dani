@@ -455,7 +455,7 @@ impl NetGuard {
                  project path)"
                 .to_string(),
             GuardState::Source => format!(
-                "mode = {} (white-box source audit; no network access)",
+                "mode = {} (white-box source audit; no network access; scenario = source-audit)",
                 self.mode.unwrap_or("source")
             ),
             GuardState::Targeted(scope) => format!(

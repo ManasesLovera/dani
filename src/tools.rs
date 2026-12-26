@@ -57,6 +57,7 @@ pub enum ToolCall {
     SecurityScan {
         path: Option<String>,
         min_severity: Option<String>,
+        record: bool,
     },
     /// Runs the secret scanner (`secrets`).
     SecretScan {
@@ -261,6 +262,7 @@ impl ToolCall {
                 | ToolCall::EngagementNote { .. }
                 | ToolCall::BudgetStatus
                 | ToolCall::SecretScan { record: true, .. }
+                | ToolCall::SecurityScan { record: true, .. }
                 | ToolCall::ValidateFinding { .. }
                 | ToolCall::CoverageClaim { .. }
                 | ToolCall::SpawnCyberWorkers { .. }
@@ -769,7 +771,7 @@ fn dsml_group(text: &str) -> Option<(Vec<Block>, usize)> {
     Some((blocks, end))
 }
 
-fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
+pub(crate) fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
     let call = match name {
         "bash" | "shell" => ToolCall::Bash {
             command: args.get("command").and_then(Value::as_str)?.to_string(),
@@ -838,6 +840,7 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
         "security_scan" => ToolCall::SecurityScan {
             path: opt_str(args, "path"),
             min_severity: opt_str(args, "min_severity"),
+            record: args.get("record").and_then(Value::as_bool).unwrap_or(false),
         },
         "secret_scan" | "secrets_scan" | "scan_secrets" => ToolCall::SecretScan {
             source: opt_str(args, "source"),
@@ -1092,6 +1095,7 @@ fn all_schemas() -> Value {
             json!({
                 "path": {"type": "string", "description": "File or folder; the whole project by default."},
                 "min_severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
+                "record": {"type": "boolean", "description": "Save hits as suspected findings (cyber only)."},
             }),
             &[]),
         tool("secret_scan",
@@ -1404,8 +1408,8 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         | ToolCall::EngagementNote { .. }
         | ToolCall::BudgetStatus
         | ToolCall::CoverageClaim { .. } => run_engagement(call, cwd),
-        ToolCall::SecurityScan { path, min_severity } => {
-            run_security_scan(cwd, path.as_deref(), min_severity.as_deref(), cancel)
+        ToolCall::SecurityScan { path, min_severity, record } => {
+            run_security_scan(cwd, path.as_deref(), min_severity.as_deref(), *record, cancel)
         }
         ToolCall::SecretScan { source, path, range, include_tests, record } => {
             let target = crate::secrets::Target::parse(
@@ -1715,6 +1719,7 @@ fn run_security_scan(
     cwd: &Path,
     path: Option<&str>,
     min_severity: Option<&str>,
+    record: bool,
     cancel: &AtomicBool,
 ) -> String {
     let severity = match min_severity {
@@ -1726,7 +1731,16 @@ fn run_security_scan(
     };
     let paths: Vec<std::path::PathBuf> = path.into_iter().map(Into::into).collect();
     match crate::rules::Scanner::for_project(cwd).min_severity(severity).scan(&paths, cancel) {
-        Ok(report) => truncate(report.render()),
+        Ok(report) => {
+            let text = truncate(report.render());
+            if !record {
+                return text;
+            }
+            match crate::rules::record(cwd, &report) {
+                Ok(line) => format!("{text}\n{line}"),
+                Err(err) => format!("{text}\nEngagement state error: {err}"),
+            }
+        }
         Err(err) => format!("Error: {err}"),
     }
 }
@@ -1924,12 +1938,20 @@ pub fn execute_sandboxed(
     runtime: &crate::sandbox::Runtime,
     cyber_state_root: &Path,
     net_policy: crate::sandbox::NetPolicy,
+    source_only: bool,
     cancel: &AtomicBool,
 ) -> String {
     match call {
-        ToolCall::Bash { command } => {
-            run_sandboxed(command, cwd, settings, runtime, cyber_state_root, net_policy, cancel)
-        }
+        ToolCall::Bash { command } => run_sandboxed(
+            command,
+            cwd,
+            settings,
+            runtime,
+            cyber_state_root,
+            net_policy,
+            source_only,
+            cancel,
+        ),
         _ => format!("{} is not available in the sandbox.", call.name()),
     }
 }
@@ -1946,12 +1968,18 @@ pub fn run_sandboxed(
     runtime: &crate::sandbox::Runtime,
     cyber_state_root: &Path,
     net_policy: crate::sandbox::NetPolicy,
+    source_only: bool,
     cancel: &AtomicBool,
 ) -> String {
     if let Err(refused) = crate::guard::check(command) {
         return format!("Error: {refused}");
     }
-    let mounts = match crate::sandbox::default_mounts_with_state(cwd, cyber_state_root) {
+    let mounts = if source_only {
+        crate::sandbox::source_mounts(cwd, cyber_state_root)
+    } else {
+        crate::sandbox::default_mounts_with_state(cwd, cyber_state_root)
+    };
+    let mounts = match mounts {
         Ok(mounts) => mounts,
         Err(err) => return format!("Sandbox setup error: {err}"),
     };
@@ -2957,6 +2985,37 @@ mod tests {
         assert!(run(json!({"path": "a.py", "min_severity": "critical"})).starts_with("0 suspected"));
         assert!(run(json!({"path": "nope"})).starts_with("Error: "));
         assert!(run(json!({"min_severity": "huge"})).starts_with("Error: "));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_audit_records_scanner_hits_and_coverage_for_a_project() {
+        let dir = crate::sandbox::test_support::temp_dir("source-fixture");
+        fs::write(dir.join("a.py"), "import os\n\ndef run(x):\n    return eval(x)\n").unwrap();
+        let run = |name: &str, args: Value| {
+            execute(&build_call(name, &args).unwrap(), &dir, &AtomicBool::new(false))
+        };
+        let first = run("security_scan", json!({"record": true}));
+        assert!(first.contains("Recorded 1 new"), "{first}");
+        let again = run("security_scan", json!({"record": true}));
+        assert!(again.contains("Recorded 0 new"), "{again}");
+        let store = crate::engagement::Store::open(&dir).unwrap();
+        let findings = store.load_findings().unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].endpoint, "a.py:4");
+        assert_eq!(findings[0].status.as_str(), "suspected");
+        assert!(store.dir().join(&findings[0].evidence[0]).is_file());
+
+        for boundary in ["cli-argument", "environment"] {
+            run("coverage_mark", json!({
+                "target": "repository", "endpoint": "a.py::run",
+                "parameter": boundary, "vuln_class": "code injection"
+            }));
+        }
+        let cells = store.load_coverage().unwrap();
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].endpoint, "a.py::run");
+        assert_eq!(cells[0].vuln_class, "code-injection");
         let _ = fs::remove_dir_all(&dir);
     }
 

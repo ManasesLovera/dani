@@ -409,6 +409,9 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
                             scope::Mode::Greybox => "greybox",
                         }
                     );
+                    if let Some(scenario) = engagement.scenario {
+                        println!("scenario = {}", scenario.id());
+                    }
                     let state = scope::default_state_root();
                     if governor::global_stop_active(&state) {
                         println!("global kill switch = active ({})", governor::global_stop_path(&state).display());

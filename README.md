@@ -248,8 +248,11 @@ ends, the main agent is told and lets you know.
 | `coder` | writes code | all | yes |
 | `reviewer` | reviews the previous step | no `write_file` or `edit_file` | uses the coder's |
 | `cyber` | audits the security of the app, its dependencies, network and system | cyber tools | uses the coder's, if any |
+| `cyber-source` | audits source code offline, the `source-audit` scenario | cyber tools without web access and worker management; repository read-only, writes only under `.dani/cyber/` | uses the coder's, if any |
 | `cyber-worker` | tests one assigned shard of a cyber engagement and records evidence | cyber tools without `validate_finding` and worker management | uses the coder's, if any |
 | `cyber-validator` | replays findings' PoCs and negative controls to validate them | no `bash`, `write_file` or `edit_file`; includes `validate_finding` | uses the coder's, if any |
+
+To run a white-box source audit, put `scenario = "source-audit"` in the engagement template (it implies `mode = "source"`), import it with `dani cyber import` and use the `cyber-source` agent. Its commands run only in a container with no network and need `[approval] allow` rules. A `cyber-validator` step after it reviews findings that cannot be reproduced by a script.
 
 A `cyber` lead can split an engagement into up to eight parallel `cyber-worker`
 tasks, one per non-overlapping shard (vulnerability class and endpoint group).

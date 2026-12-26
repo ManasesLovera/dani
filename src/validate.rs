@@ -36,6 +36,7 @@ pub fn run(
     rules: &Rules,
     sandbox: &Sandbox,
     state_root: &Path,
+    offline: bool,
     cancel: &AtomicBool,
 ) -> String {
     let result = Store::open(cwd).and_then(|store| {
@@ -43,7 +44,7 @@ pub fn run(
         for mount in &mut mounts {
             mount.read_only = true;
         }
-        let gate = if guard.is_targeted() {
+        let gate = if guard.is_targeted() && !offline {
             Some(guard.start_sandbox_gate().map_err(|err| format!("egress gate: {err}"))?)
         } else {
             None
@@ -361,6 +362,21 @@ mod tests {
         fn finding(&self) -> Finding {
             self.store.finding("F-001").unwrap()
         }
+    }
+
+    #[test]
+    fn a_code_finding_validates_by_local_reproduction() {
+        let fixture = Fixture::new("validate-code");
+        fixture
+            .save(None, |d| {
+                d.target = "repository".into();
+                d.endpoint = Some("target.sh:3".into());
+            })
+            .unwrap();
+        let engagement = crate::scope::parse_engagement("scenario = \"source-audit\"\n").unwrap();
+        let out = fixture.replay(&NetGuard::from_engagement(&engagement)).unwrap();
+        assert!(out.contains("passed; status validated"), "{out}");
+        assert_eq!(fixture.finding().endpoint, "target.sh:3");
     }
 
     #[test]

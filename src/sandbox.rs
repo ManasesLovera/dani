@@ -375,6 +375,57 @@ pub fn default_mounts(cwd: &Path) -> Result<Vec<Mount>, String> {
     default_mounts_with_state(cwd, &crate::scope::default_state_root())
 }
 
+/// The source-audit mounts: [`default_mounts_with_state`] with the project
+/// read-only, leaving only `/engagement` writable. The engagement directory
+/// must be a real folder of the project: repository content is untrusted, and
+/// a symlinked `.dani` would turn it into a writable view of something else.
+pub fn source_mounts(cwd: &Path, state_root: &Path) -> Result<Vec<Mount>, String> {
+    source_engagement_dir(cwd)?;
+    let mut mounts = default_mounts_with_state(cwd, state_root)?;
+    for mount in &mut mounts {
+        if mount.target != ENGAGEMENT_TARGET {
+            mount.read_only = true;
+        }
+    }
+    Ok(mounts)
+}
+
+/// `<cwd>/.dani/cyber`, refused when it or a directory dani writes into is a
+/// symlink or a file.
+pub fn source_engagement_dir(cwd: &Path) -> Result<PathBuf, String> {
+    let workspace = fs::canonicalize(cwd)
+        .map_err(|err| format!("cannot use {}: {err}", cwd.display()))?;
+    let real = |path: PathBuf| {
+        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+            return Err(format!("{} must be a real directory, not a link or file", path.display()));
+        }
+        Ok(path)
+    };
+    let dir = real(real(workspace.join(".dani"))?.join("cyber"))?;
+    for sub in ["evidence", "pocs", "runs"] {
+        real(dir.join(sub))?;
+    }
+    Ok(dir)
+}
+
+/// Whether a host file tool may write `path` for a source audit: under the
+/// engagement directory, with no `..` or symlink on the way.
+pub fn source_writable(cwd: &Path, path: &str) -> bool {
+    let (Ok(dir), Ok(workspace)) = (source_engagement_dir(cwd), fs::canonicalize(cwd)) else {
+        return false;
+    };
+    let full = workspace.join(path);
+    let Ok(rest) = full.strip_prefix(&dir) else {
+        return false;
+    };
+    let mut current = dir.clone();
+    rest.components().all(|part| {
+        current.push(part);
+        matches!(part, std::path::Component::Normal(_))
+            && !fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink())
+    })
+}
+
 /// The default mounts: the workspace read-write at `/workspace`, and
 /// `<cwd>/.dani/cyber` at `/engagement` (created when missing) as writable
 /// working data for findings, coverage and evidence. The authoritative scope
@@ -1497,4 +1548,17 @@ mod tests {
         assert!(!answer_allows_host(&question::DECLINED));
         assert!(!answer_allows_host(""));
     }
+
+    #[test]
+    fn source_mounts_refuse_a_linked_engagement_directory() {
+        let root = super::test_support::temp_dir("source-link");
+        let project = root.join("project");
+        fs::create_dir_all(project.join("src")).unwrap();
+        std::os::unix::fs::symlink("src", project.join(".dani")).unwrap();
+        let err = source_mounts(&project, &root.join("state")).unwrap_err();
+        assert!(err.contains("real directory"), "{err}");
+        assert!(!project.join("src/cyber").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

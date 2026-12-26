@@ -48,12 +48,44 @@ impl Mode {
     }
 }
 
+/// A packaged audit workflow, selected by `scenario` in `engagement.toml`.
+/// Its steps live in the skill of the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scenario {
+    /// White-box source audit: scope mode `source`, `cyber-source` profile.
+    SourceAudit,
+}
+
+impl Scenario {
+    pub fn parse(value: &str) -> Result<Scenario, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "source-audit" => Ok(Scenario::SourceAudit),
+            other => Err(format!("unknown scenario {other:?}; use \"source-audit\"")),
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Scenario::SourceAudit => "source-audit",
+        }
+    }
+
+    /// The engagement mode the scenario runs in.
+    pub fn mode(self) -> Mode {
+        match self {
+            Scenario::SourceAudit => Mode::Source,
+        }
+    }
+}
+
 /// A parsed `engagement.toml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Engagement {
     pub id: Option<String>,
     pub name: Option<String>,
     pub mode: Mode,
+    /// Named by `scenario`, or implied by source mode.
+    pub scenario: Option<Scenario>,
     pub scope: Scope,
     /// Shell approval rules (`[approval]`); empty rules deny unmatched
     /// commands in cyber profiles.
@@ -726,7 +758,11 @@ struct RawEngagement {
     id: Option<String>,
     #[serde(default)]
     name: Option<String>,
-    mode: String,
+    /// Optional when `scenario` implies it.
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    scenario: Option<String>,
     #[serde(default)]
     scope: RawScope,
     #[serde(default)]
@@ -779,7 +815,16 @@ impl RawScope {
 /// Parses and validates the text of an `engagement.toml`.
 pub fn parse_engagement(text: &str) -> Result<Engagement, String> {
     let raw: RawEngagement = toml::from_str(text).map_err(|err| err.to_string())?;
-    let mode = Mode::parse(&raw.mode)?;
+    let named = raw.scenario.as_deref().map(Scenario::parse).transpose()?;
+    let mode = match (raw.mode.as_deref().map(Mode::parse).transpose()?, named) {
+        (Some(mode), Some(scenario)) if mode != scenario.mode() => {
+            return Err(format!("scenario {:?} does not run in this mode", scenario.id()));
+        }
+        (Some(mode), _) => mode,
+        (None, Some(scenario)) => scenario.mode(),
+        (None, None) => return Err("missing field `mode` (or `scenario`)".to_string()),
+    };
+    let scenario = named.or(mode.is_source().then_some(Scenario::SourceAudit));
 
     let text_field = |value: Option<String>, field: &str| -> Result<Option<String>, String> {
         match value {
@@ -807,11 +852,11 @@ pub fn parse_engagement(text: &str) -> Result<Engagement, String> {
             );
         }
         let scope = parse_source_scope(raw.scope)?;
-        return Ok(Engagement { id, name, mode, scope, approval });
+        return Ok(Engagement { id, name, mode, scenario, scope, approval });
     }
 
     let scope = parse_scope(raw.scope)?;
-    Ok(Engagement { id, name, mode, scope, approval })
+    Ok(Engagement { id, name, mode, scenario, scope, approval })
 }
 
 fn parse_scope(raw: RawScope) -> Result<Scope, String> {
@@ -1533,6 +1578,32 @@ max_time = "1h30m"
         assert!(scope.effective_burst().is_none());
         assert!(scope.port_allowed(80) && scope.port_allowed(443));
         assert!(!scope.port_allowed(8080));
+    }
+
+    #[test]
+    fn scenario_selects_the_scope_mode() {
+        for text in [
+            "scenario = \"source-audit\"\n",
+            "scenario = \"Source-Audit\"\nmode = \"source\"\n",
+            "mode = \"source\"\n",
+        ] {
+            let engagement = parse(text);
+            assert_eq!(engagement.mode, Mode::Source, "{text}");
+            assert_eq!(engagement.scenario, Some(Scenario::SourceAudit), "{text}");
+        }
+        let targeted = parse("mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"a.test\"]\n");
+        assert_eq!(targeted.scenario, None);
+        for (text, needle) in [
+            ("scenario = \"nope\"\n", "unknown scenario"),
+            ("scenario = \"source-audit\"\nmode = \"blackbox\"\n", "does not run in this mode"),
+            (
+                "scenario = \"source-audit\"\n[scope]\nallowed_hosts = [\"a.test\"]\n",
+                "no network scope",
+            ),
+        ] {
+            let err = parse_engagement(text).unwrap_err();
+            assert!(err.contains(needle), "{text}: {err}");
+        }
     }
 
     #[test]
