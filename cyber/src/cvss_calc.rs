@@ -18,30 +18,6 @@ pub struct Args {
     pub json: bool,
 }
 
-/// CVSS v3 "round up to one decimal".
-fn roundup(value: f64) -> f64 {
-    let scaled = (value * 100_000.0).round() as i64;
-    if scaled % 10_000 == 0 {
-        scaled as f64 / 100_000.0
-    } else {
-        (scaled / 10_000 + 1) as f64 / 10.0
-    }
-}
-
-/// Temporal multiplier of an E, RL or RC value (specification section 7.4).
-fn temporal_weight(metric: &str) -> Option<f64> {
-    Some(match metric {
-        "E:X" | "E:H" | "RL:X" | "RL:U" | "RC:X" | "RC:C" => 1.0,
-        "E:F" | "RL:W" => 0.97,
-        "E:P" => 0.94,
-        "E:U" => 0.91,
-        "RL:T" | "RC:R" => 0.96,
-        "RL:O" => 0.95,
-        "RC:U" => 0.92,
-        _ => return None,
-    })
-}
-
 pub fn score(vector: &str) -> Result<Value, String> {
     let parsed: Cvss = vector
         .parse()
@@ -72,12 +48,10 @@ pub fn score(vector: &str) -> Result<Value, String> {
                 "base_score": base.value(),
                 "severity": base.severity().as_str(),
             });
-            let upper = vector.to_ascii_uppercase();
-            let weights: Vec<f64> = upper.split('/').filter_map(temporal_weight).collect();
-            if !weights.is_empty() {
-                let temporal = roundup(base.value() * weights.iter().product::<f64>());
-                report["temporal_score"] = json!(temporal);
+            if v3.e.is_some() || v3.rl.is_some() || v3.rc.is_some() {
+                report["temporal_score"] = json!(v3.temporal_score().value());
             }
+            let upper = vector.to_ascii_uppercase();
             let environmental = upper.split('/').any(|metric| {
                 let name = metric.split(':').next().unwrap_or_default();
                 matches!(name, "CR" | "IR" | "AR") || (name.len() > 1 && name.starts_with('M'))
@@ -121,6 +95,9 @@ mod tests {
         // 9.8 * 0.91 * 0.95 * 0.92 = 7.795, rounded up.
         let temporal = score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H/E:U/RL:O/RC:U").unwrap();
         assert_eq!(temporal["temporal_score"], 7.8);
+        // 3.0 rounds 10 * 0.92 up in floating point, like FIRST's calculator.
+        let old = score("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/RC:U").unwrap();
+        assert_eq!(old["temporal_score"], 9.3);
         let v4 = score("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H").unwrap();
         assert_eq!(v4["score"], 10.0);
         assert_eq!(v4["nomenclature"], "CVSS-B");

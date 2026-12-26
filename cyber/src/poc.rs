@@ -253,6 +253,7 @@ pub fn run(args: &Args) -> Result<Outcome, Failure> {
     Ok(Outcome {
         report,
         passed: capture.passed,
+        text: None,
     })
 }
 

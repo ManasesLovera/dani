@@ -39,6 +39,8 @@ impl Failure {
 pub struct Outcome {
     pub report: Value,
     pub passed: bool,
+    /// Printed instead of the rendered report without `--json`.
+    pub text: Option<String>,
 }
 
 impl Outcome {
@@ -46,6 +48,7 @@ impl Outcome {
         Self {
             report,
             passed: true,
+            text: None,
         }
     }
 }
@@ -57,6 +60,8 @@ pub fn finish(result: Result<Outcome, Failure>, as_json: bool) -> ExitCode {
         Ok(outcome) => {
             if as_json {
                 println!("{:#}", outcome.report);
+            } else if let Some(text) = &outcome.text {
+                print!("{}", printable(text));
             } else {
                 print!("{}", render(&outcome.report, 0));
             }
@@ -126,6 +131,13 @@ fn render(value: &Value, depth: usize) -> String {
 pub fn clean(text: &str) -> String {
     text.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+/// Like [`clean`] for multi-line documents: keeps newlines and tabs.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
         .collect()
 }
 

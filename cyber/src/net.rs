@@ -174,6 +174,14 @@ fn classify(error: String) -> Failure {
     }
 }
 
+fn record_violation(guard: &NetGuard, error: &str) {
+    if is_scope_reason(error)
+        && let Some(governor) = guard.governor()
+    {
+        governor.record_scope_violation(error);
+    }
+}
+
 impl Net {
     /// `default_rate` and `concurrency` are only set by the load tester.
     pub fn open(
@@ -184,17 +192,19 @@ impl Net {
         let gated = std::env::var("DANI_CYBER_EGRESS").is_ok_and(|value| value == "1");
         let (mode, limits) = if gated {
             let proxy = std::env::var("HTTP_PROXY").unwrap_or_default();
-            let limits = match std::fs::read_to_string(GATE_LIMITS_PATH) {
-                Ok(text) => serde_json::from_str::<GateLimits>(&text).map_err(|err| {
-                    Failure::Refused(format!("invalid {GATE_LIMITS_PATH}: {err}"))
-                })?,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => GateLimits::default(),
-                Err(err) => {
-                    return Err(Failure::Refused(format!(
-                        "cannot read {GATE_LIMITS_PATH}: {err}"
-                    )));
-                }
-            };
+            // Without the host rules a redirect could not be judged locally
+            // and would cost a scope violation: fail closed.
+            let path = std::env::var_os("DANI_CYBER_LIMITS")
+                .map_or_else(|| PathBuf::from(GATE_LIMITS_PATH), PathBuf::from);
+            let limits: GateLimits = std::fs::read_to_string(&path)
+                .map_err(|err| err.to_string())
+                .and_then(|text| serde_json::from_str(&text).map_err(|err| err.to_string()))
+                .map_err(|err| {
+                    Failure::Refused(format!(
+                        "cannot read the egress gate limits {}: {err}",
+                        path.display()
+                    ))
+                })?;
             (Mode::Gated(gate_proxy(&proxy)?), limits)
         } else {
             let guard = NetGuard::for_cyber_in(&args.project, &default_state_root())
@@ -259,24 +269,17 @@ impl Net {
         }
         let host = url.host_str().ok_or("URL has no host")?;
         let port = url.port_or_known_default().ok_or("URL has no port")?;
-        match &self.mode {
-            Mode::Direct(guard) => {
-                let scope = guard.scope().ok_or("no network scope")?;
-                scope.check_request(host, port, url.path(), method)?;
-            }
-            Mode::Gated(_) => {
-                if !self.restrictions.port_allowed(port) && !self.restrictions.ports.is_empty() {
-                    return Err(format!("port {port} is not in the engagement scope"));
-                }
-                self.restrictions.check_path(url.path())?;
-                self.restrictions.check_method(method)?;
-                if url.scheme() == "https" && self.restricts_requests() {
-                    return Err(
-                        "the egress gate cannot enforce path or method scope over HTTPS"
-                            .to_string(),
-                    );
-                }
-            }
+        self.restrictions
+            .check_request(host, port, url.path(), method)?;
+        self.gate_can_enforce(url)
+    }
+
+    /// HTTPS through the gate is an opaque tunnel.
+    fn gate_can_enforce(&self, url: &Url) -> Result<(), String> {
+        if self.is_gated() && url.scheme() == "https" && self.restricts_requests() {
+            return Err(
+                "the egress gate cannot enforce path or method scope over HTTPS".to_string(),
+            );
         }
         Ok(())
     }
@@ -346,7 +349,9 @@ impl Net {
                     },
                 },
                 Mode::Gated(proxy) => {
-                    self.permits(url, method).map_err(Failure::Refused)?;
+                    // Explicit targets are left to the gate, which checks and
+                    // records them.
+                    self.gate_can_enforce(url).map_err(Failure::Refused)?;
                     (self.proxy_client(*proxy)?, None)
                 }
             };
@@ -401,11 +406,7 @@ impl Net {
                     .scope()
                     .ok_or_else(|| Failure::Refused("no network scope".to_string()))?;
                 if let Err(err) = scope.check_host_port(host, port) {
-                    if is_scope_reason(&err)
-                        && let Some(governor) = guard.governor()
-                    {
-                        governor.record_scope_violation(&err);
-                    }
+                    record_violation(guard, &err);
                     return Err(Failure::Refused(err));
                 }
             }
@@ -452,7 +453,10 @@ impl Net {
             let permit = self.pace(bare)?;
             let (stream, admission) = match &self.mode {
                 Mode::Direct(guard) => {
-                    let checked = guard.check_host_port(host, port).map_err(classify)?;
+                    let checked = guard.check_host_port(host, port).map_err(|err| {
+                        record_violation(guard, &err);
+                        classify(err)
+                    })?;
                     let admission = match guard.governor() {
                         Some(governor) => {
                             match governor.admit_request(

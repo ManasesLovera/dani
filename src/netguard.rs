@@ -22,7 +22,7 @@ use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 
-use crate::scope::{Engagement, NormalizedHost, Scope, canonical_ip};
+use crate::scope::{Engagement, HostRule, NormalizedHost, Scope, canonical_ip};
 
 /// Redirects followed before `fetch` gives up.
 pub const MAX_REDIRECTS: usize = 10;
@@ -38,6 +38,9 @@ pub const GATE_LIMITS_PATH: &str = "/run/dani-egress/limits.json";
 /// a read-only hint: the gate on the host stays authoritative.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GateLimits {
+    pub allowed_hosts: Vec<HostRule>,
+    pub allowed_domains: Vec<String>,
+    pub excluded_hosts: Vec<HostRule>,
     pub ports: Vec<(u16, u16)>,
     pub paths: Vec<String>,
     pub methods: Vec<String>,
@@ -48,6 +51,9 @@ pub struct GateLimits {
 impl GateLimits {
     pub fn from_scope(scope: &Scope) -> Self {
         Self {
+            allowed_hosts: scope.allowed_hosts.clone(),
+            allowed_domains: scope.allowed_domains.clone(),
+            excluded_hosts: scope.excluded_hosts.clone(),
             ports: scope.ports.clone(),
             paths: scope.paths.clone(),
             methods: scope.methods.clone(),
@@ -56,9 +62,12 @@ impl GateLimits {
         }
     }
 
-    /// A scope carrying only these restrictions (no targets).
+    /// A scope carrying only these restrictions (no budgets).
     pub fn to_scope(&self) -> Scope {
         Scope {
+            allowed_hosts: self.allowed_hosts.clone(),
+            allowed_domains: self.allowed_domains.clone(),
+            excluded_hosts: self.excluded_hosts.clone(),
             ports: self.ports.clone(),
             paths: self.paths.clone(),
             methods: self.methods.clone(),
@@ -2438,6 +2447,8 @@ ports = [{port}]
         assert_eq!(limits, GateLimits::from_scope(&engagement.scope));
         assert_eq!(limits.to_scope().max_rate, Some(2.0));
         assert!(limits.to_scope().check_path("/admin").is_err());
+        assert!(limits.to_scope().check_host_port("127.0.0.1", 8080).is_ok());
+        assert!(limits.to_scope().check_host_port("localhost", 8080).is_err());
     }
 
     #[test]

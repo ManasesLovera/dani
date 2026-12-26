@@ -8,7 +8,7 @@ use dani::rules::redact;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::{Failure, Outcome, clean};
+use crate::{Failure, Outcome, clean, printable};
 
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
 pub enum Format {
@@ -61,6 +61,7 @@ fn false_positive(finding: &Finding) -> bool {
 
 /// Fences ledger text so it cannot inject Markdown structure.
 fn fenced(text: &str) -> String {
+    let text = printable(text);
     let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat((longest + 1).max(3));
     format!("{fence}text\n{text}\n{fence}")
@@ -184,7 +185,7 @@ fn sarif(findings: &[Finding]) -> Value {
             let mut result = json!({
                 "ruleId": finding.vuln_class,
                 "level": level,
-                "message": {"text": format!("{}\n\n{}", finding.title, finding.description)},
+                "message": {"text": printable(&format!("{}\n\n{}", finding.title, finding.description))},
                 "locations": [{"physicalLocation": {
                     "artifactLocation": {"uri": location(finding)},
                 }}],
@@ -194,8 +195,8 @@ fn sarif(findings: &[Finding]) -> Value {
                     "severity": finding.severity,
                     "confirmed": confirmed(finding),
                     "parameter": finding.parameter,
-                    "evidence": redact(&finding.evidence),
-                    "poc": finding.poc,
+                    "evidence": printable(&redact(&finding.evidence)),
+                    "poc": printable(&finding.poc),
                 },
             });
             if false_positive(finding) {
@@ -234,15 +235,22 @@ fn export(args: &Args) -> Result<Outcome, String> {
         Format::Sarif => format!("{:#}\n", sarif(&findings)),
     };
     let mut report = json!({"findings": findings.len(), "coverage": coverage.len()});
+    let mut text = None;
     match &args.out {
         Some(path) => {
             fs::write(path, document)
                 .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
             report["written"] = json!(path.display().to_string());
         }
-        None => report["document"] = json!(document),
+        None => {
+            report["document"] = json!(document);
+            text = Some(document);
+        }
     }
-    Ok(Outcome::ok(report))
+    Ok(Outcome {
+        text,
+        ..Outcome::ok(report)
+    })
 }
 
 pub fn run(args: &Args) -> Result<Outcome, Failure> {
@@ -264,7 +272,7 @@ mod tests {
             endpoint: "/login".to_string(),
             parameter: "user".to_string(),
             description: "```\n# not a heading".to_string(),
-            evidence: "password=hunter2hunter2".to_string(),
+            evidence: "password=hunter2hunter2\n\u{1b}]0;owned\u{7}".to_string(),
             poc: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -281,6 +289,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains(['\u{1b}', '\u{7}']), "{text:?}");
         assert!(text.contains("nothing can be assumed"), "{text}");
     }
 

@@ -184,6 +184,11 @@ fn site(line: &str, port: u16) -> (u16, String, String) {
             "Location: http://other.invalid/\r\n".to_string(),
             String::new(),
         ),
+        "/elsewhere" => (
+            302,
+            format!("Location: http://localhost:{port}/\r\n"),
+            String::new(),
+        ),
         "/limited" => (429, "Retry-After: 30\r\n".to_string(), String::new()),
         _ => (404, String::new(), "no".to_string()),
     }
@@ -420,6 +425,14 @@ fn report_exports_the_ledger() {
             .unwrap();
     assert_eq!(sarif["runs"][0]["results"][0]["level"], "warning");
 
+    // Without --json the Markdown document keeps its lines.
+    let output_text = temp.command(REPORT, &[]).output().unwrap();
+    let text = String::from_utf8(output_text.stdout).unwrap();
+    assert!(
+        text.starts_with("# Security assessment report\n\n## Confirmed findings\n"),
+        "{text}"
+    );
+
     // Inside the sandbox the folder comes from the environment.
     let (code, report) = output(
         temp.command(REPORT, &["--json", "--project", "/nonexistent"])
@@ -476,13 +489,15 @@ fn inside_the_sandbox_everything_goes_through_the_egress_gate() {
         .start_sandbox_gate()
         .unwrap();
     let proxy = bridge(&gate.gate_dir().unwrap().join(GATE_SOCKET_FILE));
-    // The helper gets no trusted state: only the proxy.
+    let limits = gate.gate_dir().unwrap().join("limits.json");
+    // The helper gets no trusted state: only the proxy and the limits.
     let run = |binary: &str, args: &[&str]| {
         output(
             temp.command(binary, args)
                 .arg("--json")
                 .env("XDG_STATE_HOME", temp.0.join("nothing"))
                 .env("DANI_CYBER_EGRESS", "1")
+                .env("DANI_CYBER_LIMITS", &limits)
                 .env("HTTP_PROXY", format!("http://127.0.0.1:{proxy}")),
         )
     };
@@ -491,9 +506,49 @@ fn inside_the_sandbox_everything_goes_through_the_egress_gate() {
     let (code, report) = run(PORTS, &["127.0.0.1", "--ports", &banner.to_string()]);
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["ports"][0]["banner"], "220 mock", "{report}");
+    // A redirect to another host on the same port never reaches the gate, so
+    // it costs no violation: the next request still works.
+    let (code, report) = run(HTTP, &[&format!("http://127.0.0.1:{port}/elsewhere")]);
+    assert_eq!(code, 0, "{report}");
+    assert!(report["redirect_not_followed"].is_string(), "{report}");
+    let (code, report) = run(HTTP, &[&format!("http://127.0.0.1:{port}/about")]);
+    assert_eq!((code, &report["status"]), (0, &json!(200)), "{report}");
+    // An explicit out-of-scope target is checked and recorded by the gate.
     let (code, report) = run(HTTP, &["http://127.0.0.1:1/"]);
     assert_eq!(code, 2, "{report}");
-    assert_eq!(log.lock().unwrap().len(), 1);
+    let (code, report) = run(HTTP, &[&format!("http://127.0.0.1:{port}/")]);
+    assert_eq!(code, 2, "the violation stops the engagement: {report}");
+    assert_eq!(log.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_raw_probe_denied_after_dns_counts_as_a_scope_violation() {
+    let port = tcp_service(b"hi\r\n", b"");
+    let temp = Temp::new();
+    let template = temp.project().join("template.toml");
+    // `localhost` is allowed by name, its loopback address is not.
+    std::fs::write(
+        &template,
+        format!(
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"localhost\", \"10.0.0.1\"]\n\
+             ports = [{port}]\n"
+        ),
+    )
+    .unwrap();
+    dani::scope::import_engagement_in(&temp.state_root(), &temp.project(), Some(&template))
+        .unwrap();
+    let ports = port.to_string();
+    let (code, report) = temp.run(PORTS, &["localhost", "--ports", &ports]);
+    assert_eq!(code, 2, "{report}");
+    let (code, report) = temp.run(PORTS, &["10.0.0.1", "--ports", &ports]);
+    assert_eq!(code, 2, "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("scope violation"),
+        "{report}"
+    );
 }
 
 struct Server(Child);
