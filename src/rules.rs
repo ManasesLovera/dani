@@ -765,7 +765,7 @@ fn project_matches(rule: &ProjectRule, file: &File, hits: &mut Vec<Hit>, notices
             path: file.path.to_string(),
             line: index + 1,
             column: line[..hit.start()].chars().count() + 1,
-            evidence: clip(line.trim(), MAX_EVIDENCE_CHARS),
+            evidence: clip(&crate::secrets::redact(line.trim()), MAX_EVIDENCE_CHARS),
             explanation: rule.explanation.clone(),
             remediation: rule.remediation.clone(),
             status: "suspected",
@@ -779,7 +779,8 @@ fn project_matches(rule: &ProjectRule, file: &File, hits: &mut Vec<Hit>, notices
 
 fn builtin_hit(rule: &Rule, severity: Severity, file: &File, line: usize, column: usize) -> Hit {
     let text = file.lines.get(line - 1).map_or("", |line| line.trim());
-    let evidence = clip(text, MAX_EVIDENCE_CHARS);
+    // Before clipping, which could cut a token short enough to go unnoticed.
+    let evidence = clip(&crate::secrets::redact(text), MAX_EVIDENCE_CHARS);
     Hit {
         rule_id: rule.spec.id.clone(),
         category: rule.spec.category.clone(),
@@ -796,7 +797,8 @@ fn builtin_hit(rule: &Rule, severity: Severity, file: &File, line: usize, column
     }
 }
 
-fn redact(text: &str) -> String {
+/// Masks quoted literals, well-known token shapes and secret assignments.
+pub fn redact(text: &str) -> String {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         // Quoted literals, well-known token shapes and unquoted assignments.
         Regex::new(

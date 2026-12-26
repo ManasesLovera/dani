@@ -14,7 +14,7 @@ native-feeling chat view, background sub-agents, and a tool set
 
 ### Technologies
 
-- Rust (edition 2024), binary crate `dani`
+- Rust (edition 2024), crate `dani` (library and binary) and workspace member `dani-cyber`
 - `ratatui` + `crossterm` for the TUI and raw terminal input
 - `clap` for CLI flags
 - `serde` / `serde_json` / `toml` for provider payloads and config
@@ -31,6 +31,7 @@ cargo run -- --list-models
 cargo run -- cyber import [--project <dir>] [--template <file>]  # install trusted engagement scope
 cargo run -- cyber show [--project <dir>]                        # show trusted engagement path and mode
 cargo run -- cyber scan [paths] [--severity <level>] [--json]    # offline security rules
+cargo run -- cyber secrets [paths] [--changes|--push|--history [range]] [--include-tests] [--json]  # offline secret scan
 ```
 
 Cyber engagement scope is trusted host state at
@@ -47,6 +48,8 @@ Do not reformat unrelated files; keep diffs minimal.
 | Path | Purpose |
 | --- | --- |
 | `src/main.rs` | terminal lifecycle, event loop, CLI flags, terminal capability setup |
+| `src/lib.rs` | the `dani` library: module list shared by the binary and `cyber/` |
+| `cyber/` | `dani-cyber` crate: the `dani-cyber-*` sandbox helpers; all their network access goes through `cyber/src/net.rs` |
 | `src/app.rs` | `App` state, `handle_key` key handling, commands, provider/mode switching |
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
 | `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`, `cyber-worker`, `cyber-validator`) and `.dani/agents/*.md` files |
@@ -56,6 +59,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/finding.rs` | evidence-bound finding schema and `evidence/`/`pocs/` file checks |
 | `src/validate.rs` | `validate_finding`: sandboxed PoC and negative-control replay |
 | `src/rules.rs` | deterministic security rules (`assets/cyber/rules/`), project additions in `.dani/cyber/rules.toml`, `security_scan` tool |
+| `src/secrets.rs` | secret scanner (`assets/cyber/secrets.toml`, additions in `.dani/cyber/secrets.toml`), redaction, `secret_scan` tool |
 | `src/netguard.rs` | network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
 | `src/skills.rs` | cyber skill library: embedded `assets/cyber/skills/**` playbooks, `load_skill`, prompt hints and user/project overrides |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |

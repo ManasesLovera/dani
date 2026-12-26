@@ -29,6 +29,14 @@ binaries = []
 builtin = true
 
 [[tools]]
+name = "secret_scan"
+purpose = "Offline scanner for leaked credentials and private keys in files, diffs and git history; built into dani."
+scenarios = ["source-audit"]
+skills = ["source-audit", "secrets"]
+binaries = []
+builtin = true
+
+[[tools]]
 name = "curl"
 purpose = "Transfer HTTP(S) data and inspect headers, redirects and TLS behavior; shipped in the sandbox image."
 scenarios = ["web-assessment", "network-recon"]
@@ -236,7 +244,7 @@ intrusive = true
 
 [[tools]]
 name = "dani-cyber-poc"
-purpose = "Run and replay standalone proof-of-concept scripts, capturing deterministic request and response evidence."
+purpose = "Run and replay request-based proof-of-concept files, capturing deterministic request and response evidence."
 scenarios = ["validation", "web-assessment"]
 skills = ["negative-controls", "blackbox-web"]
 binaries = ["dani-cyber-poc"]

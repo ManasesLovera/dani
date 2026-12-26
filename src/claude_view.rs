@@ -547,7 +547,9 @@ fn detail(call: &ToolCall) -> String {
             (None, Some(query)) => format!("search \"{query}\""),
             (None, None) => call.summary(),
         },
-        ToolCall::SecurityScan { path, .. } => short_path(path.as_deref().unwrap_or(".")),
+        ToolCall::SecurityScan { path, .. } | ToolCall::SecretScan { path, .. } => {
+            short_path(path.as_deref().unwrap_or("."))
+        }
         ToolCall::AskUser { .. } | ToolCall::ListTasks => call.summary(),
         ToolCall::CheckTools { scenario, tools } => {
             let mut parts = Vec::new();

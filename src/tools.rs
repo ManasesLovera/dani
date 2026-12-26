@@ -58,6 +58,14 @@ pub enum ToolCall {
         path: Option<String>,
         min_severity: Option<String>,
     },
+    /// Runs the secret scanner (`secrets`).
+    SecretScan {
+        source: Option<String>,
+        path: Option<String>,
+        range: Option<String>,
+        include_tests: bool,
+        record: bool,
+    },
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
     /// Read-only cyber tool inventory: detects host and sandbox tools and
@@ -218,6 +226,7 @@ impl ToolCall {
             ToolCall::Grep { .. } => "grep",
             ToolCall::LoadSkill { .. } => "load_skill",
             ToolCall::SecurityScan { .. } => "security_scan",
+            ToolCall::SecretScan { .. } => "secret_scan",
             ToolCall::AskUser { .. } => "ask_user",
             ToolCall::CheckTools { .. } => "check_tools",
             ToolCall::SpawnAgent { .. } => "spawn_agent",
@@ -251,6 +260,7 @@ impl ToolCall {
                 | ToolCall::CoverageList { .. }
                 | ToolCall::EngagementNote { .. }
                 | ToolCall::BudgetStatus
+                | ToolCall::SecretScan { record: true, .. }
                 | ToolCall::ValidateFinding { .. }
                 | ToolCall::CoverageClaim { .. }
                 | ToolCall::SpawnCyberWorkers { .. }
@@ -338,6 +348,11 @@ impl ToolCall {
             ToolCall::SecurityScan { path, .. } => {
                 format!("security_scan: {}", path.as_deref().unwrap_or("."))
             }
+            ToolCall::SecretScan { source, path, .. } => format!(
+                "secret_scan: {} {}",
+                source.as_deref().unwrap_or("tree"),
+                path.as_deref().unwrap_or(".")
+            ),
             ToolCall::AskUser { questions } => {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
@@ -824,6 +839,13 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             path: opt_str(args, "path"),
             min_severity: opt_str(args, "min_severity"),
         },
+        "secret_scan" | "secrets_scan" | "scan_secrets" => ToolCall::SecretScan {
+            source: opt_str(args, "source"),
+            path: opt_str(args, "path"),
+            range: opt_str(args, "range"),
+            include_tests: args.get("include_tests").and_then(Value::as_bool).unwrap_or(false),
+            record: args.get("record").and_then(Value::as_bool).unwrap_or(false),
+        },
         "ask_user" | "question" => ToolCall::AskUser {
             questions: question::from_args(args)?,
         },
@@ -1070,6 +1092,16 @@ fn all_schemas() -> Value {
             json!({
                 "path": {"type": "string", "description": "File or folder; the whole project by default."},
                 "min_severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
+            }),
+            &[]),
+        tool("secret_scan",
+            "Scan locally for leaked credentials and private keys. Reports file, line, kind,              commit and count, never the value.",
+            json!({
+                "source": {"type": "string", "enum": ["tree", "changes", "push", "history"], "description": "Files (default), uncommitted changes, unpushed commits or past commits."},
+                "path": {"type": "string", "description": "File or folder for `tree`; the whole project by default."},
+                "range": {"type": "string", "description": "For `history`: `all`, a number of commits, `base..head` or one commit; the last 100 by default."},
+                "include_tests": {"type": "boolean", "description": "Also scan test and fixture paths."},
+                "record": {"type": "boolean", "description": "Cyber only: save new hits as suspected findings."},
             }),
             &[]),
         tool("ask_user",
@@ -1374,6 +1406,31 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         | ToolCall::CoverageClaim { .. } => run_engagement(call, cwd),
         ToolCall::SecurityScan { path, min_severity } => {
             run_security_scan(cwd, path.as_deref(), min_severity.as_deref(), cancel)
+        }
+        ToolCall::SecretScan { source, path, range, include_tests, record } => {
+            let target = crate::secrets::Target::parse(
+                source.as_deref(),
+                path.as_deref(),
+                range.as_deref(),
+            );
+            let report = target.and_then(|target| {
+                crate::secrets::Scanner::for_project(cwd)
+                    .include_tests(*include_tests)
+                    .scan(cwd, &target, cancel)
+            });
+            match report {
+                Ok(report) => {
+                    let mut text = truncate(report.render());
+                    if *record {
+                        match crate::secrets::record(cwd, &report) {
+                            Ok(line) => text = format!("{text}\n{line}"),
+                            Err(err) => text = format!("{text}\nEngagement state error: {err}"),
+                        }
+                    }
+                    text
+                }
+                Err(err) => format!("Error: {err}"),
+            }
         }
         ToolCall::AskUser { .. } => question::DECLINED.to_string(),
         ToolCall::CheckTools { scenario, tools } => crate::toolchain::execute_check_tools(
@@ -2899,6 +2956,20 @@ mod tests {
         assert!(run(json!({"path": "a.py", "min_severity": "critical"})).starts_with("0 suspected"));
         assert!(run(json!({"path": "nope"})).starts_with("Error: "));
         assert!(run(json!({"min_severity": "huge"})).starts_with("Error: "));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_scan_output_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("dani-secret-tool-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lines: String = (0..900)
+            .map(|n| format!("ghp_{n:04}{}\n", "a1B2c3D4".repeat(4)))
+            .collect();
+        fs::write(dir.join("a.txt"), lines).unwrap();
+        let call = build_call("secret_scan", &json!({})).unwrap();
+        let text = execute(&call, &dir, &AtomicBool::new(false));
+        assert!(text.len() < MAX_OUTPUT + 200 && text.contains("truncated"), "{}", text.len());
         let _ = fs::remove_dir_all(&dir);
     }
 

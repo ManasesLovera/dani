@@ -61,7 +61,7 @@ pub struct Engagement {
 }
 
 /// A host entry in `allowed_hosts` or `excluded_hosts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HostRule {
     /// Exact hostname (normalized: lowercase, no trailing dot).
     Exact(String),

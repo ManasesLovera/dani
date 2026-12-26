@@ -1,51 +1,3 @@
-mod agents;
-mod app;
-mod approval;
-mod auth;
-mod baseline;
-mod catalog;
-mod claude_view;
-mod compact;
-mod config;
-mod conversation;
-mod engagement;
-mod finding;
-mod governor;
-mod guard;
-mod herdr;
-mod images;
-mod input;
-mod input_box;
-mod llm;
-mod logo;
-mod markdown;
-mod netguard;
-mod process;
-mod question;
-mod question_view;
-mod ratelimit;
-mod rules;
-mod runner;
-mod sandbox;
-mod scope;
-mod selection;
-mod skills;
-mod session_picker;
-mod shellparse;
-mod sessions;
-mod sidebar;
-mod tasks;
-mod theme;
-mod toolchain;
-mod tools;
-mod ui;
-mod untrusted;
-mod usage;
-mod validate;
-mod viewer;
-mod voice;
-mod workspace;
-
 use std::io::{self, Write, stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -61,8 +13,12 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 
-use app::App;
-use input::{InputEvent, MouseInput, MouseKind};
+use dani::app::App;
+use dani::input::{InputEvent, MouseInput, MouseKind};
+use dani::{
+    auth, catalog, config, display_path, governor, herdr, input, llm, process, rules, runner,
+    scope, secrets, ui, viewer,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "dani", version, about = "Rust coding-agent harness")]
@@ -115,6 +71,28 @@ enum CyberAction {
         /// the single .dani/cyber/<id>/engagement.toml of the project).
         #[arg(long)]
         template: Option<std::path::PathBuf>,
+    },
+    /// Scan for leaked credentials and private keys (offline)
+    #[command(alias = "secret-scan", alias = "scan-secrets")]
+    Secrets {
+        /// Files or folders; the whole project by default
+        #[arg(conflicts_with_all = ["changes", "push", "history"])]
+        paths: Vec<std::path::PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        project: Option<std::path::PathBuf>,
+        /// Lines added by uncommitted changes
+        #[arg(long, conflicts_with_all = ["push", "history"])]
+        changes: bool,
+        /// Lines added by commits a push would bring
+        #[arg(long, conflicts_with = "history")]
+        push: bool,
+        /// Past commits: `all`, a count, `base..head` or a commit
+        #[arg(long, value_name = "RANGE", num_args = 0..=1, default_missing_value = "100")]
+        history: Option<String>,
+        #[arg(long)]
+        include_tests: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Run the offline security rules over files of a project.
     Scan {
@@ -322,6 +300,26 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
             );
             Ok(())
         }
+        CyberAction::Secrets { paths, project, changes, push, history, include_tests, json } => {
+            let project = resolve_project(project)?;
+            let current = std::env::current_dir().map_err(|err| err.to_string())?;
+            let target = match history {
+                Some(range) => secrets::Target::History(Some(range)),
+                None if changes => secrets::Target::Changes,
+                None if push => secrets::Target::Push,
+                None => secrets::Target::Tree(paths.iter().map(|path| current.join(path)).collect()),
+            };
+            let report = secrets::Scanner::for_project(&project)
+                .include_tests(include_tests)
+                .scan(&project, &target, &AtomicBool::new(false))?;
+            let text = if json {
+                serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+            } else {
+                report.render()
+            };
+            let _ = writeln!(stdout(), "{}", secrets::redact_report(&text)?);
+            Ok(())
+        }
         CyberAction::Scan { paths, project, severity, json } => {
             let project = resolve_project(project)?;
             let severity = rules::Severity::parse(&severity)
@@ -414,20 +412,6 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
             }
         }
     }
-}
-
-/// Shortens the home directory prefix to `~` for display.
-pub fn display_path(abs: &std::path::Path) -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        if let Ok(rest) = abs.strip_prefix(&home) {
-            return if rest.as_os_str().is_empty() {
-                "~/".to_string()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
-    }
-    abs.display().to_string()
 }
 
 /// What the event loop waits for.
