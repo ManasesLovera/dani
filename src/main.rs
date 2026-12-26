@@ -23,6 +23,7 @@ mod runner;
 mod sandbox;
 mod scope;
 mod selection;
+mod skills;
 mod session_picker;
 mod shellparse;
 mod sessions;

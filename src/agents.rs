@@ -6,12 +6,13 @@ use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config;
 
 /// Tools an agent may be given. Agents never start other agents.
-const TOOLS: [&str; 9] = [
+const TOOLS: [&str; 10] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user",
+    "ask_user", "load_skill",
 ];
-const READ_ONLY: [&str; 7] =
-    ["bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user"];
+const READ_ONLY: [&str; 8] = [
+    "bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user", "load_skill",
+];
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 const CODER: &str = "\
@@ -418,5 +419,14 @@ mod tests {
             assert!(read("docs", text).is_err(), "{text}");
         }
         assert!(read("a b", "x").is_err());
+    }
+
+    #[test]
+    fn load_skill_is_available_to_every_built_in_agent() {
+        for agent in built_in() {
+            assert!(agent.tools.contains(&"load_skill"), "{} lacks load_skill", agent.name);
+        }
+        let custom = read("auditor", "---\ntools: read_file, load_skill\n---\nAudit.").unwrap();
+        assert_eq!(custom.tools, ["read_file", "load_skill"]);
     }
 }

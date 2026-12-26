@@ -783,6 +783,10 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             hash_opt_str(hash, glob.as_deref());
             hash_bytes(hash, &[*ignore_case as u8]);
         }
+        ToolCall::LoadSkill { name, query } => {
+            hash_opt_str(hash, name.as_deref());
+            hash_opt_str(hash, query.as_deref());
+        }
         ToolCall::AskUser { questions } => {
             hash_bytes(hash, &(questions.len() as u64).to_le_bytes());
             for question in questions {
