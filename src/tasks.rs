@@ -76,7 +76,7 @@ enum Phase {
 
 pub struct Step {
     /// Who does it. The built-in roles (`coder`, `reviewer`, `general`,
-    /// `planner`, `cyber`, `cyber-worker`, `cyber-validator`) share
+    /// `planner`, `cyber`, `cyber-source`, `cyber-worker`, `cyber-validator`) share
     /// per-provider caps; other agents run one at a time per worker key.
     /// `coder#2` is a second worker that follows the `coder` definition,
     /// `coder@glm-5.4` one on that model.

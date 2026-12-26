@@ -217,6 +217,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
 /// is never truncated and is never uploaded.
 pub fn append(cwd: &Path, entry: &UsageEntry) -> Result<(), String> {
     let path = log_path(cwd);
+    crate::scope::refuse_links(&path)?;
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }

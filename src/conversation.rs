@@ -37,7 +37,7 @@ const TOOL_DOCS: [(&str, &str); 31] = [
     ("secret_scan", "{\"source\": \"tree\"|\"changes\"|\"push\"|\"history\"?, \"path\": string?, \"range\": string?, \"include_tests\": bool?, \"record\": bool?} scan locally for leaked credentials and private keys; reports file, line, kind, commit and count, never the value; record (cyber only) saves new hits as suspected findings"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
     ("check_tools", "{\"scenario\": string?, \"tools\": [string]?} read-only cyber tool inventory: detect which catalogued tools are available on the host and in the sandbox image; missing tools come with why each helps, the scenarios and skills that use it and install commands per distro; prefer tools in the sandbox image and ask the user with ask_user before installing anything or running an install command"),
-    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer, cyber, cyber-worker and cyber-validator, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer, cyber, cyber-source, cyber-worker and cyber-validator, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
     ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"planner\", \"coder\", \"reviewer\"] or [\"coder\", \"reviewer\"]; use planner for research and a plan before implementation and coder to implement; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string, \"interrupt\": bool?} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, or with interrupt true right away, stopping its current model stream or tool call (and its child processes) and continuing the same task on the same history with the message, its work so far kept; use interrupt when its current work must stop or its direction changes; a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
     ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
@@ -3390,6 +3390,36 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_engagement_directory_is_never_written_through() {
+        for link in [".dani", ".dani/cyber"] {
+            let root = crate::sandbox::test_support::temp_dir("conv-source-linked");
+            let project = root.join("project");
+            let target = project.join("src");
+            std::fs::create_dir_all(&target).unwrap();
+            let link = project.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let template = root.join("engagement.toml");
+            std::fs::write(&template, "scenario = \"source-audit\"\n").unwrap();
+            crate::scope::import_engagement_in(&cyber_state_root(&project), &project, Some(&template))
+                .unwrap();
+            let mut chat = cyber_chat(&project, None, "cyber-source");
+
+            let prompt = chat.system_prompt();
+            let env = chat.toolchain_env();
+            let _ = crate::toolchain::startup_summary(&project, &env);
+            chat.run_tool(ToolCall::ReadFile { path: "x".into(), offset: None, limit: None });
+            wait_tool(&mut chat);
+
+            assert!(last_tool(&chat).contains("real directory"), "{}", last_tool(&chat));
+            assert!(prompt.contains("symlink"), "{prompt}");
+            let written: Vec<_> = std::fs::read_dir(&target).unwrap().collect();
+            assert!(written.is_empty(), "{}: {written:?}", link.display());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
     fn cyber_source_never_falls_back_to_the_host() {
         let root = crate::sandbox::test_support::temp_dir("conv-source-host");
         let project = root.join("project");
@@ -3939,6 +3969,14 @@ mod tests {
         assert!(std::fs::symlink_metadata(&cyber).unwrap().file_type().is_symlink());
         assert!(cyber.join("engagement.toml").is_file());
         assert!(old_dir.join("engagement.toml").is_file());
+        // While the link is there nothing can be audited, so calls fail closed.
+        let mut linked = cyber_chat(&project, None, "cyber");
+        linked.run_tool(ToolCall::FetchWeb { url: "http://evil.test/ok".into() });
+        wait_tool(&mut linked);
+        assert!(last_tool(&linked).contains("symlink"), "{}", last_tool(&linked));
+        // As a real directory, the forged file is still not a scope.
+        std::fs::remove_file(&cyber).unwrap();
+        std::fs::rename(&forged_dir, &cyber).unwrap();
         for url in [
             "http://127.0.0.1/admin",
             "http://evil.test/ok",

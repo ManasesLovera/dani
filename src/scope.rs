@@ -689,6 +689,21 @@ pub fn mount_overlaps_trusted_state(path: &Path, state_root: &Path) -> bool {
         || is_within(&lexical_path, &lexical_state)
 }
 
+/// Refuses a project-local working-data path that goes through a symlink, at
+/// any level from `.dani` down to the file itself. Repository content and the
+/// sandbox can create links that would send dani's host writes elsewhere.
+pub fn refuse_links(path: &Path) -> Result<(), String> {
+    for part in path.ancestors() {
+        if fs::symlink_metadata(part).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!("refusing to write through the symlink {}", part.display()));
+        }
+        if part.file_name().is_some_and(|name| name == ".dani") {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn scope_dir(cwd: &Path) -> PathBuf {
     match fs::canonicalize(cwd) {
         Ok(cwd_canon) => normalize_lexical(&cwd_canon.join(".dani").join("cyber")),
@@ -1578,6 +1593,19 @@ max_time = "1h30m"
         assert!(scope.effective_burst().is_none());
         assert!(scope.port_allowed(80) && scope.port_allowed(443));
         assert!(!scope.port_allowed(8080));
+    }
+
+    #[test]
+    fn refuse_links_catches_linked_files_and_directories_under_dani() {
+        let root = crate::sandbox::test_support::temp_dir("refuse-links");
+        let runs = root.join(".dani/cyber/runs");
+        fs::create_dir_all(&runs).unwrap();
+        assert!(refuse_links(&runs.join("audit.jsonl")).is_ok());
+        std::os::unix::fs::symlink("../../../main.rs", runs.join("audit.jsonl")).unwrap();
+        assert!(refuse_links(&runs.join("audit.jsonl")).is_err());
+        std::os::unix::fs::symlink("runs", root.join(".dani/cyber/linked")).unwrap();
+        assert!(refuse_links(&root.join(".dani/cyber/linked/new")).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
