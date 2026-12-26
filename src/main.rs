@@ -31,6 +31,7 @@ mod tasks;
 mod theme;
 mod tools;
 mod ui;
+mod untrusted;
 mod usage;
 mod viewer;
 mod voice;

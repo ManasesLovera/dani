@@ -3320,6 +3320,7 @@ mod layout_tests {
             finish_reason: None,
             at: None,
             by: None,
+            untrusted_nonce: None,
         }];
         app
     }
@@ -3918,6 +3919,7 @@ mod layout_tests {
                     finish_reason: None,
                     at: None,
                     by: None,
+                    untrusted_nonce: None,
                 },
                 ChatMessage {
                     role: Role::User,
@@ -3929,6 +3931,7 @@ mod layout_tests {
                     finish_reason: None,
                     at: None,
                     by: None,
+                    untrusted_nonce: None,
                 },
             ];
             app.queue.push_back(QueuedPrompt {
@@ -4383,6 +4386,7 @@ mod layout_tests {
             finish_reason: None,
             at: None,
             by: None,
+            untrusted_nonce: None,
         };
         let bash = |command: &str| {
             crate::tools::canonical_block("bash", &serde_json::json!({"command": command}))
@@ -4480,6 +4484,7 @@ mod layout_tests {
                 finish_reason: None,
                 at: None,
                 by: None,
+                untrusted_nonce: None,
             }];
             let mut draft = img.clone();
             draft.id = 2;
@@ -4513,6 +4518,7 @@ mod layout_tests {
                 finish_reason: None,
                 at: None,
                 by: None,
+                untrusted_nonce: None,
             }];
             app.streaming = true;
             app.tick = 0;
@@ -4537,6 +4543,7 @@ mod layout_tests {
             finish_reason: None,
             at: None,
             by: None,
+            untrusted_nonce: None,
         }];
         app.streaming = true;
         app.tick = 0;

@@ -65,6 +65,10 @@ pub struct ChatMessage {
     /// Internal-only: provider/model that authored an assistant turn. Never
     /// shown in the transcript.
     pub by: Option<String>,
+    /// Internal-only: the framing nonce for a cyber tool result (see
+    /// `untrusted.rs`). `text` keeps the raw output; `history` adds the
+    /// delimiter lines. Never shown in the transcript.
+    pub untrusted_nonce: Option<String>,
 }
 
 impl ChatMessage {
@@ -651,6 +655,7 @@ pub fn intro_messages() -> Vec<ChatMessage> {
         finish_reason: None,
         at: None,
         by: None,
+        untrusted_nonce: None,
     };
     vec![message(Role::System, INTRO_STATUS), message(Role::Assistant, INTRO_HELP)]
 }
@@ -713,6 +718,7 @@ impl App {
                 finish_reason: None,
                 at: None,
                 by: None,
+                untrusted_nonce: None,
             });
         }
 
@@ -729,6 +735,7 @@ impl App {
                 finish_reason: None,
                 at: None,
                 by: None,
+                untrusted_nonce: None,
             });
         }
 
@@ -2820,6 +2827,7 @@ mod tool_batch_tests {
             finish_reason: None,
             at: None,
             by: Some("Claude (claude-sonnet-5-5)".to_string()),
+            untrusted_nonce: None,
         });
         app
     }
@@ -2953,6 +2961,7 @@ mod tool_batch_tests {
             finish_reason: None,
             at: None,
             by: None,
+            untrusted_nonce: None,
         });
         assert_eq!(app.chat_history().len(), 4);
         assert_eq!(app.chat_turn_count(), 4);
@@ -2972,6 +2981,7 @@ mod tool_batch_tests {
             finish_reason: None,
             at: Some(timestamp()),
             by: None,
+            untrusted_nonce: None,
         });
 
         let turns = app.chat_history();
@@ -3001,6 +3011,7 @@ mod native_call_tests {
             finish_reason: None,
             at: None,
             by: None,
+            untrusted_nonce: None,
         });
         app
     }
@@ -3038,6 +3049,7 @@ mod native_call_tests {
             finish_reason: None,
             at: None,
             by: Some("Claude (claude-sonnet-5-6)".to_string()),
+            untrusted_nonce: None,
         });
 
         let turns = app.chat_history();
@@ -3083,6 +3095,7 @@ mod reasoning_tests {
             finish_reason: finish.map(str::to_string),
             at: None,
             by: None,
+            untrusted_nonce: None,
         });
         app
     }
@@ -4294,6 +4307,7 @@ mod settings_tests {
             finish_reason: None,
             at: None,
             by: None,
+            untrusted_nonce: None,
         });
         app.handle_input(InputEvent::Paste(key.into()));
         render(&mut app);
