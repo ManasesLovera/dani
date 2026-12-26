@@ -39,7 +39,7 @@ builtin = true
 [[tools]]
 name = "curl"
 purpose = "Transfer HTTP(S) data and inspect headers, redirects and TLS behavior; shipped in the sandbox image."
-scenarios = ["web-assessment", "network-recon"]
+scenarios = ["web-assessment", "network-recon", "deployed-app"]
 skills = ["curl", "api-testing"]
 binaries = ["curl"]
 packages = { apt = "curl", dnf = "curl", pacman = "curl" }
@@ -51,7 +51,7 @@ intrusive = false
 [[tools]]
 name = "openssl"
 purpose = "Inspect TLS certificates, protocol versions and cipher suites; shipped in the sandbox image."
-scenarios = ["tls-review", "web-assessment"]
+scenarios = ["tls-review", "web-assessment", "deployed-app"]
 skills = ["openssl", "tls"]
 binaries = ["openssl"]
 packages = { apt = "openssl", dnf = "openssl", pacman = "openssl" }
@@ -195,7 +195,7 @@ intrusive = true
 [[tools]]
 name = "dani-cyber-http"
 purpose = "Probe an in-scope URL and fingerprint HTTP headers, TLS certificate and technology hints."
-scenarios = ["web-assessment"]
+scenarios = ["web-assessment", "deployed-app"]
 skills = ["blackbox-web", "openssl", "api-testing"]
 binaries = ["dani-cyber-http"]
 in_image = true
@@ -205,7 +205,7 @@ intrusive = true
 [[tools]]
 name = "dani-cyber-discover"
 purpose = "Discover endpoints from crawling, robots.txt, sitemaps, OpenAPI specs and JavaScript bundles."
-scenarios = ["web-assessment", "endpoint-discovery"]
+scenarios = ["web-assessment", "endpoint-discovery", "deployed-app"]
 skills = ["blackbox-web", "api-testing"]
 binaries = ["dani-cyber-discover"]
 in_image = true
@@ -215,7 +215,7 @@ intrusive = true
 [[tools]]
 name = "dani-cyber-ports"
 purpose = "Check port and service reachability on in-scope hosts with safe banner grabs (nmap fallback)."
-scenarios = ["network-recon"]
+scenarios = ["network-recon", "deployed-app"]
 skills = ["nmap", "blackbox-web"]
 binaries = ["dani-cyber-ports"]
 in_image = true
@@ -225,7 +225,7 @@ intrusive = true
 [[tools]]
 name = "dani-cyber-db"
 purpose = "Probe scoped database ports for unauthenticated exposure and server posture without brute force."
-scenarios = ["database-exposure"]
+scenarios = ["database-exposure", "deployed-app"]
 skills = ["db-exposure", "blackbox-web"]
 binaries = ["dani-cyber-db"]
 in_image = true
@@ -245,7 +245,7 @@ intrusive = true
 [[tools]]
 name = "dani-cyber-poc"
 purpose = "Run and replay request-based proof-of-concept files, capturing deterministic request and response evidence."
-scenarios = ["validation", "web-assessment"]
+scenarios = ["validation", "web-assessment", "deployed-app"]
 skills = ["negative-controls", "blackbox-web"]
 binaries = ["dani-cyber-poc"]
 in_image = true
@@ -255,7 +255,7 @@ intrusive = true
 [[tools]]
 name = "dani-cyber-cvss"
 purpose = "Validate CVSS vectors and compute base, temporal and environmental scores."
-scenarios = ["reporting"]
+scenarios = ["reporting", "deployed-app"]
 skills = ["cvss"]
 binaries = ["dani-cyber-cvss"]
 in_image = true

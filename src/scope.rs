@@ -54,6 +54,8 @@ impl Mode {
 pub enum Scenario {
     /// White-box source audit: scope mode `source`, `cyber-source` profile.
     SourceAudit,
+    /// Black-box or grey-box test of a running app, `cyber` profile.
+    DeployedApp,
     /// Opt-in bounded load and rate-limit checks in a targeted mode. Requires
     /// `[load_testing] approved = true`.
     LoadTesting,
@@ -63,9 +65,10 @@ impl Scenario {
     pub fn parse(value: &str) -> Result<Scenario, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "source-audit" => Ok(Scenario::SourceAudit),
+            "deployed-app" => Ok(Scenario::DeployedApp),
             "load-testing" => Ok(Scenario::LoadTesting),
             other => Err(format!(
-                "unknown scenario {other:?}; use \"source-audit\" or \"load-testing\""
+                "unknown scenario {other:?}; use \"source-audit\", \"deployed-app\", or \"load-testing\""
             )),
         }
     }
@@ -73,23 +76,23 @@ impl Scenario {
     pub fn id(self) -> &'static str {
         match self {
             Scenario::SourceAudit => "source-audit",
+            Scenario::DeployedApp => "deployed-app",
             Scenario::LoadTesting => "load-testing",
         }
     }
 
-    /// The engagement mode used when `mode` is omitted for the scenario.
+    /// The engagement mode used when `mode` is omitted.
     pub fn default_mode(self) -> Mode {
         match self {
             Scenario::SourceAudit => Mode::Source,
-            Scenario::LoadTesting => Mode::Blackbox,
+            Scenario::DeployedApp | Scenario::LoadTesting => Mode::Blackbox,
         }
     }
 
-    /// True when the scenario can run in `mode`.
-    pub fn runs_in(self, mode: Mode) -> bool {
+    pub fn allows_mode(self, mode: Mode) -> bool {
         match self {
-            Scenario::SourceAudit => mode == Mode::Source,
-            Scenario::LoadTesting => matches!(mode, Mode::Blackbox | Mode::Greybox),
+            Scenario::SourceAudit => mode.is_source(),
+            Scenario::DeployedApp | Scenario::LoadTesting => !mode.is_source(),
         }
     }
 }
@@ -191,6 +194,10 @@ pub struct Scope {
     pub max_concurrency: Option<u32>,
     /// Wall-clock engagement budget, when configured.
     pub max_time: Option<Duration>,
+    /// Wall-clock budget for each host, counted from its first request.
+    pub max_host_time: Option<Duration>,
+    /// URLs to start testing from; each one is inside the scope.
+    pub target_urls: Vec<String>,
     /// Total network requests allowed for the engagement, when configured.
     /// `0` refuses every request.
     pub max_requests: Option<u64>,
@@ -395,6 +402,12 @@ impl Scope {
         }
         if let Some(time) = self.max_time {
             parts.push(format!("max_time = {}s", time.as_secs()));
+        }
+        if let Some(time) = self.max_host_time {
+            parts.push(format!("max_host_time = {}s", time.as_secs()));
+        }
+        if !self.target_urls.is_empty() {
+            parts.push(format!("target_urls = [{}]", list(self.target_urls.clone())));
         }
         if let Some(requests) = self.max_requests {
             parts.push(format!("max_requests = {requests}"));
@@ -832,6 +845,8 @@ struct RawScope {
     max_rate: Option<toml::Value>,
     max_concurrency: Option<toml::Value>,
     max_time: Option<toml::Value>,
+    max_host_time: Option<toml::Value>,
+    target_urls: Vec<String>,
     max_requests: Option<toml::Value>,
     max_tool_calls: Option<toml::Value>,
     max_tokens: Option<toml::Value>,
@@ -853,6 +868,8 @@ impl RawScope {
             || self.max_requests.is_some()
             || self.max_burst.is_some()
             || self.jitter_ms.is_some()
+            || self.max_host_time.is_some()
+            || !self.target_urls.is_empty()
     }
 }
 
@@ -861,7 +878,7 @@ pub fn parse_engagement(text: &str) -> Result<Engagement, String> {
     let raw: RawEngagement = toml::from_str(text).map_err(|err| err.to_string())?;
     let named = raw.scenario.as_deref().map(Scenario::parse).transpose()?;
     let mode = match (raw.mode.as_deref().map(Mode::parse).transpose()?, named) {
-        (Some(mode), Some(scenario)) if !scenario.runs_in(mode) => {
+        (Some(mode), Some(scenario)) if !scenario.allows_mode(mode) => {
             return Err(format!("scenario {:?} does not run in this mode", scenario.id()));
         }
         (Some(mode), _) => mode,
@@ -970,6 +987,13 @@ fn parse_scope(raw: RawScope) -> Result<Scope, String> {
     let max_rate = raw.max_rate.as_ref().map(parse_max_rate).transpose()?;
     let max_concurrency = raw.max_concurrency.as_ref().map(parse_max_concurrency).transpose()?;
     let max_time = raw.max_time.as_ref().map(parse_max_time_value).transpose()?;
+    let max_host_time = raw
+        .max_host_time
+        .as_ref()
+        .map(|value| {
+            parse_max_time_value(value).map_err(|err| format!("max_host_time: {err}"))
+        })
+        .transpose()?;
     let max_requests = parse_count_budget(raw.max_requests.as_ref(), "max_requests")?;
     let max_tool_calls = parse_count_budget(raw.max_tool_calls.as_ref(), "max_tool_calls")?;
     let max_tokens = parse_count_budget(raw.max_tokens.as_ref(), "max_tokens")?;
@@ -982,7 +1006,7 @@ fn parse_scope(raw: RawScope) -> Result<Scope, String> {
         return Err("jitter_ms requires max_rate".to_string());
     }
 
-    Ok(Scope {
+    let mut scope = Scope {
         allowed_hosts,
         allowed_domains,
         excluded_hosts,
@@ -992,12 +1016,42 @@ fn parse_scope(raw: RawScope) -> Result<Scope, String> {
         max_rate,
         max_concurrency,
         max_time,
+        max_host_time,
+        target_urls: Vec::new(),
         max_requests,
         max_tool_calls,
         max_tokens,
         max_burst,
         jitter_ms,
-    })
+    };
+    scope.target_urls = raw
+        .target_urls
+        .iter()
+        .enumerate()
+        .map(|(index, url)| parse_target_url(&scope, index, url))
+        .collect::<Result<_, _>>()?;
+    Ok(scope)
+}
+
+/// Validates a `target_urls` entry against the rest of the scope. Errors name
+/// the entry by index: its text may hold a credential or token.
+fn parse_target_url(scope: &Scope, index: usize, raw: &str) -> Result<String, String> {
+    let fail = |why: &str| format!("target_urls[{index}]: {why}");
+    let mut url = reqwest::Url::parse(raw.trim()).map_err(|err| fail(&err.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(fail("only http and https URLs are allowed"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(fail("embedded credentials are not allowed"));
+    }
+    url.set_fragment(None);
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Err(fail("it has no host and port"));
+    };
+    scope
+        .check_request(host, port, url.path(), "GET")
+        .map_err(|err| fail(&err))?;
+    Ok(url.to_string())
 }
 
 /// Operational budgets allowed in source-audit mode (no network scope).
@@ -1600,6 +1654,47 @@ max_rate = 5.0
 max_concurrency = 4
 max_time = "1h30m"
 "#;
+
+    #[test]
+    fn deployed_app_scenario_and_target_urls() {
+        let body = |head: &str, extra: &str| {
+            format!("{head}[scope]\nallowed_hosts = [\"app.test\"]\n{extra}")
+        };
+        let parsed = parse_engagement(&body(
+            "scenario = \"Deployed-App\"\n",
+            "target_urls = [\"https://app.test/login#top\"]\nmax_host_time = \"30m\"\n",
+        ))
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::Blackbox);
+        assert_eq!(parsed.scenario, Some(Scenario::DeployedApp));
+        assert_eq!(parsed.scope.target_urls, ["https://app.test/login"]);
+        assert_eq!(parsed.scope.max_host_time, Some(Duration::from_secs(1800)));
+        let summary = parsed.scope.summary_text();
+        assert!(summary.contains("max_host_time = 1800s"), "{summary}");
+        assert!(summary.contains("target_urls = [https://app.test/login]"), "{summary}");
+
+        let grey = body("scenario = \"deployed-app\"\nmode = \"greybox\"\n", "");
+        assert_eq!(parse_engagement(&grey).unwrap().mode, Mode::Greybox);
+        let source = "scenario = \"deployed-app\"\nmode = \"source\"\n";
+        assert!(parse_engagement(source).unwrap_err().contains("does not run"));
+        let offline = "mode = \"source\"\n[scope]\nmax_host_time = 60\n";
+        assert!(parse_engagement(offline).unwrap_err().contains("no network scope"));
+
+        for (extra, needle) in [
+            ("target_urls = [\"https://other.test/\"]", "not in the engagement scope"),
+            ("target_urls = [\"https://app.test:8443/\"]", "port 8443"),
+            ("target_urls = [\"ftp://app.test/\"]", "only http and https"),
+            ("target_urls = [\"https://u:hunter2@app.test/\"]", "credentials"),
+            ("target_urls = [\"https://u:hunter2@app.test:99999/\"]", "invalid port"),
+            ("target_urls = [\"ftp://u:hunter2@app.test/\"]", "only http and https"),
+            ("target_urls = [\"https://app.test:8443/?token=hunter2\"]", "port 8443"),
+            ("max_host_time = \"soon\"", "max_host_time"),
+        ] {
+            let err = parse_engagement(&body("scenario = \"deployed-app\"\n", extra)).unwrap_err();
+            assert!(err.contains(needle), "{extra}: {err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
 
     #[test]
     fn parses_a_full_engagement() {

@@ -647,3 +647,175 @@ fn probe_reports_an_untrusted_certificate() {
     assert_eq!(report["tls"]["certificate"]["subject"], "CN=mock.test");
     assert!(report["http_error"].is_string(), "{report}");
 }
+
+/// A deliberately vulnerable app: `/api/users/2` needs no authorization, while
+/// `/api/admin` does (the negative control).
+fn vulnerable(line: &str, port: u16) -> (u16, String, String) {
+    match line.split_whitespace().nth(1).unwrap_or_default() {
+        "/" => (
+            200,
+            "Server: vuln/0.1\r\n".to_string(),
+            "<title>Vuln</title><script src=\"/app.js\"></script>".to_string(),
+        ),
+        "/app.js" => (200, String::new(), "fetch('/api/users/2')".to_string()),
+        "/api/users/2" => (200, String::new(), "email=bob@example.test".to_string()),
+        "/api/admin" => (401, String::new(), "unauthorized".to_string()),
+        _ => site("GET /missing", port),
+    }
+}
+
+/// Stands in for Podman: runs the script dani would run in the container as a
+/// host process, so replay needs no image. The helpers still enforce the
+/// trusted scope and governor.
+fn fake_podman(temp: &Temp) -> dani::sandbox::Sandbox {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = temp.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = run ] || exit 0\n\
+         for last; do :; done\n\
+         cd '{project}' && export XDG_STATE_HOME='{state}' PATH='{helpers}':\"$PATH\"\n\
+         eval \"exec sh -c ${{last##*exec sh -c }}\"\n",
+        project = temp.project().display(),
+        state = temp.0.join("state").display(),
+        helpers = Path::new(POC).parent().unwrap().display(),
+    );
+    let podman = bin.join("podman");
+    std::fs::write(&podman, script).unwrap();
+    std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = dani::sandbox::Runtime::detect_kind_in(
+        dani::sandbox::RuntimeKind::Podman,
+        bin.as_os_str(),
+    )
+    .unwrap();
+    dani::sandbox::Sandbox::new(runtime, "fixture")
+}
+
+#[test]
+fn deployed_app_scenario_end_to_end() {
+    let (port, log) = serve(vulnerable);
+    let redis = tcp_service(b"", b"+PONG\r\n");
+    let temp = Temp::new();
+    let template = temp.project().join("template.toml");
+    let base = format!("http://127.0.0.1:{port}");
+    std::fs::write(
+        &template,
+        format!(
+            "scenario = \"deployed-app\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\n\
+             ports = [{port}, {redis}]\ntarget_urls = [\"{base}/\"]\nmax_host_time = \"5m\"\n\
+             [approval]\nallow = [\"dani-cyber-poc\"]\n"
+        ),
+    )
+    .unwrap();
+    dani::scope::import_engagement_in(&temp.state_root(), &temp.project(), Some(&template))
+        .unwrap();
+
+    // Discovery, fingerprint, ports and database exposure.
+    let (code, report) = temp.run(DISCOVER, &[&format!("{base}/"), "--rate", "200"]);
+    assert_eq!(code, 0, "{report}");
+    assert!(report["endpoints"].to_string().contains("/api/users/2"), "{report}");
+    let (code, report) = temp.run(HTTP, &[&format!("{base}/")]);
+    assert_eq!(code, 0, "{report}");
+    assert!(report["technologies"].to_string().contains("vuln/0.1"), "{report}");
+    let (code, report) = temp.run(PORTS, &["127.0.0.1", "--ports", &redis.to_string()]);
+    assert_eq!((code, &report["ports"][0]["state"]), (0, &json!("open")), "{report}");
+    let redis_port = redis.to_string();
+    let (code, report) = temp.run(
+        DB,
+        &["127.0.0.1", "--port", &redis_port, "--service", "redis"],
+    );
+    assert_eq!((code, &report["auth_required"]), (0, &json!(false)), "{report}");
+
+    // Coverage, evidence, standalone PoCs and findings.
+    let store = dani::engagement::Store::open(&temp.project()).unwrap();
+    store
+        .mark_coverage(dani::engagement::CoverageMark {
+            target: base.clone(),
+            endpoint: Some("/api/users/2".to_string()),
+            vuln_class: "authz".to_string(),
+            status: Some("tested".to_string()),
+            parameter: None,
+            note: None,
+        })
+        .unwrap();
+    let evidence = store.write_evidence("users.txt", &report.to_string()).unwrap();
+    let pocs = store.dir().join("pocs");
+    std::fs::create_dir_all(&pocs).unwrap();
+    let relative = pocs.strip_prefix(temp.project()).unwrap().display();
+    // Each script exits 0 when the app behaves as it asserts.
+    for (name, path, status, body) in [
+        ("leak", "/api/users/2", 200, "email="),
+        ("admin", "/api/admin", 401, "unauthorized"),
+    ] {
+        std::fs::write(
+            pocs.join(format!("{name}.json")),
+            format!(
+                r#"{{"requests":[{{"url":"{base}{path}",
+                    "expect":{{"status":{status},"body_contains":["{body}"]}}}}]}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            pocs.join(format!("{name}.sh")),
+            // Replay runs from the project folder.
+            format!("dani-cyber-poc {relative}/{name}.json --json\n"),
+        )
+        .unwrap();
+    }
+    // A broken control: it reaches the vulnerable endpoint too.
+    std::fs::write(
+        pocs.join("noisy.sh"),
+        format!("dani-cyber-poc ./{relative}/leak.json --json\n"),
+    )
+    .unwrap();
+    let save = |control: &str| {
+        let draft = dani::engagement::FindingDraft {
+            title: "Unauthenticated user record".to_string(),
+            vuln_class: "authz".to_string(),
+            target: base.clone(),
+            description: "user records need no authentication".to_string(),
+            endpoint: Some("/api/users/2".to_string()),
+            parameter: None,
+            severity: Some("high".to_string()),
+            status: None,
+            evidence: Some(evidence.clone()),
+            poc: Some("pocs/leak.sh".to_string()),
+            details: dani::finding::FindingDetails {
+                expected_result: Some("\"status\": 200".to_string()),
+                control_description: Some("protected endpoint".to_string()),
+                control: Some(format!("pocs/{control}.sh")),
+                control_expected: Some("\"status\": 401".to_string()),
+                ..Default::default()
+            },
+        };
+        store.save_finding(None, draft).unwrap().0.id
+    };
+
+    // Validation: a silent control validates, a control that fires does not.
+    let guard = NetGuard::for_cyber_in(&temp.project(), &temp.state_root()).unwrap();
+    let sandbox = fake_podman(&temp);
+    let validate = |id: &str| {
+        dani::validate::run(
+            &temp.project(),
+            id,
+            &guard,
+            guard.approval(),
+            &sandbox,
+            &temp.state_root(),
+            false,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    };
+    let good = save("admin");
+    let out = validate(&good);
+    assert!(out.contains("passed; status validated"), "{out}");
+    let noisy = save("noisy");
+    let out = validate(&noisy);
+    assert!(out.contains("failed; status"), "{out}");
+
+    // An out-of-scope host is refused before anything is sent.
+    let sent = log.lock().unwrap().len();
+    let (code, report) = temp.run(HTTP, &[&format!("http://localhost:{port}/")]);
+    assert_eq!((code, &report["refused"]), (2, &json!(true)), "{report}");
+    assert_eq!(log.lock().unwrap().len(), sent);
+}

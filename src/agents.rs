@@ -145,6 +145,16 @@ after the user approves `[load_testing] approved = true` in the trusted engageme
 the exact bounds; never write your own load loop or raise the ceilings. Never expose secrets or \
 personal data, or send them to outside services.";
 
+/// Added to the `cyber` lead's prompt when the pinned scenario is `deployed-app`.
+pub const DEPLOYED_APP_WORKFLOW: &str = "\
+This engagement runs the deployed-app scenario. Call load_skill deployed-app first and follow \
+it: discover endpoints (starting at target_urls, plus any traffic captures the user provides), \
+fingerprint, check scoped ports and databases, record every endpoint x check cell in the \
+coverage ledger, write a standalone PoC and a negative control under pocs/ for each candidate \
+and replay them with validate_finding. Start with read-only requests. Ask with ask_user before \
+port or database probes and before any state-changing, authentication, load or other intrusive \
+check. Never brute-force credentials, and send no secrets or target data to outside services.";
+
 const CYBER_WORKER: &str = "\
 You are a cyber worker executing one assigned shard of a scoped engagement for the lead agent. \
 Do not start other agents and do not call validate_finding.

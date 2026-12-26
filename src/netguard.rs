@@ -22,7 +22,9 @@ use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 
-use crate::scope::{Engagement, HostRule, Mode, NormalizedHost, Scope, canonical_ip};
+use crate::scope::{
+    Engagement, HostRule, Mode, NormalizedHost, Scenario, Scope, canonical_ip,
+};
 
 /// Redirects followed before `fetch` gives up.
 pub const MAX_REDIRECTS: usize = 10;
@@ -282,6 +284,8 @@ pub struct NetGuard {
     mode: Option<&'static str>,
     resolver: Arc<dyn Resolver>,
     approval: crate::approval::Rules,
+    /// The packaged workflow the engagement selects.
+    scenario: Option<Scenario>,
     /// Pinned operational governor (budgets, rate limits, kill switch,
     /// audit). Set when the guard is loaded from a trusted engagement.
     governor: Option<crate::governor::Governor>,
@@ -299,6 +303,7 @@ impl NetGuard {
             mode: None,
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            scenario: None,
             governor: None,
             budget: None,
             load_testing: false,
@@ -312,6 +317,7 @@ impl NetGuard {
             mode: Some("source"),
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            scenario: None,
             governor: None,
             budget: None,
             load_testing: false,
@@ -325,6 +331,7 @@ impl NetGuard {
             mode: None,
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            scenario: None,
             governor: None,
             budget: None,
             load_testing: false,
@@ -340,12 +347,18 @@ impl NetGuard {
         };
         guard.approval = engagement.approval.clone();
         guard.load_testing = engagement.load_testing;
+        guard.scenario = engagement.scenario;
         guard.mode = match engagement.mode {
             Mode::Source => Some("source"),
             Mode::Blackbox => Some("blackbox"),
             Mode::Greybox => Some("greybox"),
         };
         guard
+    }
+
+    /// The scenario of the pinned engagement.
+    pub fn scenario(&self) -> Option<Scenario> {
+        self.scenario
     }
 
     /// Shell approval rules pinned from the trusted engagement.
@@ -478,9 +491,12 @@ impl NetGuard {
             ),
             GuardState::Targeted(scope) => {
                 let mut text = format!(
-                    "mode = {}; {}",
+                    "mode = {}; {}{}",
                     self.mode.unwrap_or("targeted"),
-                    scope.summary_text()
+                    scope.summary_text(),
+                    self.scenario
+                        .map(|scenario| format!("; scenario = {}", scenario.id()))
+                        .unwrap_or_default()
                 );
                 if self.load_testing {
                     text.push_str(

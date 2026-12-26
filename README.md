@@ -254,6 +254,8 @@ ends, the main agent is told and lets you know.
 
 To run a white-box source audit, put `scenario = "source-audit"` in the engagement template (it implies `mode = "source"`), import it with `dani cyber import` and use the `cyber-source` agent. Its commands run only in a container with no network and need `[approval] allow` rules. A `cyber-validator` step after it reviews findings that cannot be reproduced by a script.
 
+To test a running app, put `scenario = "deployed-app"` in the engagement template (it implies `mode = "blackbox"`; `greybox` also works), list the hosts, ports and optional `target_urls` in `[scope]`, import it and use the `cyber` agent. The `deployed-app` skill covers endpoint discovery, fingerprinting, port and database exposure checks, per-endpoint coverage, PoC scripts and validation with a negative control. Probes go through the scope gate and rate governor; `max_host_time` limits the time spent on each host.
+
 A `cyber` lead can split an engagement into up to eight parallel `cyber-worker`
 tasks, one per non-overlapping shard (vulnerability class and endpoint group).
 Workers count against the cyber limits above, run each command in their own
@@ -551,6 +553,8 @@ methods = ["GET", "POST"]                  # empty = any method
 max_rate = 5.0                             # requests/sec per host
 max_concurrency = 4                        # requests per host
 max_time = "1h30m"                         # seconds or s/m/h/d duration
+max_host_time = "30m"                      # per host, from its first request
+target_urls = ["https://app.example.com/"] # in-scope starting points
 ```
 
 - `source` mode has no network scope at all: `[scope]` fields are rejected and

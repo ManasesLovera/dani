@@ -50,6 +50,7 @@ const REQUEST_LEASE_MS: u64 = 300_000;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Budgets {
     pub max_time: Option<Duration>,
+    pub max_host_time: Option<Duration>,
     pub max_requests: Option<u64>,
     pub max_tool_calls: Option<u64>,
     pub max_tokens: Option<u64>,
@@ -63,6 +64,7 @@ impl Budgets {
     pub fn from_scope(scope: &Scope) -> Self {
         Self {
             max_time: scope.max_time,
+            max_host_time: scope.max_host_time,
             max_requests: scope.max_requests,
             max_tool_calls: scope.max_tool_calls,
             max_tokens: scope.max_tokens,
@@ -343,6 +345,9 @@ struct HostBucket {
     last_ms: u64,
     #[serde(default)]
     leases: Vec<HostLease>,
+    /// First request to this host, for `max_host_time`.
+    #[serde(default)]
+    first_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,11 +685,31 @@ impl Governor {
         }
         let full_burst =
             self.inner.budgets.effective_burst().map_or(0.0, f64::from);
+        if let Some(max) = self.inner.budgets.max_host_time {
+            let host_state = state
+                .hosts
+                .entry(host.to_string())
+                .or_insert_with(|| HostBucket {
+                    tokens: full_burst,
+                    last_ms: now_ms,
+                    leases: Vec::new(),
+                    ..Default::default()
+                });
+            let first = *host_state.first_ms.get_or_insert(now_ms);
+            if u128::from(now_ms.saturating_sub(first)) >= max.as_millis() {
+                // Only this host is spent; the engagement goes on.
+                let reason = format!(
+                    "budget exhausted: host time budget ({}) reached for host {host}",
+                    format_duration(max)
+                );
+                return Err(RequestDeny { reason, source: "governor" });
+            }
+        }
         if let Some(max) = self.inner.budgets.max_concurrency {
             let host_state = state
                 .hosts
                 .entry(host.to_string())
-                .or_insert_with(|| HostBucket { tokens: full_burst, last_ms: now_ms, leases: Vec::new() });
+                .or_insert_with(|| HostBucket { tokens: full_burst, last_ms: now_ms, leases: Vec::new(), ..Default::default() });
             host_state.leases.retain(|lease| lease.expires_ms > now_ms);
             if host_state.leases.len() as u32 >= max {
                 let reason = format!(
@@ -698,7 +723,7 @@ impl Governor {
             let host_state = state
                 .hosts
                 .entry(host.to_string())
-                .or_insert_with(|| HostBucket { tokens: burst, last_ms: now_ms, leases: Vec::new() });
+                .or_insert_with(|| HostBucket { tokens: burst, last_ms: now_ms, leases: Vec::new(), ..Default::default() });
             let mut bucket = TokenBucket::from_persisted(
                 rate,
                 burst,
@@ -727,7 +752,7 @@ impl Governor {
             let host_state = state
                 .hosts
                 .entry(host.to_string())
-                .or_insert_with(|| HostBucket { tokens: full_burst, last_ms: now_ms, leases: Vec::new() });
+                .or_insert_with(|| HostBucket { tokens: full_burst, last_ms: now_ms, leases: Vec::new(), ..Default::default() });
             host_state.leases.push(HostLease {
                 id,
                 expires_ms: now_ms.saturating_add(REQUEST_LEASE_MS),
@@ -1463,6 +1488,27 @@ mod tests {
     }
 
     #[test]
+    fn host_time_budget_spends_one_host_only() {
+        let (_cwd, _state, governor) =
+            fixture("host-time", &target_body("max_host_time = \"1m\""));
+        drop(governor.admit_request("app.test", "GET", "http://app.test/").unwrap());
+        governor
+            .with_state(|state, now| {
+                state.hosts.get_mut("app.test").unwrap().first_ms = Some(now - 61_000);
+                Ok(())
+            })
+            .unwrap();
+        let err = governor
+            .admit_request("app.test", "GET", "http://app.test/")
+            .unwrap_err();
+        assert!(err.contains("host time budget (1m) reached"), "{err}");
+        assert!(!is_scope_reason(&err), "{err}");
+        assert!(governor.admit_request("other.test", "GET", "http://other.test/").is_ok());
+        assert!(governor.status().stop_reason.is_none());
+        assert_eq!(governor.status().requests, 2);
+    }
+
+    #[test]
     fn token_budget_records_usage_and_stops() {
         let (_cwd, _state, governor) = fixture("tokens", &target_body("max_tokens = 10"));
         governor.record_tokens(4).unwrap();
@@ -1782,6 +1828,7 @@ mod tests {
                         tokens: 10.0,
                         last_ms: now,
                         leases: vec![HostLease { id: 999, expires_ms: now.saturating_sub(1) }],
+                        first_ms: None,
                     },
                 );
                 Ok(())

@@ -1769,6 +1769,15 @@ impl Conversation {
         self.agent.as_ref().is_some_and(|agent| agent.is_cyber_profile())
     }
 
+    /// Whether this chat leads a `deployed-app` engagement.
+    fn deployed_app_lead(&self) -> bool {
+        self.agent.as_ref().is_some_and(|agent| agent.profile.as_deref() == Some("cyber"))
+            && matches!(
+                &self.cyber_guard,
+                Some(Ok(guard)) if guard.scenario() == Some(crate::scope::Scenario::DeployedApp)
+            )
+    }
+
     fn is_source_profile(&self) -> bool {
         self.agent
             .as_ref()
@@ -2657,6 +2666,11 @@ impl Conversation {
                 } else {
                     String::new()
                 };
+                let scenario = if self.deployed_app_lead() {
+                    format!("{}\n", crate::agents::DEPLOYED_APP_WORKFLOW)
+                } else {
+                    String::new()
+                };
                 let skills = if self.is_cyber_profile() {
                     format!("{}\n", crate::skills::prompt_block(&self.cwd))
                 } else {
@@ -2687,7 +2701,7 @@ impl Conversation {
                 format!(
                     "The main agent gave you a task and reads your last message as your report, \
                      so end with what it needs to know. {questions} Stay in the working \
-                     directory, apart from temporary files.\n{}\n{scope}{skills}{engagement}{tools}{budget}{untrusted}{tags}",
+                     directory, apart from temporary files.\n{}\n{scope}{scenario}{skills}{engagement}{tools}{budget}{untrusted}{tags}",
                     agent.prompt
                 )
             }
@@ -5677,6 +5691,23 @@ exit 0
             assert!(prompt.contains(needle), "scope summary lacks {needle:?}: {prompt}");
         }
         assert_eq!(prompt, chat.system_prompt(), "scope summary is deterministic");
+
+        // The deployed-app scenario adds its workflow to the lead's prompt only.
+        assert!(!prompt.contains("load_skill deployed-app"), "{prompt}");
+        let app_root = crate::sandbox::test_support::temp_dir("conv-scope-summary-app");
+        let app_project = app_root.join("project");
+        std::fs::create_dir_all(&app_project).unwrap();
+        import_root_scope(
+            &app_project,
+            "scenario = \"deployed-app\"\n[scope]\nallowed_hosts = [\"app.test\"]\n",
+        );
+        for (agent, expected) in [("cyber", true), ("cyber-worker", false)] {
+            let mut chat = cyber_chat(&app_project, None, agent);
+            let _ = chat.cyber_guard().unwrap();
+            let prompt = chat.system_prompt();
+            assert!(prompt.contains("scenario = deployed-app"), "{prompt}");
+            assert_eq!(prompt.contains("load_skill deployed-app"), expected, "{agent}");
+        }
 
         // Source mode says so and has no network scope.
         let source_root = crate::sandbox::test_support::temp_dir("conv-scope-summary-source");
