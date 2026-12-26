@@ -1,0 +1,8 @@
+# Build context of assets/cyber/Containerfile: only what the helpers need, so
+# engagement data, evidence and local files never reach the image builder.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!assets
+!cyber

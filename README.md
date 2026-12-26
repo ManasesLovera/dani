@@ -390,7 +390,7 @@ auto_clean_worktree = false # remove the worktree once the PR is merged
 
 [sandbox] # cyber commands run in a container
 runtime = "auto" # auto (Podman, then Docker), podman, docker or host
-image = "localhost/dani-cyber:latest" # build from assets/cyber/Containerfile
+image = "localhost/dani-cyber:latest" # see Cyber helpers for the build command
 ```
 
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
@@ -533,6 +533,29 @@ max_time = "1h30m"                         # seconds or s/m/h/d duration
 
 CLI flags override the config for that run. The picker writes the new selection
 back to the config.
+
+## Cyber helpers
+
+The `cyber/` crate builds small helpers that ship in the sandbox image. Build the image from the dani source folder:
+
+```bash
+podman build -t localhost/dani-cyber:latest -f assets/cyber/Containerfile .
+```
+
+| Binary | Does |
+| --- | --- |
+| `dani-cyber-http <url>` | Headers, TLS certificate and technology hints |
+| `dani-cyber-discover <url>` | Same-origin crawl, robots, sitemap, OpenAPI, scripts and source maps |
+| `dani-cyber-ports <host> --ports 22,80` | TCP reachability and passive banners |
+| `dani-cyber-db <host> --port 6379` | Unauthenticated posture of Redis, PostgreSQL, MySQL, MongoDB or Memcached |
+| `dani-cyber-load <url> --confirm-load` | Bounded load and rate-limit check (at most 50 requests per second, 10 parallel, 60 seconds) |
+| `dani-cyber-poc <file.json>` | Run or replay request-based PoCs and capture evidence |
+| `dani-cyber-cvss <vector>` | CVSS 3.0, 3.1 and 4.0 scores |
+| `dani-cyber-report --format sarif` | Export the findings ledger to Markdown or SARIF 2.1.0 |
+
+Every helper takes `--json`. Exit codes are 0 for success, 1 for a failed check or operation and 2 for a refusal. On the host, network helpers need a trusted blackbox or greybox engagement and obey its scope, budgets and kill switch. In the sandbox they only use the egress gate.
+
+A PoC file lists requests with expectations, for example `{"requests":[{"url":"http://127.0.0.1:8080/admin","expect":{"status":200}}]}`.
 
 ## Layout
 

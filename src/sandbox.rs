@@ -589,8 +589,8 @@ impl Sandbox {
         format!(
             "Container image {} is not available locally for {runtime}. dani never pulls or \
              builds images on its own.\n\
-             Build the image once from the recipe:\n  \
-             {runtime} build -t {image} -f {CONTAINERFILE_BUILD_HINT} assets/cyber\n\
+             Build the image once from the recipe, in the dani source folder:\n  \
+             {runtime} build -t {image} -f {CONTAINERFILE_BUILD_HINT} .\n\
              Then retry. To use an image you already have, set `[sandbox] image = \"...\"` in \
              config.toml.",
             self.image,
@@ -676,6 +676,18 @@ impl Sandbox {
                 argv.push(format!("{key}={proxy}"));
             }
             let _ = gate_dir;
+            // Tells the dani-cyber helpers to use the proxy, never a direct
+            // socket.
+            argv.push("--env".to_string());
+            argv.push("DANI_CYBER_EGRESS=1".to_string());
+        }
+        // The ledger of this project inside the `/engagement` mount.
+        if mounts.iter().any(|mount| mount.target == ENGAGEMENT_TARGET)
+            && let Some(workspace) = mounts.iter().find(|mount| mount.target == WORKSPACE_TARGET)
+        {
+            let id = crate::scope::project_engagement_id(&workspace.source);
+            argv.push("--env".to_string());
+            argv.push(format!("DANI_ENGAGEMENT_DIR={ENGAGEMENT_TARGET}/{id}"));
         }
         let mut targets: Vec<&str> = Vec::new();
         for mount in mounts {
@@ -1173,6 +1185,19 @@ mod tests {
                 "argv lacks {key}: {argv:?}"
             );
         }
+        assert!(argv.contains(&"DANI_CYBER_EGRESS=1".to_string()), "{argv:?}");
+        // Without an /engagement mount there is no ledger to point at.
+        assert!(!argv.iter().any(|arg| arg.starts_with("DANI_ENGAGEMENT_DIR=")));
+        let engagement = vec![
+            Mount::workspace(&workspace, false).unwrap(),
+            Mount::engagement(&workspace, false).unwrap(),
+        ];
+        let with_ledger = sandbox
+            .argv("id", &engagement, NetPolicy::None, &Limits::default(), "n")
+            .unwrap();
+        let id = crate::scope::project_engagement_id(&workspace);
+        assert!(with_ledger.contains(&format!("DANI_ENGAGEMENT_DIR=/engagement/{id}")));
+        assert!(!with_ledger.contains(&"DANI_CYBER_EGRESS=1".to_string()));
         let image = argv.iter().position(|arg| arg == DEFAULT_IMAGE).expect("image");
         let tail = &argv[image + 1..];
         assert_eq!(&tail[..2], ["sh", "-c"]);

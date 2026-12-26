@@ -28,6 +28,47 @@ use crate::scope::{Engagement, NormalizedHost, Scope, canonical_ip};
 pub const MAX_REDIRECTS: usize = 10;
 /// File name of the Unix socket inside a sandbox gate directory.
 pub const GATE_SOCKET_FILE: &str = "proxy.sock";
+/// File name of the [`GateLimits`] next to the socket.
+const GATE_LIMITS_FILE: &str = "limits.json";
+/// Where a sandboxed helper reads the [`GateLimits`].
+pub const GATE_LIMITS_PATH: &str = "/run/dani-egress/limits.json";
+
+/// The scope restrictions a sandboxed helper checks before asking the gate,
+/// so discovering an out-of-scope URL does not count as a violation. This is
+/// a read-only hint: the gate on the host stays authoritative.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GateLimits {
+    pub ports: Vec<(u16, u16)>,
+    pub paths: Vec<String>,
+    pub methods: Vec<String>,
+    pub max_rate: Option<f64>,
+    pub max_concurrency: Option<u32>,
+}
+
+impl GateLimits {
+    pub fn from_scope(scope: &Scope) -> Self {
+        Self {
+            ports: scope.ports.clone(),
+            paths: scope.paths.clone(),
+            methods: scope.methods.clone(),
+            max_rate: scope.max_rate,
+            max_concurrency: scope.max_concurrency,
+        }
+    }
+
+    /// A scope carrying only these restrictions (no targets).
+    pub fn to_scope(&self) -> Scope {
+        Scope {
+            ports: self.ports.clone(),
+            paths: self.paths.clone(),
+            methods: self.methods.clone(),
+            max_rate: self.max_rate,
+            max_concurrency: self.max_concurrency,
+            ..Scope::default()
+        }
+    }
+}
+
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BODY: u64 = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -567,6 +608,15 @@ impl NetGuard {
                         }
                     };
                     gate.dir = Some(dir);
+                    if let Some(scope) = self.scope() {
+                        let path = socket.with_file_name(GATE_LIMITS_FILE);
+                        serde_json::to_vec(&GateLimits::from_scope(scope))
+                            .map_err(io::Error::from)
+                            .and_then(|data| fs::write(&path, data))
+                            .map_err(|err| {
+                                format!("cannot write {}: {err}", path.display())
+                            })?;
+                    }
                     return Ok(gate);
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -2371,6 +2421,23 @@ ports = [{port}]
         assert!(dir.join(GATE_SOCKET_FILE).exists());
         drop(gate);
         assert!(!dir.exists(), "the sandbox gate must remove its directory on drop");
+    }
+
+    #[test]
+    fn sandbox_gate_publishes_the_scope_restrictions_for_helpers() {
+        let engagement = parse_engagement(
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\n\
+             ports = [8080]\npaths = [\"/api/*\"]\nmax_rate = 2\n",
+        )
+        .unwrap();
+        let gate = NetGuard::from_engagement(&engagement)
+            .start_sandbox_gate()
+            .unwrap();
+        let text = fs::read_to_string(gate.gate_dir().unwrap().join(GATE_LIMITS_FILE)).unwrap();
+        let limits: GateLimits = serde_json::from_str(&text).unwrap();
+        assert_eq!(limits, GateLimits::from_scope(&engagement.scope));
+        assert_eq!(limits.to_scope().max_rate, Some(2.0));
+        assert!(limits.to_scope().check_path("/admin").is_err());
     }
 
     #[test]
