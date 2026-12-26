@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use dani::engagement::{CoverageEntry, Finding, engagement_dir};
+use dani::finding::FindingStatus;
 use dani::rules::redact;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -52,11 +53,14 @@ fn read_jsonl<T: DeserializeOwned>(path: PathBuf) -> Result<Vec<T>, String> {
 }
 
 fn confirmed(finding: &Finding) -> bool {
-    matches!(finding.status.as_str(), "confirmed" | "validated")
+    matches!(
+        finding.status,
+        FindingStatus::Confirmed | FindingStatus::Validated
+    )
 }
 
 fn false_positive(finding: &Finding) -> bool {
-    finding.status == "false-positive"
+    finding.status == FindingStatus::FalsePositive
 }
 
 /// Fences ledger text so it cannot inject Markdown structure.
@@ -105,23 +109,44 @@ fn markdown(findings: &[Finding], coverage: &[CoverageEntry]) -> String {
                 inline(&finding.id),
                 inline(&finding.title)
             ));
+            let score = finding
+                .cvss_score
+                .map(|score| score.to_string())
+                .unwrap_or_default();
             for (label, value) in [
-                ("Status", &finding.status),
+                ("Status", finding.status.as_str()),
                 ("Severity", &finding.severity),
+                ("CVSS", &finding.cvss_vector),
+                ("CVSS score", &score),
+                ("Confidence", &finding.confidence),
                 ("Class", &finding.vuln_class),
                 ("Target", &finding.target),
                 ("Endpoint", &finding.endpoint),
                 ("Parameter", &finding.parameter),
                 ("PoC", &finding.poc),
+                ("Negative control", &finding.negative_control.script),
             ] {
                 out.push_str(&format!("- {label}: {}\n", or_dash(value)));
             }
             out.push_str(&format!("\n{}\n\n", fenced(&finding.description)));
-            if !finding.evidence.is_empty() {
-                out.push_str(&format!(
-                    "Evidence:\n\n{}\n\n",
-                    fenced(&redact(&finding.evidence))
-                ));
+            // Steps and outputs can quote captured secrets.
+            for (label, text) in [
+                ("Impact", finding.impact.clone()),
+                ("Assumptions", finding.assumptions.clone()),
+                ("Counterevidence", finding.counterevidence.clone()),
+                ("Evidence", redact(&finding.evidence.join("\n"))),
+                ("Reproduction steps", redact(&finding.reproduction_steps)),
+                ("Expected result", redact(&finding.expected_result)),
+                (
+                    "Negative control description",
+                    redact(&finding.negative_control.description),
+                ),
+                ("Fix", finding.fix.clone()),
+                ("References", finding.references.join("\n")),
+            ] {
+                if !text.is_empty() {
+                    out.push_str(&format!("{label}:\n\n{}\n\n", fenced(&text)));
+                }
             }
         }
         if !any {
@@ -195,7 +220,15 @@ fn sarif(findings: &[Finding]) -> Value {
                     "severity": finding.severity,
                     "confirmed": confirmed(finding),
                     "parameter": finding.parameter,
-                    "evidence": printable(&redact(&finding.evidence)),
+                    "evidence": finding
+                        .evidence
+                        .iter()
+                        .map(|item| printable(&redact(item)))
+                        .collect::<Vec<_>>(),
+                    "cvssVector": finding.cvss_vector,
+                    "cvssScore": finding.cvss_score,
+                    "confidence": finding.confidence,
+                    "fix": printable(&finding.fix),
                     "poc": printable(&finding.poc),
                 },
             });
@@ -228,7 +261,11 @@ fn export(args: &Args) -> Result<Outcome, String> {
     if !dir.is_dir() {
         return Err(format!("no engagement folder at {}", dir.display()));
     }
-    let findings: Vec<Finding> = read_jsonl(dir.join("findings.jsonl"))?;
+    let mut findings: Vec<Finding> = read_jsonl(dir.join("findings.jsonl"))?;
+    // As the ledger does on load: a proof whose inputs changed is not one.
+    findings
+        .iter_mut()
+        .for_each(|finding| finding.verify_proof(&dir));
     let coverage: Vec<CoverageEntry> = read_jsonl(dir.join("coverage.jsonl"))?;
     let document = match args.format {
         Format::Markdown => markdown(&findings, &coverage),
@@ -266,16 +303,16 @@ mod tests {
             id: "F-001".to_string(),
             title: "SQLi | <script>".to_string(),
             vuln_class: "sql-injection".to_string(),
-            status: status.to_string(),
+            status: FindingStatus::parse(status).unwrap(),
             severity: severity.to_string(),
             target: "http://h/".to_string(),
             endpoint: "/login".to_string(),
             parameter: "user".to_string(),
             description: "```\n# not a heading".to_string(),
-            evidence: "password=hunter2hunter2\n\u{1b}]0;owned\u{7}".to_string(),
+            evidence: vec!["password=hunter2hunter2\n\u{1b}]0;owned\u{7}".to_string()],
             poc: String::new(),
-            created_at: String::new(),
-            updated_at: String::new(),
+            fix: "use bound parameters".to_string(),
+            ..Finding::default()
         }
     }
 
@@ -291,6 +328,7 @@ mod tests {
         assert!(!text.contains("hunter2"), "{text}");
         assert!(!text.contains(['\u{1b}', '\u{7}']), "{text:?}");
         assert!(text.contains("nothing can be assumed"), "{text}");
+        assert!(text.contains("use bound parameters"), "{text}");
     }
 
     #[test]

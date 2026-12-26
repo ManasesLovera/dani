@@ -28,3 +28,4 @@ unicode-width = "0.2"
 libc = "0.2"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 getrandom = "0.4"
+sha2 = "0.10"

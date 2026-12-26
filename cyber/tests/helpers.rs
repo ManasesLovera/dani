@@ -415,6 +415,7 @@ fn report_exports_the_ledger() {
                 status: None,
                 evidence: None,
                 poc: None,
+                details: Default::default(),
             },
         )
         .unwrap();
@@ -431,6 +432,21 @@ fn report_exports_the_ledger() {
     assert!(
         text.starts_with("# Security assessment report\n\n## Confirmed findings\n"),
         "{text}"
+    );
+
+    // A hand-edited `validated` without a proof is exported as confirmed.
+    let ledger = store.dir().join("findings.jsonl");
+    let text = std::fs::read_to_string(&ledger).unwrap();
+    assert!(text.contains(r#""status":"suspected""#), "{text}");
+    std::fs::write(&ledger, text.replace("suspected", "validated")).unwrap();
+    let (code, report) = temp.run(REPORT, &[]);
+    assert_eq!(code, 0, "{report}");
+    assert!(
+        report["document"]
+            .as_str()
+            .unwrap()
+            .contains("- Status: confirmed"),
+        "{report}"
     );
 
     // Inside the sandbox the folder comes from the environment.

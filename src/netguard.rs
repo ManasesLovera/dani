@@ -22,7 +22,7 @@ use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 
-use crate::scope::{Engagement, HostRule, NormalizedHost, Scope, canonical_ip};
+use crate::scope::{Engagement, HostRule, Mode, NormalizedHost, Scope, canonical_ip};
 
 /// Redirects followed before `fetch` gives up.
 pub const MAX_REDIRECTS: usize = 10;
@@ -230,6 +230,8 @@ enum GuardState {
 #[derive(Clone)]
 pub struct NetGuard {
     state: GuardState,
+    /// Engagement mode label when loaded from a trusted engagement file.
+    mode: Option<&'static str>,
     resolver: Arc<dyn Resolver>,
     approval: crate::approval::Rules,
     /// Pinned operational governor (budgets, rate limits, kill switch,
@@ -242,6 +244,7 @@ impl NetGuard {
     pub fn closed() -> NetGuard {
         NetGuard {
             state: GuardState::Closed,
+            mode: None,
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
             governor: None,
@@ -252,6 +255,7 @@ impl NetGuard {
     pub fn source() -> NetGuard {
         NetGuard {
             state: GuardState::Source,
+            mode: Some("source"),
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
             governor: None,
@@ -262,6 +266,7 @@ impl NetGuard {
     pub fn targeted(scope: Scope) -> NetGuard {
         NetGuard {
             state: GuardState::Targeted(Arc::new(scope)),
+            mode: None,
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
             governor: None,
@@ -276,6 +281,11 @@ impl NetGuard {
             NetGuard::targeted(engagement.scope.clone())
         };
         guard.approval = engagement.approval.clone();
+        guard.mode = match engagement.mode {
+            Mode::Source => Some("source"),
+            Mode::Blackbox => Some("blackbox"),
+            Mode::Greybox => Some("greybox"),
+        };
         guard
     }
 
@@ -369,6 +379,27 @@ impl NetGuard {
         match &self.state {
             GuardState::Targeted(scope) => Some(scope),
             GuardState::Closed | GuardState::Source => None,
+        }
+    }
+
+    /// A short deterministic description of the pinned scope for the system
+    /// prompt: the mode and the allowed/excluded targets and budgets, or a
+    /// closed notice when no trusted engagement is loaded.
+    pub fn scope_summary(&self) -> String {
+        match &self.state {
+            GuardState::Closed => "no trusted engagement loaded (closed; network access and \
+                 remote targets are blocked until `dani cyber import` installs one for this \
+                 project path)"
+                .to_string(),
+            GuardState::Source => format!(
+                "mode = {} (white-box source audit; no network access)",
+                self.mode.unwrap_or("source")
+            ),
+            GuardState::Targeted(scope) => format!(
+                "mode = {}; {}",
+                self.mode.unwrap_or("targeted"),
+                scope.summary_text()
+            ),
         }
     }
 

@@ -247,7 +247,9 @@ ends, the main agent is told and lets you know.
 | `planner` | plans how to implement a task by researching the repo, docs and alternatives | no `write_file` or `edit_file` | no |
 | `coder` | writes code | all | yes |
 | `reviewer` | reviews the previous step | no `write_file` or `edit_file` | uses the coder's |
-| `cyber` | audits the security of the app, its dependencies, network and system | all | uses the coder's, if any |
+| `cyber` | audits the security of the app, its dependencies, network and system | cyber tools | uses the coder's, if any |
+| `cyber-worker` | tests one assigned shard of a cyber engagement and records evidence | cyber tools without `validate_finding` | uses the coder's, if any |
+| `cyber-validator` | replays findings' PoCs and negative controls to validate them | no `bash`, `write_file` or `edit_file`; includes `validate_finding` | uses the coder's, if any |
 
 Any agent can run on any model of any provider, whichever the main chat uses.
 Name it when you ask, as in "have DeepSeek on OpenCode write it and Opus review
@@ -265,9 +267,10 @@ own start on the one the main chat uses.
   approves and worktree cleanup once the PR is merged; merged PRs are checked
   when the task ends and periodically while dani is open.
   Outside a git repository, agents work directly in the folder.
-- Agents follow the permission mode of the main chat. Their approvals show up in
-  the usual prompt, with the agent's name, once you stop typing. Leaving out the
-  two file tools does not stop `planner` or `reviewer` from changing files through `bash`.
+- Agents follow the permission mode of the main chat unless their definition
+  sets `permission:`. Their approvals show up in the usual prompt, with the
+  agent's name, once you stop typing. Leaving out the two file tools does not
+  stop `planner` or `reviewer` from changing files through `bash`.
 - Agents can ask you questions the same way. The task shows "needs answer" and
   goes on once you reply; if you decline, the agent carries on without it. A
   waiting agent still counts as working.
@@ -336,6 +339,16 @@ Look for concurrency bugs first.
 
 `provider` and `model` only set the default, which a request can override.
 `worktree: true` gives it a branch, and `review: true` lets it send tasks back.
+`profile: cyber` (or `cyber-*`) turns on the cyber profile: sandboxed `bash`, the
+scope gate, approval rules and cyber tools; a new cyber agent without `tools:`
+gets the cyber toolset matching its profile. `sandbox:` overrides `[sandbox]
+runtime` for that agent (`auto`, `podman`, `docker` or `host`), and
+`permission:` sets its permission mode (`auto`, `manual`, `acceptEdits` or
+`plan`), mapped to each provider and taking precedence over the main chat's
+mode; `acceptEdits` maps to `ask` on OpenCode Go and Antigravity. Omitted
+settings inherit from the agent being replaced. Project-local `.dani/agents/`
+files are repository content: they may only set `permission: plan` and cannot
+set `sandbox: host` (use a user agent or config for those).
 
 ## Provider modes
 
