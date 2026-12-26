@@ -335,6 +335,20 @@ pub fn ensure_supervisor(cwd: &Path, dir: &Path) -> io::Result<()> {
     ))
 }
 
+/// Whether the runner of `state_dir` still runs a dani binary that has since
+/// been replaced, so it lacks whatever the new one fixes. Linux only: it reads
+/// `/proc`, and answers no where that is missing.
+pub fn runs_replaced_binary(state_dir: &Path) -> bool {
+    let Ok(pid) = fs::read_to_string(state_dir.join(PID_FILE)) else {
+        return false;
+    };
+    let Ok(pid) = pid.trim().parse::<u32>() else {
+        return false;
+    };
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .is_ok_and(|exe| exe.to_string_lossy().ends_with(" (deleted)"))
+}
+
 /// Runs the detached runner for a state directory, named after its session. The current directory is
 /// the project folder.
 pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
@@ -689,7 +703,7 @@ fn serve_connection(stream: UnixStream, requests: &Sender<(RequestEnvelope, Send
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::catalog::ProviderId;
     use crate::tools::TaskSpec;
@@ -700,6 +714,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A process registered as the runner of `dir`, and the binary it runs.
+    pub(crate) fn fake_runner(dir: &Path) -> (std::process::Child, PathBuf) {
+        // `cp` writes the copy, so no other test's fork can hold it open.
+        let exe = dir.join("sleep");
+        assert!(Command::new("cp").arg("/bin/sleep").arg(&exe).status().unwrap().success());
+        let child = Command::new(&exe).arg("30").spawn().unwrap();
+        fs::write(dir.join(PID_FILE), child.id().to_string()).unwrap();
+        (child, exe)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runner_whose_binary_was_replaced_is_reported() {
+        let dir = temp_dir("replaced");
+        assert!(!runs_replaced_binary(&dir));
+        let (mut child, exe) = fake_runner(&dir);
+        assert!(!runs_replaced_binary(&dir));
+        // An update unlinks the old binary and writes a new one.
+        fs::remove_file(&exe).unwrap();
+        assert!(runs_replaced_binary(&dir));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn main_chat(dir: &Path) -> Conversation {

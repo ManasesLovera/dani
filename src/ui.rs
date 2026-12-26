@@ -874,7 +874,9 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             description,
             evidence,
             poc,
+            details,
         } => {
+            hash_str(hash, &format!("{details:?}"));
             hash_opt_str(hash, id.as_deref());
             hash_str(hash, title);
             hash_str(hash, vuln_class);
@@ -912,6 +914,7 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
         }
         ToolCall::EngagementNote { note } => hash_preview(hash, note),
         ToolCall::BudgetStatus => {}
+        ToolCall::ValidateFinding { id } => hash_str(hash, id),
     }
 }
 

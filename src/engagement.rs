@@ -51,6 +51,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::finding::{FindingDetails, split_list};
+
 /// Most characters the prompt summary may take (bytes, including ellipsis).
 pub const SUMMARY_MAX_CHARS: usize = 1200;
 
@@ -90,7 +92,7 @@ pub fn is_marker_placeholder(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|text| text == MARKER_TEXT)
 }
 
-fn now_text() -> String {
+pub(crate) fn now_text() -> String {
     jiff::ZonedDateTime::now()
         .strftime("%Y-%m-%dT%H:%M:%S%:z")
         .to_string()
@@ -104,37 +106,12 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// One finding stored as a JSON line in `findings.jsonl`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Finding {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub vuln_class: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub severity: String,
-    #[serde(default)]
-    pub target: String,
-    #[serde(default)]
-    pub endpoint: String,
-    #[serde(default)]
-    pub parameter: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub evidence: String,
-    #[serde(default)]
-    pub poc: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
+pub use crate::finding::{Finding, FindingStatus, ValidationRecord, ValidationVerdict};
 
 /// Fields supplied by `finding_save`. Core fields are always given; optional
 /// fields replace the stored value when present and keep it on update when
 /// omitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FindingDraft {
     pub title: String,
     pub vuln_class: String,
@@ -144,8 +121,10 @@ pub struct FindingDraft {
     pub severity: Option<String>,
     pub status: Option<String>,
     pub description: String,
+    /// One `evidence/` path per line.
     pub evidence: Option<String>,
     pub poc: Option<String>,
+    pub details: FindingDetails,
 }
 
 /// Normalized coverage key: identifies one tested cell of the ledger.
@@ -232,7 +211,7 @@ pub struct FindingFilter {
 impl FindingFilter {
     pub fn matches(&self, finding: &Finding) -> bool {
         if let Some(status) = &self.status
-            && normalize_status_text(status) != normalize_status_text(&finding.status)
+            && normalize_status_text(status) != finding.status.as_str()
         {
             return false;
         }
@@ -495,6 +474,7 @@ impl Store {
             description,
             evidence,
             poc,
+            details,
         } = draft;
 
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -535,7 +515,17 @@ impl Store {
             Some(raw) if !raw.trim().is_empty() => normalize_token(raw, "finding severity")?,
             _ => String::new(),
         };
-        let evidence_value = crate::secrets::redact(evidence.as_deref().map(str::trim).unwrap_or(""));
+        let evidence_value: Vec<String> = evidence
+            .as_deref()
+            .map(split_list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| crate::secrets::redact(&item))
+            .collect();
+        let status = status.as_deref().map(FindingStatus::parse).transpose()?;
+        if status == Some(FindingStatus::Validated) {
+            return Err("only validate_finding can set the validated status".to_string());
+        }
         let poc_value = crate::secrets::redact(poc.as_deref().map(str::trim).unwrap_or(""));
 
         let _lock = lock_exclusive(&self.dir)?;
@@ -554,6 +544,7 @@ impl Store {
                         )
                     })?;
                 let finding = &mut findings[index];
+                let before = finding.replay_key();
                 finding.title = title;
                 finding.vuln_class = vuln_class;
                 finding.target = target;
@@ -567,14 +558,22 @@ impl Store {
                 if severity.is_some() {
                     finding.severity = severity_value;
                 }
-                if let Some(raw) = status.as_deref() {
-                    finding.status = normalize_token(raw, "finding status")?;
-                }
                 if evidence.is_some() {
                     finding.evidence = evidence_value;
                 }
                 if poc.is_some() {
                     finding.poc = poc_value;
+                }
+                details.apply(finding)?;
+                if finding.replay_key() != before {
+                    finding.validation = None;
+                    finding.enforce_status();
+                }
+                if let Some(status) = status {
+                    if finding.status == FindingStatus::Validated {
+                        finding.validation = None;
+                    }
+                    finding.status = status;
                 }
                 finding.updated_at = now;
                 let saved = finding.clone();
@@ -582,16 +581,12 @@ impl Store {
                 Ok((saved, false))
             }
             None => {
-                let status = match status.as_deref() {
-                    Some(raw) => normalize_token(raw, "finding status")?,
-                    None => "suspected".to_string(),
-                };
                 let next = next_finding_number(&findings);
-                let finding = Finding {
+                let mut finding = Finding {
                     id: format!("F-{next:03}"),
                     title,
                     vuln_class,
-                    status,
+                    status: status.unwrap_or_default(),
                     severity: severity_value,
                     target,
                     endpoint: endpoint_value,
@@ -601,12 +596,56 @@ impl Store {
                     poc: poc_value,
                     created_at: now.clone(),
                     updated_at: now,
+                    ..Finding::default()
                 };
+                details.apply(&mut finding)?;
                 findings.push(finding.clone());
                 self.write_findings(&findings)?;
                 Ok((finding, true))
             }
         }
+    }
+
+    /// The finding with `id`.
+    pub fn finding(&self, id: &str) -> Result<Finding, String> {
+        let wanted = id.trim().to_ascii_uppercase();
+        self.load_findings()?
+            .into_iter()
+            .find(|finding| finding.id == wanted)
+            .ok_or_else(|| format!("unknown finding id {wanted:?}"))
+    }
+
+    /// Stores a replay's outcome on the finding it ran, refusing when its
+    /// replay-bound fields, status, scripts or evidence changed meanwhile. Only a passed record
+    /// sets `validated`; a failed one demotes a validated finding.
+    pub fn record_validation(
+        &self,
+        replayed: &Finding,
+        record: ValidationRecord,
+    ) -> Result<FindingStatus, String> {
+        let _lock = lock_exclusive(&self.dir)?;
+        let mut findings = self.read_findings()?;
+        let finding = findings
+            .iter_mut()
+            .find(|finding| finding.id == replayed.id)
+            .filter(|finding| {
+                finding.replay_key() == replayed.replay_key() && finding.status == replayed.status
+            })
+            .ok_or_else(|| format!("{} changed during validation; run it again", replayed.id))?;
+        let passed = record.verdict == ValidationVerdict::Passed;
+        finding.validation = Some(record);
+        // The files may have changed since they were read and run.
+        if !finding.proof_is_current(&self.dir) {
+            return Err(format!("{} changed during validation; run it again", replayed.id));
+        }
+        if passed {
+            finding.status = FindingStatus::Validated;
+        }
+        finding.enforce_status();
+        finding.updated_at = now_text();
+        let status = finding.status;
+        self.write_findings(&findings)?;
+        Ok(status)
     }
 
     /// All valid coverage entries in file order. Malformed lines are skipped.
@@ -810,13 +849,15 @@ impl Store {
         ));
         text.push_str(
             "\nTools: finding_save, finding_list, coverage_mark, coverage_list, engagement_note, \
-             budget_status.",
+             budget_status, validate_finding.",
         );
         Ok(clip(&text, SUMMARY_MAX_CHARS))
     }
 
     fn read_findings(&self) -> Result<Vec<Finding>, String> {
-        read_jsonl(&self.dir.join(FINDINGS_FILE))
+        let mut findings: Vec<Finding> = read_jsonl(&self.dir.join(FINDINGS_FILE))?;
+        findings.iter_mut().for_each(|finding| finding.verify_proof(&self.dir));
+        Ok(findings)
     }
 
     fn write_findings(&self, findings: &[Finding]) -> Result<(), String> {
@@ -1037,6 +1078,7 @@ mod tests {
             description: "Error-based injection in the login query.".to_string(),
             evidence: Some("evidence/F-001/request.txt".to_string()),
             poc: None,
+            details: Default::default(),
         }
     }
 
@@ -1100,8 +1142,8 @@ mod tests {
         assert_eq!(first.endpoint, "/login");
         assert_eq!(first.parameter, "q");
         assert_eq!(first.severity, "high");
-        assert_eq!(first.status, "suspected");
-        assert_eq!(first.evidence, "evidence/F-001/request.txt");
+        assert_eq!(first.status.as_str(), "suspected");
+        assert_eq!(first.evidence, ["evidence/F-001/request.txt"]);
         assert_eq!(first.poc, "");
 
         let (second, created) = store.save_finding(None, draft("Reflected XSS")).unwrap();
@@ -1131,17 +1173,18 @@ mod tests {
                     description: "Confirmed with UNION.".to_string(),
                     evidence: None,
                     poc: Some("pocs/f001.sh".to_string()),
+                    details: Default::default(),
                 },
             )
             .unwrap();
         assert!(!created);
         assert_eq!(updated.id, "F-001");
         assert_eq!(updated.created_at, first.created_at);
-        assert_eq!(updated.status, "confirmed");
+        assert_eq!(updated.status.as_str(), "confirmed");
         assert_eq!(updated.endpoint, "/login");
         assert_eq!(updated.parameter, "q");
         assert_eq!(updated.severity, "high");
-        assert_eq!(updated.evidence, "evidence/F-001/request.txt");
+        assert_eq!(updated.evidence, ["evidence/F-001/request.txt"]);
         assert_eq!(updated.poc, "pocs/f001.sh");
         assert_eq!(updated.target, "example.com");
 
@@ -1185,7 +1228,7 @@ mod tests {
         assert_eq!(first.endpoint, "/login");
         assert_eq!(first.parameter, "q");
         assert_eq!(first.vuln_class, "sql-injection");
-        assert_eq!(first.status, "planned");
+        assert_eq!(first.status.as_str(), "planned");
         assert_eq!(first.note, "first pass");
 
         // Same key with different spelling and case: same id, one entry.
@@ -1202,7 +1245,7 @@ mod tests {
         assert_eq!(second.endpoint, "/login");
         assert_eq!(second.parameter, "q");
         assert_eq!(second.vuln_class, "sql-injection");
-        assert_eq!(second.status, "tested");
+        assert_eq!(second.status.as_str(), "tested");
         assert_eq!(second.note, "second pass");
         assert_eq!(second.created_at, first.created_at);
         // Omitting the note keeps the stored one.
@@ -1216,7 +1259,7 @@ mod tests {
         assert!(!created);
         assert_eq!(third.id, first.id);
         assert_eq!(third.created_at, first.created_at);
-        assert_eq!(third.status, "retested");
+        assert_eq!(third.status.as_str(), "retested");
         assert_eq!(third.note, "second pass");
 
         // A different parameter, endpoint or class is a distinct entry. An
@@ -1399,12 +1442,12 @@ mod tests {
             .save_finding(
                 None,
                 FindingDraft {
-                    status: Some("In Progress".to_string()),
+                    status: Some(" Confirmed ".to_string()),
                     ..draft("Work in progress")
                 },
             )
             .unwrap();
-        assert_eq!(finding.status, "in-progress");
+        assert_eq!(finding.status.as_str(), "confirmed");
         let (second, _) = store
             .save_finding(
                 None,
@@ -1414,24 +1457,24 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(second.status, "false-positive");
+        assert_eq!(second.status.as_str(), "false-positive");
         let (entry, _) = store
             .mark_coverage(CoverageMark {
                 status: Some("In Progress".to_string()),
                 ..mark("example.com", Some("/login"), Some("q"), "SQL Injection")
             })
             .unwrap();
-        assert_eq!(entry.status, "in-progress");
+        assert_eq!(entry.status.as_str(), "in-progress");
         let (other, _) = store
             .mark_coverage(CoverageMark {
                 status: Some("false_positive".to_string()),
                 ..mark("example.com", Some("/login"), Some("q"), "xss")
             })
             .unwrap();
-        assert_eq!(other.status, "false-positive");
+        assert_eq!(other.status.as_str(), "false-positive");
 
         let findings = store.load_findings().unwrap();
-        for spelling in ["In Progress", "in_progress", "in-progress", " IN  PROGRESS "] {
+        for spelling in ["Confirmed", "confirmed", " CONFIRMED "] {
             let matched: Vec<&Finding> = findings
                 .iter()
                 .filter(|finding| {
@@ -1696,10 +1739,11 @@ mod tests {
                     endpoint: Some(format!("/path/{index}")),
                     parameter: None,
                     severity: Some("high".to_string()),
-                    status: Some(if index % 2 == 0 { "suspected".into() } else { "validated".into() }),
+                    status: Some(if index % 2 == 0 { "suspected".into() } else { "confirmed".into() }),
                     description: "desc".to_string(),
                     evidence: None,
                     poc: None,
+                    details: Default::default(),
                 })
                 .unwrap();
             for class in 0..3 {
@@ -1718,7 +1762,7 @@ mod tests {
         let text = summary(&project);
         assert!(text.len() <= SUMMARY_MAX_CHARS, "{} bytes", text.len());
         assert!(text.contains("findings: 40"), "{text}");
-        assert!(text.contains("suspected 20") && text.contains("validated 20"), "{text}");
+        assert!(text.contains("suspected 20") && text.contains("confirmed 20"), "{text}");
         assert!(text.contains("coverage: 120 entries"), "{text}");
         assert!(text.contains("classes: class-0 40, class-1 40, class-2 40"), "{text}");
         assert!(text.contains("notes: 40"), "{text}");

@@ -244,7 +244,7 @@ intrusive = true
 
 [[tools]]
 name = "dani-cyber-poc"
-purpose = "Run and replay standalone proof-of-concept scripts, capturing deterministic request and response evidence."
+purpose = "Run and replay request-based proof-of-concept files, capturing deterministic request and response evidence."
 scenarios = ["validation", "web-assessment"]
 skills = ["negative-controls", "blackbox-web"]
 binaries = ["dani-cyber-poc"]

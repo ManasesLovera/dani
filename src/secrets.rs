@@ -908,6 +908,7 @@ pub fn record(cwd: &Path, report: &Report) -> Result<String, String> {
                     .to_string(),
                 evidence: Some(evidence),
                 poc: None,
+                details: Default::default(),
             },
         )?;
         saved += 1;
@@ -1209,6 +1210,7 @@ mod tests {
             description: "d".into(),
             evidence: None,
             poc: None,
+            details: Default::default(),
         };
         store.save_finding(None, draft).unwrap();
         let mark = crate::engagement::CoverageMark {
