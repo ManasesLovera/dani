@@ -787,6 +787,10 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             hash_opt_str(hash, name.as_deref());
             hash_opt_str(hash, query.as_deref());
         }
+        ToolCall::SecurityScan { path, min_severity } => {
+            hash_opt_str(hash, path.as_deref());
+            hash_opt_str(hash, min_severity.as_deref());
+        }
         ToolCall::AskUser { questions } => {
             hash_bytes(hash, &(questions.len() as u64).to_le_bytes());
             for question in questions {

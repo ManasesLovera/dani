@@ -1,0 +1,172 @@
+# Injection, execution and parsing sinks.
+[[rule]]
+id = "js.eval"
+category = "injection"
+cwe = "CWE-95"
+severity = "high"
+confidence = "medium"
+langs = ["js", "html"]
+pattern = '''(^|[^.\w$])eval\s*\(|\bnew\s+Function\s*\('''
+unless = '''function\s+eval\b'''
+explanation = "Evaluates a string as code; attacker-controlled input becomes code execution."
+remediation = "Parse data with JSON.parse or dispatch through an explicit lookup table."
+
+[[rule]]
+id = "script.eval"
+category = "injection"
+cwe = "CWE-95"
+severity = "high"
+confidence = "medium"
+langs = ["python", "php", "ruby"]
+pattern = '''(^|[^.\w])(eval|exec)\s*\('''
+unless = '''(def|function)\s+(eval|exec)\b'''
+explanation = "Evaluates a string as code; attacker-controlled input becomes code execution."
+remediation = "Use a literal parser (ast.literal_eval, json) or an explicit dispatch table."
+
+[[rule]]
+id = "node.child-process-exec"
+category = "injection"
+cwe = "CWE-78"
+severity = "high"
+confidence = "medium"
+langs = ["js"]
+requires = '''child_process'''
+pattern = '''(^|[^.\w])(exec|execSync)\s*\(|\b(child_process|cp|childProcess)\.(exec|execSync)\s*\('''
+explanation = "child_process exec runs its command through a shell."
+remediation = "Use execFile or spawn with an argument array and no shell."
+
+[[rule]]
+id = "py.os-system"
+category = "injection"
+cwe = "CWE-78"
+severity = "high"
+confidence = "medium"
+langs = ["python"]
+pattern = '''\bos\.(system|popen)\s*\('''
+explanation = "Runs a command line through the shell."
+remediation = "Use subprocess.run with an argument list."
+
+[[rule]]
+id = "py.subprocess-shell"
+category = "injection"
+cwe = "CWE-78"
+severity = "high"
+confidence = "medium"
+langs = ["python"]
+pattern = '''\bshell\s*=\s*True\b'''
+explanation = "shell=True makes shell metacharacters in any argument executable."
+remediation = "Pass an argument list and leave shell=False."
+
+[[rule]]
+id = "exec.shell-command"
+category = "injection"
+cwe = "CWE-78"
+severity = "medium"
+confidence = "medium"
+langs = ["go", "rust", "java", "csharp"]
+pattern = '''exec\.Command(Context)?\([^)]*"((/usr)?/bin/)?(ba|z)?sh"\s*,\s*"-c"|exec\.Command(Context)?\([^)]*"cmd(\.exe)?"\s*,\s*"/[cC]"|Command::new\(\s*"((/usr)?/bin/)?((ba|z)?sh|cmd(\.exe)?)"|Runtime\.getRuntime\(\)\.exec\(|Process\.Start\(\s*"(cmd(\.exe)?|/bin/sh)"'''
+explanation = "Runs a command through a shell, so interpolated input can add commands."
+remediation = "Execute the program directly with separate arguments."
+
+[[rule]]
+id = "shell.pipe-to-shell"
+category = "supply-chain"
+cwe = "CWE-494"
+severity = "medium"
+confidence = "high"
+langs = ["shell", "dockerfile", "yaml"]
+pattern = '''\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(ba|z)?sh\b'''
+explanation = "Executes a downloaded script without verifying it."
+remediation = "Download, verify a pinned checksum or signature, then run."
+
+[[rule]]
+id = "template.injection"
+category = "injection"
+cwe = "CWE-1336"
+severity = "high"
+confidence = "medium"
+langs = ["python", "js"]
+pattern = '''render_template_string\s*\(\s*[^"'\s)]|render_template_string\s*\(\s*f["']|\bTemplate\s*\(\s*(request\.|f["'])|\b(ejs|pug|handlebars|nunjucks|Handlebars)\.(render|renderString|compile)\s*\(\s*req\.'''
+explanation = "Builds a template from dynamic input, which allows server-side template injection."
+remediation = "Keep templates static and pass input only as template variables."
+
+[[rule]]
+id = "py.unsafe-deserialization"
+category = "deserialization"
+cwe = "CWE-502"
+severity = "high"
+confidence = "medium"
+langs = ["python"]
+pattern = '''\b(pickle|cPickle|_pickle|cloudpickle|dill|marshal)\.(load|loads|Unpickler)\b|\bshelve\.open\s*\(|\bjoblib\.load\s*\('''
+explanation = "Loading this format can run arbitrary code from the data."
+remediation = "Use JSON or another data-only format, or authenticate the data before loading it."
+
+[[rule]]
+id = "py.torch-unsafe-load"
+category = "deserialization"
+cwe = "CWE-502"
+severity = "high"
+confidence = "high"
+langs = ["python"]
+pattern = '''torch\.load\s*\(.*weights_only\s*=\s*False'''
+explanation = "weights_only=False unpickles arbitrary objects from the checkpoint."
+remediation = "Use weights_only=True or safetensors."
+
+[[rule]]
+id = "py.unsafe-yaml"
+category = "deserialization"
+cwe = "CWE-502"
+severity = "high"
+confidence = "medium"
+langs = ["python"]
+pattern = '''\byaml\.(load|load_all|unsafe_load|unsafe_load_all|full_load)\s*\('''
+unless = '''(Safe|CSafe|Base|CBase)Loader'''
+explanation = "YAML loading with a non-safe loader can construct arbitrary objects."
+remediation = "Use yaml.safe_load."
+
+[[rule]]
+id = "lang.unsafe-deserialization"
+category = "deserialization"
+cwe = "CWE-502"
+severity = "high"
+confidence = "medium"
+langs = ["java", "php", "ruby", "csharp"]
+pattern = '''\.readObject\s*\(\s*\)|new\s+XMLDecoder\s*\(|(^|[^.\w>])unserialize\s*\(|\bMarshal\.load\b|\bYAML\.(unsafe_load|load)\b|\b(BinaryFormatter|NetDataContractSerializer|LosFormatter|SoapFormatter)\b|TypeNameHandling\.(All|Auto|Objects)|new\s+Yaml\s*\(\s*\)'''
+unless = '''allowed_classes|SafeConstructor'''
+explanation = "Native deserialization of untrusted data can instantiate attacker-chosen types."
+remediation = "Use a data-only format or a strict type allowlist."
+
+[[rule]]
+id = "xml.entity-expansion"
+category = "xxe"
+cwe = "CWE-611"
+severity = "high"
+confidence = "medium"
+langs = ["python", "js", "php", "csharp", "ruby"]
+pattern = '''resolve_entities\s*=\s*True|huge_tree\s*=\s*True|\bnoent\s*:\s*true|LIBXML_(NOENT|DTDLOAD)|libxml_disable_entity_loader\s*\(\s*false|DtdProcessing\.Parse|XmlResolver\s*=\s*new\s+XmlUrlResolver|Nokogiri::XML::ParseOptions::NOENT'''
+explanation = "External entity or large-document processing is enabled (XXE, billion laughs)."
+remediation = "Disable DTDs, external entities and huge-tree modes."
+
+[[rule]]
+id = "java.xml-parser-defaults"
+category = "xxe"
+cwe = "CWE-611"
+severity = "medium"
+confidence = "medium"
+langs = ["java"]
+pattern = '''\b(DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|SchemaFactory|TransformerFactory)\.new(Default)?(Instance|Factory)\s*\(|new\s+SAXReader\s*\('''
+absent = '''disallow-doctype-decl|SUPPORT_DTD|FEATURE_SECURE_PROCESSING|ACCESS_EXTERNAL_DTD'''
+explanation = "Java XML parsers resolve DTDs and external entities unless hardened."
+remediation = "Enable disallow-doctype-decl or disable DTD and external access."
+
+[[rule]]
+id = "path.traversal-hint"
+category = "path-traversal"
+cwe = "CWE-22"
+severity = "medium"
+confidence = "low"
+langs = ["js", "python", "php", "ruby", "go", "java", "csharp"]
+pattern = '''\b(open|readFile|readFileSync|createReadStream|sendFile|send_file|file_get_contents|fopen|os\.Open|os\.ReadFile|path\.join|os\.path\.join|filepath\.Join|File\.ReadAllText|File\.read)\s*\(.*(\breq\.(params|query|body)\b|\brequest\.(args|form|GET|POST|values|getParameter)|\$_(GET|POST|REQUEST)|\bparams\[|r\.URL\.Query\(\)|r\.FormValue)'''
+unless = '''secure_filename|basename|filepath\.Base'''
+explanation = "Request data flows into a file path."
+remediation = "Canonicalize the path and check it stays inside the allowed base directory."

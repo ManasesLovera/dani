@@ -1,0 +1,170 @@
+# Server, container, orchestration and infrastructure configuration.
+[[rule]]
+id = "nginx.hardening"
+category = "misconfiguration"
+cwe = "CWE-16"
+severity = "low"
+confidence = "high"
+langs = ["nginx", "conf"]
+pattern = '''^\s*(server_tokens\s+on|autoindex\s+on)\s*;'''
+explanation = "Discloses the server version or lists directory contents."
+remediation = "Set server_tokens off and autoindex off."
+
+[[rule]]
+id = "apache.hardening"
+category = "misconfiguration"
+cwe = "CWE-16"
+severity = "low"
+confidence = "high"
+langs = ["apache"]
+pattern = '''(?i)^\s*(Options\s+(.*\s)?\+?Indexes\b|ServerTokens\s+(Full|OS)|ServerSignature\s+On|TraceEnable\s+On)'''
+explanation = "Exposes directory listings, version details or TRACE."
+remediation = "Use Options -Indexes, ServerTokens Prod, ServerSignature Off and TraceEnable Off."
+
+[[rule]]
+id = "webconfig.hardening"
+category = "misconfiguration"
+cwe = "CWE-16"
+severity = "medium"
+confidence = "high"
+langs = ["xml"]
+path = '''(?i)(web|app)(\.\w+)?\.config$'''
+pattern = '''(?i)\bdebug\s*=\s*"true"|customErrors\s+mode\s*=\s*"Off"|directoryBrowse\s+enabled\s*=\s*"true"|validateRequest\s*=\s*"false"|requireSSL\s*=\s*"false"|httpOnlyCookies\s*=\s*"false"'''
+explanation = "Weakens ASP.NET or IIS protections."
+remediation = "Disable debug and listings; enable custom errors and secure cookies."
+
+[[rule]]
+id = "ssh.hardening"
+category = "misconfiguration"
+cwe = "CWE-16"
+severity = "medium"
+confidence = "high"
+langs = ["ssh"]
+pattern = '''(?i)^\s*(PermitRootLogin\s+yes|PasswordAuthentication\s+yes|PermitEmptyPasswords\s+yes|StrictHostKeyChecking\s+no|Protocol\s+1|(Ciphers|MACs|KexAlgorithms)\s+[^-].*(3des|arcfour|-cbc|hmac-md5|group1-sha1))\b'''
+explanation = "Weakens SSH authentication, host verification or algorithms."
+remediation = "Use key authentication, verify host keys and keep modern default algorithms."
+
+[[rule]]
+id = "docker.no-user"
+category = "container"
+cwe = "CWE-250"
+severity = "low"
+confidence = "medium"
+langs = ["dockerfile"]
+once = true
+pattern = '''(?i)^\s*FROM\s'''
+absent = '''(?im)^\s*USER\s'''
+explanation = "No USER instruction, so the container may run as root."
+remediation = "Add a non-root USER."
+
+[[rule]]
+id = "docker.root-user"
+category = "container"
+cwe = "CWE-250"
+severity = "low"
+confidence = "medium"
+langs = ["dockerfile"]
+pattern = '''(?i)^\s*USER\s+(root|0)(\s|:|$)'''
+explanation = "Switches to root; the final stage should not."
+remediation = "Switch back to a non-root USER."
+
+[[rule]]
+id = "docker.unpinned-or-remote"
+category = "supply-chain"
+cwe = "CWE-494"
+severity = "low"
+confidence = "high"
+langs = ["dockerfile"]
+pattern = '''(?i)^\s*FROM\s+(--platform=\S+\s+)?\S+:latest(\s|$)|^\s*ADD\s+(--\S+\s+)*https?://'''
+explanation = "Build input is mutable or fetched without verification."
+remediation = "Pin base images by digest and verify downloads."
+
+[[rule]]
+id = "docker.env-secret"
+category = "secrets"
+cwe = "CWE-798"
+severity = "high"
+confidence = "medium"
+langs = ["dockerfile"]
+redact = true
+pattern = '''(?i)^\s*(ENV|ARG)\s+\w*(password|secret|token|api_?key)\w*(\s*=\s*|\s+)["']?[^\s"'$]{6,}'''
+explanation = "Secrets in ENV or ARG persist in image metadata."
+remediation = "Use build secrets or runtime injection."
+
+[[rule]]
+id = "container.privileged"
+category = "container"
+cwe = "CWE-250"
+severity = "high"
+confidence = "high"
+langs = ["yaml", "json", "hcl", "shell"]
+pattern = '''\bprivileged["']?\s*[:=]\s*true\b|\b(docker|podman)\s+run\b.*--privileged'''
+explanation = "A privileged container has near-full host access."
+remediation = "Drop privileged mode and grant only required capabilities."
+
+[[rule]]
+id = "container.docker-socket"
+category = "container"
+cwe = "CWE-250"
+severity = "high"
+confidence = "high"
+langs = ["yaml", "json", "hcl", "shell"]
+pattern = '''/var/run/docker\.sock'''
+explanation = "Access to the Docker socket is equivalent to root on the host."
+remediation = "Remove the mount or put a restricted API proxy in front."
+
+[[rule]]
+id = "container.host-namespace"
+category = "container"
+cwe = "CWE-668"
+severity = "medium"
+confidence = "high"
+langs = ["yaml"]
+pattern = '''^\s*-?\s*(network_mode|pid|ipc)\s*:\s*["']?host\b|^\s*-?\s*(hostNetwork|hostPID|hostIPC)\s*:\s*true\b|^\s*-\s*["']?(SYS_ADMIN|ALL|SYS_PTRACE)["']?\s*$'''
+explanation = "Shares host namespaces or adds broad capabilities."
+remediation = "Use isolated namespaces and minimal capabilities."
+
+[[rule]]
+id = "k8s.security-context"
+category = "container"
+cwe = "CWE-250"
+severity = "medium"
+confidence = "high"
+langs = ["yaml"]
+requires = '''(?m)^\s*apiVersion\s*:'''
+pattern = '''^\s*-?\s*(allowPrivilegeEscalation\s*:\s*true|runAsNonRoot\s*:\s*false|runAsUser\s*:\s*0\b|readOnlyRootFilesystem\s*:\s*false|hostPath\s*:)'''
+explanation = "The pod security context permits root, escalation or host filesystem access."
+remediation = "Run as non-root, forbid escalation and avoid hostPath."
+
+[[rule]]
+id = "terraform.public-exposure"
+category = "misconfiguration"
+cwe = "CWE-284"
+severity = "medium"
+confidence = "low"
+langs = ["hcl"]
+pattern = '''"0\.0\.0\.0/0"|"::/0"|publicly_accessible\s*=\s*true|acl\s*=\s*"public-read(-write)?"|(block_public_acls|block_public_policy|ignore_public_acls|restrict_public_buckets)\s*=\s*false'''
+explanation = "A resource may be reachable from the whole internet."
+remediation = "Restrict sources and block public access unless it is intended."
+
+[[rule]]
+id = "terraform.insecure-setting"
+category = "misconfiguration"
+cwe = "CWE-311"
+severity = "medium"
+confidence = "high"
+langs = ["hcl"]
+pattern = '''\b(encrypted|storage_encrypted|enable_https_traffic_only|https_traffic_only_enabled|enable_key_rotation)\s*=\s*false|\b(http_tokens)\s*=\s*"optional"|min(imum)?_tls_version\s*=\s*"(TLS1_0|TLS1_1|1\.0|1\.1)"'''
+explanation = "Encryption or hardening is turned off."
+remediation = "Enable encryption, rotation, IMDSv2 and TLS 1.2 or later."
+
+[[rule]]
+id = "config.debug-enabled"
+category = "misconfiguration"
+cwe = "CWE-489"
+severity = "low"
+confidence = "low"
+langs = ["yaml", "json", "toml", "conf", "python"]
+pattern = '''^\s*["']?(DEBUG|debug)["']?\s*[:=]\s*(True|true)\b|\bapp\.run\s*\(.*debug\s*=\s*True'''
+explanation = "Debug mode can expose internals or an interactive console."
+remediation = "Disable debug outside development."
