@@ -13,6 +13,7 @@ Goal: find live or likely-live credentials exposed to the wrong audience, withou
 Checklist:
 - Locations: source, config files, `.env*`, CI files, Dockerfiles, test fixtures, docs, git history and unreachable commits, build artifacts, frontend JS maps, logs, error messages, crash dumps, backups, Terraform state.
 - Types: cloud keys (AWS, GCP, Azure), payment keys, database URLs with passwords, private keys, JWT signing secrets, SMTP/OAuth tokens, webhook secrets, session signing keys.
+- Built in: `secret_scan` (source `tree`, `changes`, `push` or `history` with range `all`; `record: true` saves suspected findings) never shows values; validate a hit by scanning again.
 - Source: manual grep for key prefixes and assignments plus `gitleaks` skill; verify entropy and context, not just pattern.
 - Danger: do not use a discovered credential to authenticate, do not send it to third parties, do not include it verbatim in notes or reports. Mask to the first/last few characters and record a hash prefix if deduplication is needed.
 - Check whether the key is public by design (publishable Stripe key, Firebase web config, public Maps key) and whether restrictions exist (referrer, IP, scope).

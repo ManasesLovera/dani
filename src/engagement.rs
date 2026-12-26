@@ -463,6 +463,13 @@ impl Store {
         &self.dir
     }
 
+    /// Writes `evidence/<name>` and returns that reference.
+    pub fn write_evidence(&self, name: &str, text: &str) -> Result<String, String> {
+        let dir = self.dir.join("evidence");
+        atomic_write(&dir, name, crate::secrets::redact(text).as_bytes())?;
+        Ok(format!("evidence/{name}"))
+    }
+
     /// All valid findings in file order. Malformed lines are skipped.
     pub fn load_findings(&self) -> Result<Vec<Finding>, String> {
         let _lock = lock_shared(&self.dir)?;
@@ -491,13 +498,14 @@ impl Store {
         } = draft;
 
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = crate::secrets::redact(&title);
         if title.is_empty() {
             return Err("finding title must not be empty".to_string());
         }
         if title.chars().count() > 200 {
             return Err("finding title is longer than 200 characters".to_string());
         }
-        let description = description.trim().to_string();
+        let description = crate::secrets::redact(description.trim());
         if description.is_empty() {
             return Err("finding description must not be empty".to_string());
         }
@@ -522,8 +530,8 @@ impl Store {
             Some(raw) if !raw.trim().is_empty() => normalize_token(raw, "finding severity")?,
             _ => String::new(),
         };
-        let evidence_value = evidence.as_deref().map(str::trim).unwrap_or("").to_string();
-        let poc_value = poc.as_deref().map(str::trim).unwrap_or("").to_string();
+        let evidence_value = crate::secrets::redact(evidence.as_deref().map(str::trim).unwrap_or(""));
+        let poc_value = crate::secrets::redact(poc.as_deref().map(str::trim).unwrap_or(""));
 
         let _lock = lock_exclusive(&self.dir)?;
         let mut findings = self.read_findings()?;
@@ -695,7 +703,7 @@ impl Store {
 
     /// Appends one timestamped entry to `notes.md`.
     pub fn append_note(&self, note: &str) -> Result<(), String> {
-        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let note = crate::secrets::redact(&note.split_whitespace().collect::<Vec<_>>().join(" "));
         if note.is_empty() {
             return Err("note must not be empty".to_string());
         }

@@ -31,6 +31,7 @@ cargo run -- --list-models
 cargo run -- cyber import [--project <dir>] [--template <file>]  # install trusted engagement scope
 cargo run -- cyber show [--project <dir>]                        # show trusted engagement path and mode
 cargo run -- cyber scan [paths] [--severity <level>] [--json]    # offline security rules
+cargo run -- cyber secrets [paths] [--changes|--push|--history [range]] [--include-tests] [--json]  # offline secret scan
 ```
 
 Cyber engagement scope is trusted host state at
@@ -54,6 +55,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/sandbox.rs` | container runtime detection (Podman then Docker) and sandboxed commands for cyber profiles |
 | `src/scope.rs` | engagement scope parsing (`engagement.toml`) and host, CIDR, port, path and method matching |
 | `src/rules.rs` | deterministic security rules (`assets/cyber/rules/`), project additions in `.dani/cyber/rules.toml`, `security_scan` tool |
+| `src/secrets.rs` | secret scanner (`assets/cyber/secrets.toml`, additions in `.dani/cyber/secrets.toml`), redaction, `secret_scan` tool |
 | `src/netguard.rs` | network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
 | `src/skills.rs` | cyber skill library: embedded `assets/cyber/skills/**` playbooks, `load_skill`, prompt hints and user/project overrides |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |

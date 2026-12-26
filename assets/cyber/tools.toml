@@ -29,6 +29,14 @@ binaries = []
 builtin = true
 
 [[tools]]
+name = "secret_scan"
+purpose = "Offline scanner for leaked credentials and private keys in files, diffs and git history; built into dani."
+scenarios = ["source-audit"]
+skills = ["source-audit", "secrets"]
+binaries = []
+builtin = true
+
+[[tools]]
 name = "curl"
 purpose = "Transfer HTTP(S) data and inspect headers, redirects and TLS behavior; shipped in the sandbox image."
 scenarios = ["web-assessment", "network-recon"]

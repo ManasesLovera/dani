@@ -6,9 +6,9 @@ use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::config;
 
 /// Tools an agent may be given. Agents never start other agents.
-const TOOLS: [&str; 11] = [
+const TOOLS: [&str; 12] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user", "load_skill", "security_scan",
+    "ask_user", "load_skill", "security_scan", "secret_scan",
 ];
 const READ_ONLY: [&str; 8] = [
     "bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user", "load_skill",
@@ -17,13 +17,13 @@ const READ_ONLY: [&str; 8] = [
 /// inventory (T9) and persistent engagement state tools (T5). Runtime gating
 /// in `conversation.rs` refuses the engagement tools to every non-cyber chat
 /// or agent.
-const CYBER_TOOLS: [&str; 18] = [
+const CYBER_TOOLS: [&str; 19] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user", "load_skill", "check_tools", "security_scan", "finding_save", "finding_list",
-    "coverage_mark", "coverage_list", "engagement_note", "budget_status",
+    "ask_user", "load_skill", "check_tools", "security_scan", "secret_scan", "finding_save",
+    "finding_list", "coverage_mark", "coverage_list", "engagement_note", "budget_status",
 ];
 /// Every tool name a custom agent may list in its `tools:` header.
-const KNOWN_TOOLS: [&str; 18] = CYBER_TOOLS;
+const KNOWN_TOOLS: [&str; 19] = CYBER_TOOLS;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 const CODER: &str = "\
@@ -92,9 +92,9 @@ advisories. Check that the affected code is reachable and whether the distro bac
 4. Test: use suitable tools (Semgrep, Trivy, OSV-Scanner, Gitleaks, Nmap, ZAP, Lynis, k6) or \
 write small scripts in a temp folder. Call check_tools to see which are available in the \
 sandbox image or on the host, and prefer tools in the image. For source code, start with \
-security_scan and verify each of its candidates. If one is missing, say why it helps and use \
-ask_user before installing. Also ask before load, intrusive or remote tests; default to \
-localhost with limits on rate and time.
+security_scan and secret_scan (tree and history) and verify each of their candidates. If one is \
+missing, say why it helps and use ask_user before installing. Also \
+ask before load, intrusive or remote tests; default to localhost with limits on rate and time.
 Never expose secrets or personal data, or send them to outside services. Do not change project \
 code unless the task asks. Report severity, location, evidence, realistic impact, fix and how to \
 verify it; separate confirmed from suspected, and list what was not covered.";
