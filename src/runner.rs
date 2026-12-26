@@ -703,7 +703,7 @@ fn serve_connection(stream: UnixStream, requests: &Sender<(RequestEnvelope, Send
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::catalog::ProviderId;
     use crate::tools::TaskSpec;
@@ -716,16 +716,22 @@ mod tests {
         dir
     }
 
+    /// A process registered as the runner of `dir`, and the binary it runs.
+    pub(crate) fn fake_runner(dir: &Path) -> (std::process::Child, PathBuf) {
+        // `cp` writes the copy, so no other test's fork can hold it open.
+        let exe = dir.join("sleep");
+        assert!(Command::new("cp").arg("/bin/sleep").arg(&exe).status().unwrap().success());
+        let child = Command::new(&exe).arg("30").spawn().unwrap();
+        fs::write(dir.join(PID_FILE), child.id().to_string()).unwrap();
+        (child, exe)
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_runner_whose_binary_was_replaced_is_reported() {
         let dir = temp_dir("replaced");
         assert!(!runs_replaced_binary(&dir));
-        // `cp` writes the copy, so no other test's fork can hold it open.
-        let exe = dir.join("sleep");
-        assert!(Command::new("cp").arg("/bin/sleep").arg(&exe).status().unwrap().success());
-        let mut child = Command::new(&exe).arg("30").spawn().unwrap();
-        fs::write(dir.join(PID_FILE), child.id().to_string()).unwrap();
+        let (mut child, exe) = fake_runner(&dir);
         assert!(!runs_replaced_binary(&dir));
         // An update unlinks the old binary and writes a new one.
         fs::remove_file(&exe).unwrap();

@@ -512,6 +512,30 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connecting_to_an_outdated_runner_warns() {
+        let (mut app, dir) = app("outdated");
+        let runtime = app.session.as_ref().unwrap().runtime();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(runner::socket_path(&runtime)).unwrap();
+        let (mut child, exe) = runner::tests::fake_runner(&runtime);
+        std::fs::remove_file(exe).unwrap();
+        let warnings =
+            |app: &App| app.messages.iter().filter(|m| m.text == OUTDATED_RUNNER).count();
+
+        app.connect_session();
+        assert_eq!(warnings(&app), 1);
+        app.disconnect_runner();
+        app.start_runner().unwrap();
+        assert_eq!(warnings(&app), 2);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn claude_session_survives_switching_sessions() {
         let (mut app, dir) = app("claude-session");
