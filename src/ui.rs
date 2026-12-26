@@ -845,6 +845,56 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
                 hash_bytes(hash, &(id as u64).to_le_bytes());
             }
         }
+        ToolCall::FindingSave {
+            id,
+            title,
+            vuln_class,
+            target,
+            endpoint,
+            parameter,
+            severity,
+            status,
+            description,
+            evidence,
+            poc,
+        } => {
+            hash_opt_str(hash, id.as_deref());
+            hash_str(hash, title);
+            hash_str(hash, vuln_class);
+            hash_str(hash, target);
+            hash_opt_str(hash, endpoint.as_deref());
+            hash_opt_str(hash, parameter.as_deref());
+            hash_opt_str(hash, severity.as_deref());
+            hash_opt_str(hash, status.as_deref());
+            hash_bytes(hash, &(description.len() as u64).to_le_bytes());
+            hash_bytes(hash, &description.as_bytes()[..description.len().min(64)]);
+            hash_opt_str(hash, evidence.as_deref());
+            hash_opt_str(hash, poc.as_deref());
+        }
+        ToolCall::FindingList { status, vuln_class, target, limit } => {
+            hash_opt_str(hash, status.as_deref());
+            hash_opt_str(hash, vuln_class.as_deref());
+            hash_opt_str(hash, target.as_deref());
+            hash_opt_usize(hash, *limit);
+        }
+        ToolCall::CoverageMark { target, endpoint, parameter, vuln_class, status, note } => {
+            hash_str(hash, target);
+            hash_opt_str(hash, endpoint.as_deref());
+            hash_opt_str(hash, parameter.as_deref());
+            hash_str(hash, vuln_class);
+            hash_opt_str(hash, status.as_deref());
+            hash_opt_str(hash, note.as_deref());
+        }
+        ToolCall::CoverageList { target, endpoint, parameter, vuln_class, status, limit } => {
+            hash_opt_str(hash, target.as_deref());
+            hash_opt_str(hash, endpoint.as_deref());
+            hash_opt_str(hash, parameter.as_deref());
+            hash_opt_str(hash, vuln_class.as_deref());
+            hash_opt_str(hash, status.as_deref());
+            hash_opt_usize(hash, *limit);
+        }
+        ToolCall::EngagementNote { note } => hash_preview(hash, note),
+        ToolCall::BudgetStatus => {}
     }
 }
 

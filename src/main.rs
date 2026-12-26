@@ -7,6 +7,7 @@ mod claude_view;
 mod compact;
 mod config;
 mod conversation;
+mod engagement;
 mod guard;
 mod herdr;
 mod images;

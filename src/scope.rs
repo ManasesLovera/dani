@@ -348,11 +348,12 @@ pub fn trusted_engagement_path(cwd: &Path) -> PathBuf {
 
 /// The project-local template candidate, never authoritative: either
 /// `.dani/cyber/engagement.toml` or the single
-/// `.dani/cyber/<id>/engagement.toml`. Ambiguity is an error.
+/// `.dani/cyber/<id>/engagement.toml`. The comment-only working-state marker
+/// written by engagement state (T5) is not a candidate. Ambiguity is an error.
 pub fn project_template_path(cwd: &Path) -> Result<Option<PathBuf>, String> {
     let root = cwd.join(".dani").join("cyber");
     let root_file = root.join("engagement.toml");
-    if root_file.is_file() {
+    if root_file.is_file() && !crate::engagement::is_marker_placeholder(&root_file) {
         return Ok(Some(root_file));
     }
     let entries = match fs::read_dir(&root) {
@@ -368,7 +369,7 @@ pub fn project_template_path(cwd: &Path) -> Result<Option<PathBuf>, String> {
             continue;
         }
         let file = path.join("engagement.toml");
-        if file.is_file() {
+        if file.is_file() && !crate::engagement::is_marker_placeholder(&file) {
             found.push(file);
         }
     }
@@ -1730,6 +1731,51 @@ methods = ["POST"]"#,
         fs::write(&expected, "mode = \"nope\"\n").unwrap();
         let err = Engagement::load_trusted_in(&state, &project).unwrap_err();
         assert!(err.contains("invalid engagement file"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engagement_working_marker_is_not_a_template_candidate() {
+        let root = std::env::temp_dir().join(format!("dani-scope-marker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let state = root.join("state");
+        fs::create_dir_all(&project).unwrap();
+
+        // Opening engagement state writes the comment-only marker. It must
+        // not hide a missing template behind a parse error.
+        crate::engagement::Store::open(&project).unwrap();
+        let marker = crate::engagement::engagement_dir(&project).join("engagement.toml");
+        assert!(marker.is_file());
+        assert!(crate::engagement::is_marker_placeholder(&marker));
+        assert_eq!(project_template_path(&project).unwrap(), None);
+        let err = import_engagement_in(&state, &project, None).unwrap_err();
+        assert!(err.contains("no project-local engagement template"), "{err}");
+
+        // An existing template under another id stays the single candidate
+        // and imports without ambiguity.
+        let acme = project.join(".dani").join("cyber").join("acme").join("engagement.toml");
+        fs::create_dir_all(acme.parent().unwrap()).unwrap();
+        fs::write(&acme, "id = \"acme\"\nmode = \"blackbox\"\n[scope]\nallowed_hosts = [\"app.acme.test\"]\n").unwrap();
+        assert_eq!(project_template_path(&project).unwrap().unwrap(), acme);
+        let imported = import_engagement_in(&state, &project, None).unwrap();
+        assert_eq!(imported.engagement.mode, Mode::Blackbox);
+        assert_eq!(imported.engagement.id.as_deref(), Some("acme"));
+
+        // A real template at the engagement-id path is found while the marker
+        // lives elsewhere, and editing the marker itself makes it a template.
+        fs::remove_file(&acme).unwrap();
+        fs::write(&marker, "mode = \"source\"\n").unwrap();
+        assert!(!crate::engagement::is_marker_placeholder(&marker));
+        assert_eq!(project_template_path(&project).unwrap().unwrap(), marker);
+        let imported = import_engagement_in(&state, &project, None).unwrap();
+        assert_eq!(imported.engagement.mode, Mode::Source);
+
+        // The marker under another id alongside a real template is ignored.
+        let other = project.join(".dani").join("cyber").join("other").join("engagement.toml");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, crate::engagement::MARKER_TEXT).unwrap();
+        assert_eq!(project_template_path(&project).unwrap().unwrap(), marker);
         let _ = fs::remove_dir_all(&root);
     }
 
