@@ -1,6 +1,7 @@
 //! The dani harness. The `dani` binary is the TUI and CLI; `dani-cyber` reuses
 //! the scope, network gate, governor and ledger code from here.
 
+pub mod accounting;
 pub mod agents;
 pub mod app;
 pub mod approval;
@@ -11,6 +12,7 @@ pub mod claude_view;
 pub mod compact;
 pub mod config;
 pub mod conversation;
+pub mod egress;
 pub mod engagement;
 pub mod finding;
 pub mod governor;
@@ -19,6 +21,7 @@ pub mod herdr;
 pub mod images;
 pub mod input;
 pub mod input_box;
+pub mod layers;
 pub mod llm;
 pub mod logo;
 pub mod markdown;

@@ -54,7 +54,7 @@ impl ProviderId {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelInfo {
     pub provider: ProviderId,
     pub id: &'static str,

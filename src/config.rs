@@ -27,6 +27,106 @@ pub struct Config {
     /// Preferences of the deterministic security rules.
     #[serde(skip_serializing_if = "RuleSettings::is_empty")]
     pub rules: RuleSettings,
+    /// Privacy egress filter applied to content sent to a model provider.
+    #[serde(skip_serializing_if = "EgressSettings::is_empty")]
+    pub egress: EgressSettings,
+    /// Layer switches, review caps and model fallback (T20).
+    #[serde(skip_serializing_if = "LayerSettings::is_empty")]
+    pub layers: LayerSettings,
+}
+
+/// The `[egress]` table: content filtering before source or target content is
+/// sent to a model provider. The trusted engagement and project overrides are
+/// resolved by `egress::Settings::load`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EgressSettings {
+    pub enabled: Option<bool>,
+    /// Send explicitly requested excluded files raw, only warning first.
+    pub raw_opt_in: Option<bool>,
+    pub max_file_bytes: Option<usize>,
+    pub max_call_bytes: Option<usize>,
+    /// Extra path prefixes or suffixes never sent to a model.
+    pub extra_exclude: Vec<String>,
+}
+
+impl EgressSettings {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.raw_opt_in.is_none()
+            && self.max_file_bytes.is_none()
+            && self.max_call_bytes.is_none()
+            && self.extra_exclude.is_empty()
+    }
+}
+
+/// The `[layers]` table: independent switches for each review layer, the
+/// per-hour review cap (counted in reviews, not tokens), deterministic-only
+/// mode and the optional fallback model for failed reviewer/worker steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayerSettings {
+    pub pattern_rules: Option<bool>,
+    pub llm_diff_review: Option<bool>,
+    pub commit_review: Option<bool>,
+    pub push_review: Option<bool>,
+    pub cyber_reviews: Option<bool>,
+    pub cyber_workers: Option<bool>,
+    pub deterministic_only: Option<bool>,
+    /// Reviews per rolling hour; `<= 0` disables the layer and a non-numeric
+    /// value is ignored (the default `20` applies).
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    pub max_reviews_per_hour: Option<i64>,
+    /// `<provider>/<id>` to try on reviewer/worker failure, or `none` to
+    /// disable fallback. Unset uses the built-in chain.
+    pub fallback_model: Option<String>,
+}
+
+impl LayerSettings {
+    pub fn is_empty(&self) -> bool {
+        self.pattern_rules.is_none()
+            && self.llm_diff_review.is_none()
+            && self.commit_review.is_none()
+            && self.push_review.is_none()
+            && self.cyber_reviews.is_none()
+            && self.cyber_workers.is_none()
+            && self.deterministic_only.is_none()
+            && self.max_reviews_per_hour.is_none()
+            && self.fallback_model.is_none()
+    }
+}
+
+/// Deserializers that ignore a value of the wrong shape or a non-numeric
+/// string instead of rejecting the whole config file.
+mod lenient {
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Int(i64),
+        Float(f64),
+        Text(String),
+        Bool(bool),
+    }
+
+    pub fn opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match Option::<Raw>::deserialize(deserializer)? {
+            Some(Raw::Int(value)) => Some(value),
+            Some(Raw::Float(value)) if value.fract() == 0.0 => {
+                (value >= i64::MIN as f64 && value <= i64::MAX as f64).then_some(value as i64)
+            }
+            Some(Raw::Text(text)) => text.trim().parse::<i64>().ok(),
+            Some(Raw::Float(_)) | None => None,
+            Some(Raw::Bool(value)) => {
+                let _ = value;
+                None
+            }
+        })
+    }
 }
 
 /// The `[rules]` table. `policy_severity` is the severity of preference rules
@@ -409,6 +509,8 @@ mod tests {
             sandbox: SandboxSettings::default(),
             approval: ApprovalSettings::default(),
             rules: RuleSettings::default(),
+            egress: EgressSettings::default(),
+            layers: LayerSettings::default(),
         };
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
