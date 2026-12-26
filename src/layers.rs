@@ -45,6 +45,10 @@ pub struct Layers {
     pub push_review: bool,
     pub cyber_reviews: bool,
     pub cyber_workers: bool,
+    /// A second independent pass per worker shard, unioned by dedupe.
+    pub cyber_dual_run: bool,
+    /// One more worker after the others, for classes not yet found.
+    pub cyber_second_look: bool,
     pub deterministic_only: bool,
     pub max_reviews_per_hour: i64,
     pub fallback: FallbackChoice,
@@ -59,6 +63,8 @@ impl Default for Layers {
             push_review: true,
             cyber_reviews: true,
             cyber_workers: true,
+            cyber_dual_run: false,
+            cyber_second_look: false,
             deterministic_only: false,
             max_reviews_per_hour: DEFAULT_MAX_REVIEWS_PER_HOUR,
             fallback: FallbackChoice::BuiltIn,
@@ -116,6 +122,12 @@ impl Layers {
         if let Some(value) = settings.cyber_workers {
             self.cyber_workers = value;
         }
+        if let Some(value) = settings.cyber_dual_run {
+            self.cyber_dual_run = value;
+        }
+        if let Some(value) = settings.cyber_second_look {
+            self.cyber_second_look = value;
+        }
         if let Some(value) = settings.deterministic_only {
             self.deterministic_only = value;
         }
@@ -157,6 +169,12 @@ impl Layers {
         }
         if disabled("DANI_DISABLE_CYBER_WORKERS") {
             self.cyber_workers = false;
+        }
+        if let Some(value) = get("DANI_CYBER_DUAL_RUN").as_deref().and_then(parse_switch) {
+            self.cyber_dual_run = value;
+        }
+        if let Some(value) = get("DANI_CYBER_SECOND_LOOK").as_deref().and_then(parse_switch) {
+            self.cyber_second_look = value;
         }
         if let Some(value) = get("DANI_DETERMINISTIC_ONLY").as_deref().and_then(parse_switch) {
             self.deterministic_only = value;
@@ -362,6 +380,11 @@ mod tests {
             layers.fallback,
             FallbackChoice::Model(catalog::find_model(ProviderId::OpencodeGo, "glm-5.3").unwrap())
         );
+
+        let mut union = Layers::default();
+        assert!(!union.cyber_dual_run && !union.cyber_second_look, "off by default");
+        union.apply_env_with(|key| key.starts_with("DANI_CYBER_").then(|| "1".into()));
+        assert!(union.cyber_dual_run && union.cyber_second_look);
 
         let mut env = Layers::default();
         env.apply_env_with(|key| match key {

@@ -250,9 +250,12 @@ ends, the main agent is told and lets you know.
 | `cyber` | audits the security of the app, its dependencies, network and system | cyber tools | uses the coder's, if any |
 | `cyber-source` | audits source code offline, the `source-audit` scenario | cyber tools without web access and worker management; repository read-only, writes only under `.dani/cyber/` | uses the coder's, if any |
 | `cyber-worker` | tests one assigned shard of a cyber engagement and records evidence | cyber tools without `validate_finding` and worker management | uses the coder's, if any |
+| `cyber-triager` | tries to refute candidate findings before they are validated | read-only and offline: no `bash`, `write_file`, `edit_file` or web tools; includes `triage_save` | uses the coder's, if any |
 | `cyber-validator` | replays findings' PoCs and negative controls to validate them | no `bash`, `write_file` or `edit_file`; includes `validate_finding` | uses the coder's, if any |
 
 To run a white-box source audit, put `scenario = "source-audit"` in the engagement template (it implies `mode = "source"`), import it with `dani cyber import` and use the `cyber-source` agent. Its commands run only in a container with no network and need `[approval] allow` rules. A `cyber-validator` step after it reviews findings that cannot be reproduced by a script.
+
+Before replay, candidates are triaged: the cyber lead starts a `cyber-triager` with `triage_findings` (with `diff_base` when only a diff is under review), which records `refuted`, `needs-validation` or `cannot-determine` with a reason. Nothing is deleted: refuted candidates are listed in the report, verdict history is kept in `triage.jsonl`, and `dani cyber requeue <id> --reason <why>` sends a refuted, undetermined or off-scope candidate to validation anyway. Two optional passes, off by default, are `cyber_dual_run` and `cyber_second_look` under `[layers]` (or `DANI_CYBER_DUAL_RUN=1` and `DANI_CYBER_SECOND_LOOK=1`); they count against the review cap and the eight-worker limit.
 
 To test a running app, put `scenario = "deployed-app"` in the engagement template (it implies `mode = "blackbox"`; `greybox` also works), list the hosts, ports and optional `target_urls` in `[scope]`, import it and use the `cyber` agent. The `deployed-app` skill covers endpoint discovery, fingerprinting, port and database exposure checks, per-endpoint coverage, PoC scripts and validation with a negative control. Probes go through the scope gate and rate governor; `max_host_time` limits the time spent on each host.
 
@@ -434,6 +437,8 @@ commit_review = true # commit review and secret feedback on edits/commits
 push_review = true # push review and secret feedback on `git push`
 cyber_reviews = true # reviews of cyber-profile work
 cyber_workers = true # background agent steps with a cyber profile
+cyber_dual_run = false # second independent pass per cyber worker shard
+cyber_second_look = false # one more worker for classes not yet found
 deterministic_only = false # force deterministic-only mode
 max_reviews_per_hour = 20 # reviews per rolling hour; <= 0 disables review layers
 fallback_model = "opencode-go/deepseek-v4.1-flash" # or "none" to disable fallback
@@ -464,6 +469,8 @@ Each review layer has an independent switch in `[layers]` and an environment ove
 | `push_review` | `DANI_DISABLE_PUSH_REVIEW=1` | Push review and secret feedback on `git push` |
 | `cyber_reviews` | `DANI_DISABLE_CYBER_REVIEWS=1` | Reviews of cyber-profile work |
 | `cyber_workers` | `DANI_DISABLE_CYBER_WORKERS=1` | Background agent steps with a cyber profile |
+| `cyber_dual_run` | `DANI_CYBER_DUAL_RUN=1` | Second independent pass per cyber worker shard (off by default) |
+| `cyber_second_look` | `DANI_CYBER_SECOND_LOOK=1` | One more worker for vulnerability classes not yet found (off by default) |
 | `deterministic_only` | `DANI_DETERMINISTIC_ONLY=1` | Force deterministic-only mode |
 | `max_reviews_per_hour` | `DANI_MAX_REVIEWS_PER_HOUR=<n>` | Reviews per rolling hour (default `20`) |
 | `fallback_model` | `DANI_FALLBACK_MODEL=<provider>/<id>` | Fallback model for failed reviewer/worker steps, or `none` |

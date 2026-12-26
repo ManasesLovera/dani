@@ -159,6 +159,9 @@ pub struct Finding {
     pub fix: String,
     pub references: Vec<String>,
     pub validation: Option<ValidationRecord>,
+    /// The refutation pass before replay (T21); independent of `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triage: Option<crate::triage::TriageRecord>,
     pub created_at: String,
     pub updated_at: String,
 }

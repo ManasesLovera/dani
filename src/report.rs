@@ -25,6 +25,7 @@ use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::triage::{Anchoring, TriageRecord, TriageVerdict};
 use crate::engagement::{Budget, CoverageEntry, Finding, FindingStatus, engagement_dir};
 use crate::finding::{CheckRecord, MAX_EVIDENCE_BYTES, MAX_SCRIPT_BYTES, resolve_artifact};
 use crate::suppression::{EffectiveStatus, FindingState, Suppression};
@@ -789,6 +790,40 @@ fn evidence_index(data: &ReportData) -> BTreeMap<String, BTreeSet<String>> {
 // ---------------------------------------------------------------------------
 // Markdown
 
+/// Still only suspected, and triage refuted it.
+fn is_refuted(finding: &Finding) -> bool {
+    finding.status == FindingStatus::Suspected
+        && finding.triage.as_ref().is_some_and(|t| t.verdict == TriageVerdict::Refuted)
+}
+
+fn push_triage(out: &mut String, triage: &TriageRecord) {
+    out.push_str("#### Triage\n\n");
+    let category = triage.category.map_or_else(String::new, |c| format!(" ({})", c.as_str()));
+    out.push_str(&format!("- Verdict: {}{category}\n", triage.verdict.as_str()));
+    out.push_str(&format!("- Anchoring: {}\n", triage.anchoring.as_str()));
+    out.push_str(&format!(
+        "- By: {} at {}\n",
+        inline(&redact_text(&triage.source)),
+        inline(&redact_text(&triage.triaged_at))
+    ));
+    if let Some(primary) = &triage.duplicate_of {
+        out.push_str(&format!("- Duplicate of: {}\n", inline(&redact_text(primary))));
+    }
+    for (label, value) in [
+        ("Reason", &triage.reason),
+        ("Attacker", &triage.attacker),
+        ("Victim", &triage.victim),
+        ("Trust boundary", &triage.trust_boundary),
+        ("Preconditions", &triage.preconditions),
+        ("Attacker-influenced input", &triage.attacker_influenced),
+    ] {
+        if !value.is_empty() {
+            out.push_str(&format!("- {label}: {}\n", inline(&redact_text(value))));
+        }
+    }
+    out.push('\n');
+}
+
 fn push_finding(
     out: &mut String,
     finding: &Finding,
@@ -845,6 +880,9 @@ fn push_finding(
     text_block(out, "Reproduction steps", &finding.reproduction_steps);
     text_block(out, "Expected result", &finding.expected_result);
 
+    if let Some(triage) = &finding.triage {
+        push_triage(out, triage);
+    }
     out.push_str("#### Negative control\n\n");
     let control = &finding.negative_control;
     out.push_str(&format!(
@@ -961,11 +999,15 @@ pub fn markdown(data: &ReportData) -> String {
             matches!(finding.status, FindingStatus::Validated | FindingStatus::Confirmed)
         })
         .collect();
-    let suspected: Vec<&Finding> = data
+    let refuted: Vec<&Finding> = data.findings.iter().filter(|finding| is_refuted(finding)).collect();
+    let mut suspected: Vec<&Finding> = data
         .findings
         .iter()
-        .filter(|finding| finding.status == FindingStatus::Suspected)
+        .filter(|finding| finding.status == FindingStatus::Suspected && !is_refuted(finding))
         .collect();
+    suspected.sort_by_key(|finding| {
+        finding.triage.as_ref().is_some_and(|t| t.anchoring == Anchoring::OffScope)
+    });
 
     // Executive summary
     out.push_str("## Executive summary\n\n");
@@ -1009,6 +1051,12 @@ pub fn markdown(data: &ReportData) -> String {
         "- Suspected findings by effective severity: {}\n",
         severity_breakdown(&suspected)
     ));
+    if !refuted.is_empty() {
+        out.push_str(&format!(
+            "- Suspected findings refuted by triage (listed separately): {}\n",
+            refuted.len()
+        ));
+    }
     let group_count = |wanted: EffectiveStatus| {
         data.suppressions
             .iter()
@@ -1101,6 +1149,16 @@ pub fn markdown(data: &ReportData) -> String {
         out.push_str("None.\n\n");
     } else {
         for finding in &suspected {
+            push_finding(&mut out, finding, &data.suppressions, now);
+        }
+    }
+    if !refuted.is_empty() {
+        out.push_str("### Considered and refuted\n\n");
+        out.push_str(
+            "Candidates an adversarial triage refuted. Each can be sent to validation with \
+             `dani cyber requeue <id> --reason <why>`.\n\n",
+        );
+        for finding in &refuted {
             push_finding(&mut out, finding, &data.suppressions, now);
         }
     }
@@ -1632,6 +1690,15 @@ pub fn sarif(data: &ReportData) -> Value {
                 "createdAt": redact_text(&finding.created_at),
                 "updatedAt": redact_text(&finding.updated_at),
             });
+            if let Some(triage) = &finding.triage {
+                properties["triage"] = json!({
+                    "verdict": triage.verdict.as_str(),
+                    "anchoring": triage.anchoring.as_str(),
+                    "reason": redact_text(&triage.reason),
+                    "triagedAt": redact_text(&triage.triaged_at),
+                    "operatorOverride": triage.operator_override.is_some(),
+                });
+            }
             if !finding.duplicate_of.trim().is_empty() {
                 properties["duplicateOf"] = json!(redact_text(&finding.duplicate_of));
             }
@@ -1842,6 +1909,43 @@ mod tests {
              max_concurrency = 2\n",
         )
         .expect("fixture scope parses")
+    }
+
+    #[test]
+    fn refuted_candidates_are_listed_with_their_reason() {
+        let dir = fixture_dir("refuted");
+        let triage = TriageRecord {
+            verdict: TriageVerdict::Refuted,
+            reason: "the query is parameterized".into(),
+            category: Some(crate::triage::RefuteCategory::MitigationPresent),
+            duplicate_of: None,
+            attacker: "anonymous".into(),
+            victim: "users".into(),
+            trust_boundary: "http".into(),
+            preconditions: "none".into(),
+            attacker_influenced: "yes".into(),
+            anchoring: Anchoring::InScope,
+            source: "cyber-triager".into(),
+            triaged_at: "2026-12-01T10:00:00+00:00".into(),
+            operator_override: None,
+        };
+        let finding = Finding {
+            id: "F-001".into(),
+            title: "refuted one".into(),
+            triage: Some(triage),
+            ..Default::default()
+        };
+        let mut data = ReportData::load(&dir, None).unwrap();
+        data.findings = vec![finding];
+        let text = markdown(&data);
+        let (before, section) = text.split_once("### Considered and refuted").unwrap();
+        assert!(before.contains("### Suspected findings (not validated)\n\nNone."), "{before}");
+        let section = section.split("### False positives").next().unwrap();
+        for expected in ["F-001", "parameterized", "mitigation-present", "dani cyber requeue"] {
+            assert!(section.contains(expected), "{expected}: {section}");
+        }
+        let results = &sarif(&data)["runs"][0]["results"];
+        assert_eq!(results[0]["properties"]["triage"]["verdict"], "refuted");
     }
 
     fn sample_record() -> ValidationRecord {

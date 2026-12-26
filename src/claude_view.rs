@@ -597,6 +597,8 @@ fn detail(call: &ToolCall) -> String {
         }
         ToolCall::EngagementNote { .. } => call.summary(),
         ToolCall::ValidateFinding { id } => id.clone(),
+        ToolCall::TriageSave { input } => format!("{} · {}", input.id, input.verdict),
+        ToolCall::TriageFindings { .. } => call.summary(),
         // The approval sheet renders `detail` as the subject, so show the
         // full method and explicit bounds exactly as the other providers do.
         ToolCall::LoadTest { .. } => call.summary(),
@@ -676,6 +678,7 @@ fn failed(call: &ToolCall, text: &str) -> bool {
             | ToolCall::SuppressionReject { .. }
             | ToolCall::SuppressionList { .. }
             | ToolCall::SuppressionRevoke { .. } => starts(&["Engagement state error", "Error: "]),
+            ToolCall::TriageSave { .. } | ToolCall::TriageFindings { .. } => starts(&["Error: "]),
             // Only the first line is dani's; later ones quote target output.
             ToolCall::ValidateFinding { .. } => !text.lines().next().is_some_and(|line| {
                 line.starts_with("Validation V-") && line.contains(": passed; status ")

@@ -178,7 +178,7 @@ fn slot_role(worker: &str) -> Option<SlotRole> {
         "reviewer" => Some(SlotRole::Review),
         "general" => Some(SlotRole::General),
         "planner" => Some(SlotRole::Planner),
-        "cyber" | "cyber-source" | "cyber-worker" | "cyber-validator" => Some(SlotRole::Cyber),
+        "cyber" | "cyber-source" | "cyber-worker" | "cyber-triager" | "cyber-validator" => Some(SlotRole::Cyber),
         _ => None,
     }
 }
@@ -480,6 +480,7 @@ impl Task {
             .map(|space| space.cwd.clone())
             .or_else(|| self.worker.as_ref().map(|worker| worker.cwd.clone()));
         let max_requests = self.worker.as_ref().map(|worker| worker.max_requests);
+        let triage = self.worker.as_ref().and_then(|worker| worker.triage.clone());
         let task_id = self.id;
         let step = &mut self.steps[self.current];
         step.chat.get_or_insert_with(|| {
@@ -542,6 +543,9 @@ impl Task {
             && chat.request_budget.is_none()
         {
             chat.request_budget = Some(Arc::new(crate::netguard::RequestBudget::new(max)));
+        }
+        if let Some(triage) = triage {
+            chat.limit_triage(triage.diff_base, triage.max_tool_calls);
         }
         chat.mode_override = Some(main.mode());
         chat.send_prompt(text, Vec::new(), timestamp());
@@ -2066,6 +2070,7 @@ impl Board {
                 task.state == State::Queued
                     && !task.awaiting_workers
                     && self.waits_for(task).is_none()
+                    && !self.awaits_first_pass(task)
                     && fits(task.step())
             })
             .min_by_key(|&index| (!self.tasks[index].urgent, self.tasks[index].id))
@@ -7375,6 +7380,127 @@ pub mod tests {
         assert!(texts(&app, 1).contains("spawn_cyber_workers is not available to you"));
         let tools = &app.board.tasks[1].step().def.tools;
         assert!(!tools.contains(&"spawn_cyber_workers") && !tools.contains(&"validate_finding"));
+    }
+
+    #[test]
+    fn a_lead_has_candidates_refuted_by_a_bounded_triager() {
+        let (mut app, _, _) = cyber_app("triage", 1, |who, last| {
+            if who.starts_with("cyber-triager") {
+                if !last.contains("Triage these") {
+                    return "triaged".to_string();
+                }
+                let verdict = json!({
+                    "id": "F-001", "verdict": "refuted", "category": "no-path",
+                    "reason": "unreachable", "attacker": "a", "victim": "v",
+                    "trust_boundary": "b", "preconditions": "none",
+                    "attacker_influenced": "no"
+                });
+                // Over budget after one read; the shell is never available.
+                return tool_call("finding_list", json!({}))
+                    + &tool_call("finding_list", json!({}))
+                    + &tool_call("bash", json!({"command": "true"}))
+                    + &tool_call("triage_save", verdict);
+            }
+            if last.contains("Task: audit") {
+                tool_call("triage_findings", json!({"max_tool_calls": 1}))
+            } else if last.contains("All workers have ended") {
+                "final report".to_string()
+            } else {
+                "waiting".to_string()
+            }
+        });
+        let draft = crate::engagement::FindingDraft {
+            title: "candidate".into(),
+            vuln_class: "xss".into(),
+            target: "app.test".into(),
+            description: "d".into(),
+            ..Default::default()
+        };
+        let store = crate::engagement::Store::open(&app.cwd).unwrap();
+        store.save_finding(None, draft).unwrap();
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 2 && settled(app));
+
+        let triager = &app.board.tasks[1];
+        let tools = &triager.step().def.tools;
+        assert!(!tools.contains(&"bash") && !tools.contains(&"validate_finding"), "{tools:?}");
+        let text = texts(&app, 1);
+        assert!(text.contains("triage budget of 1 tool calls is spent"), "{text}");
+        assert!(text.contains("bash is"), "{text}");
+        assert_eq!(triager.state, State::Done, "{}", triager.note);
+        let finding = store.finding("F-001").unwrap();
+        let triage = finding.triage.expect("triage stored");
+        assert_eq!(triage.verdict, crate::triage::TriageVerdict::Refuted);
+        assert_eq!(app.board.tasks[0].step().report.as_deref(), Some("final report"));
+    }
+
+    #[test]
+    fn a_full_worker_fan_out_can_still_be_triaged() {
+        let shards: Vec<_> = (0..8).map(|n| shard("xss", &format!("/{n}"))).collect();
+        let (mut app, _, _) = cyber_app("triage-full", 1, move |who, last| {
+            if who.starts_with("cyber-worker") {
+                let finding = json!({"title": who, "vuln_class": "xss", "target": "app.test",
+                                     "endpoint": "/a", "description": "d"});
+                return match last.contains("Shard:") {
+                    true => tool_call("finding_save", finding),
+                    false => "done".to_string(),
+                };
+            }
+            if who.starts_with("cyber-triager") {
+                return "triaged".to_string();
+            }
+            // The triager's digest also says that all workers have ended.
+            if last.contains("[triage of ") {
+                "final report".to_string()
+            } else if last.contains("All workers have ended") {
+                tool_call("triage_findings", json!({}))
+            } else {
+                lead_script(last, &shards)
+            }
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 10 && settled(app));
+        assert_eq!(app.board.tasks[0].step().report.as_deref(), Some("final report"));
+    }
+
+    #[test]
+    fn union_passes_are_opt_in_capped_and_deduplicated() {
+        for (cap, tasks, findings) in [(20, 4, 3), (0, 2, 1)] {
+            let shards = [shard("sqli", "/login")];
+            let (mut app, asked, _) =
+                cyber_app(&format!("union-{cap}"), 1, move |who, last| {
+                    if !who.starts_with("cyber-worker") {
+                        return lead_script(last, &shards);
+                    }
+                    if !last.contains("Shard:") && !last.contains("Second look") {
+                        return "done".to_string();
+                    }
+                    let finding = json!({"title": who, "vuln_class": "sqli",
+                        "target": "app.test", "endpoint": "/login", "description": "d"});
+                    tool_call("finding_save", finding)
+                });
+            app.board.layers.cyber_dual_run = true;
+            app.board.layers.cyber_second_look = true;
+            app.board.layers.max_reviews_per_hour = cap;
+            create(&mut app, &[("audit", &["cyber"], None)]);
+            run_until(&mut app, |app| app.board.tasks.len() == tasks && settled(app));
+
+            let store = crate::engagement::Store::open(&app.cwd).unwrap();
+            let saved = store.load_findings().unwrap();
+            assert_eq!(saved.len(), findings);
+            assert_eq!(saved.iter().filter(|f| f.duplicate_of.is_empty()).count(), 1);
+            if cap == 0 {
+                assert!(texts(&app, 0).contains("Skipped a second pass"), "{}", texts(&app, 0));
+                continue;
+            }
+            let second = &app.board.tasks[2].step().def.tools;
+            assert!(!second.contains(&"coverage_claim") && !second.contains(&"finding_list"));
+            // The second look starts only after both passes ended.
+            let asked = asked.lock().unwrap();
+            let last_pass = asked.iter().rposition(|(_, text)| text.contains("Shard:")).unwrap();
+            let look = asked.iter().position(|(_, text)| text.contains("Second look")).unwrap();
+            assert!(look > last_pass);
+        }
     }
 
     #[test]
