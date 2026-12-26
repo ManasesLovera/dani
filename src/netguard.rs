@@ -321,6 +321,34 @@ impl NetGuard {
         Ok(CheckedTarget { url: None, host: normalized, host_string, port, addrs })
     }
 
+    /// Checks a host without restricting a port (for portless tools such as
+    /// ping): scope host rules, exclusions, DNS resolution and IP policy, but
+    /// no port check.
+    pub fn check_host(&self, raw_host: &str) -> Result<CheckedTarget, String> {
+        let scope = self.scope_or_denial()?;
+        let normalized = crate::scope::normalize_host(raw_host)?;
+        match &normalized {
+            NormalizedHost::Ip(ip) => {
+                if scope.ip_excluded(*ip) {
+                    return Err(format!("address {ip} is excluded by the engagement scope"));
+                }
+                if !scope.ip_allowed(*ip) {
+                    return Err(format!("address {ip} is not in the engagement scope"));
+                }
+            }
+            NormalizedHost::Name(name) => {
+                if scope.name_excluded(name) {
+                    return Err(format!("host {name:?} is excluded by the engagement scope"));
+                }
+                if !scope.name_allowed(name) {
+                    return Err(format!("host {name:?} is not in the engagement scope"));
+                }
+            }
+        }
+        let (host_string, addrs) = self.resolve_target(scope, &normalized, 0)?;
+        Ok(CheckedTarget { url: None, host: normalized, host_string, port: 0, addrs })
+    }
+
     /// Resolves and validates every address; any bad address rejects the
     /// whole target. The returned addresses are pinned for the connection.
     fn resolve_target(

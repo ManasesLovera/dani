@@ -2919,15 +2919,15 @@ mod tests {
 
         // Manual mode still confirms an allowlisted command.
         chat.mode_override = Some("manual");
-        queue(&mut chat, "nmap -sV 203.0.113.10");
+        queue(&mut chat, "nmap -sV -p 80 203.0.113.10");
         assert_eq!(
             chat.pending_tool.as_ref().map(|call| call.summary()),
-            Some("bash: nmap -sV 203.0.113.10".to_string())
+            Some("bash: nmap -sV -p 80 203.0.113.10".to_string())
         );
 
         // Out of scope is denied before any mode confirmation.
         chat.pending_tool = None;
-        queue(&mut chat, "nmap -sV 198.51.100.5");
+        queue(&mut chat, "nmap -sV -p 80 198.51.100.5");
         assert!(chat.pending_tool.is_none());
         let blocked = last_tool(&chat);
         assert!(
@@ -2939,7 +2939,7 @@ mod tests {
         // The second compound command is denied even though curl alone would
         // be confirmed and its target is in scope.
         chat.pending_tool = None;
-        queue(&mut chat, "nmap -sV 203.0.113.10; curl http://203.0.113.10/");
+        queue(&mut chat, "nmap -sV -p 80 203.0.113.10; curl http://203.0.113.10/");
         assert!(chat.pending_tool.is_none());
         let blocked = last_tool(&chat);
         assert!(blocked.contains("not in the approval allowlist"), "{blocked}");
@@ -2976,7 +2976,7 @@ mod tests {
         broken.mode_override = Some("auto");
         let parsed = tools::parse(&tools::canonical_block(
             "bash",
-            &serde_json::json!({"command": "nmap -sV 203.0.113.10"}),
+            &serde_json::json!({"command": "nmap -sV -p 80 203.0.113.10"}),
         ))
         .unwrap();
         broken.tool_queue = parsed.calls.into();
