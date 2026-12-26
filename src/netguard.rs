@@ -182,6 +182,9 @@ pub struct NetGuard {
     state: GuardState,
     resolver: Arc<dyn Resolver>,
     approval: crate::approval::Rules,
+    /// Pinned operational governor (budgets, rate limits, kill switch,
+    /// audit). Set when the guard is loaded from a trusted engagement.
+    governor: Option<crate::governor::Governor>,
 }
 
 impl NetGuard {
@@ -191,6 +194,7 @@ impl NetGuard {
             state: GuardState::Closed,
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            governor: None,
         }
     }
 
@@ -200,6 +204,7 @@ impl NetGuard {
             state: GuardState::Source,
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            governor: None,
         }
     }
 
@@ -209,6 +214,7 @@ impl NetGuard {
             state: GuardState::Targeted(Arc::new(scope)),
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            governor: None,
         }
     }
 
@@ -233,8 +239,47 @@ impl NetGuard {
     pub fn for_cyber_in(cwd: &Path, state_root: &Path) -> Result<NetGuard, String> {
         match Engagement::load_trusted_in(state_root, cwd)? {
             None => Ok(NetGuard::closed()),
-            Some(engagement) => Ok(NetGuard::from_engagement(&engagement)),
+            Some(engagement) => {
+                let governor = crate::governor::Governor::new(cwd, state_root, &engagement)?;
+                let mut guard = NetGuard::from_engagement(&engagement);
+                guard.governor = Some(governor);
+                Ok(guard)
+            }
         }
+    }
+
+    /// The pinned operational governor, when loaded from a trusted
+    /// engagement.
+    pub fn governor(&self) -> Option<&crate::governor::Governor> {
+        self.governor.as_ref()
+    }
+
+    fn note_scope_violation(&self, reason: &str) {
+        if let Some(governor) = &self.governor {
+            governor.record_scope_violation(reason);
+        }
+    }
+
+    /// Asks the governor for a request slot (budget, rate, concurrency,
+    /// kill switch) and sleeps the configured jitter. Returns the held
+    /// admission; dropping it releases the concurrency slot.
+    fn admit_network(
+        &self,
+        host: &str,
+        method: &str,
+        target: &str,
+    ) -> Result<Option<crate::governor::RequestAdmission>, String> {
+        let Some(governor) = &self.governor else {
+            return Ok(None);
+        };
+        let admission = governor
+            .admit_request(host, method, target)
+            .map_err(|err| format!("Blocked by governor: {err}"))?;
+        let jitter = admission.jitter();
+        if !jitter.is_zero() {
+            std::thread::sleep(jitter);
+        }
+        Ok(Some(admission))
     }
 
     /// Replaces the resolver (tests use a fake to avoid real DNS).
@@ -388,8 +433,14 @@ impl NetGuard {
     /// Builds an HTTP client pinned to the validated addresses, with
     /// redirects disabled and environment proxies ignored.
     pub fn client_for(&self, raw_url: &str, method: &str) -> Result<(Client, Url), String> {
-        let checked = self.check_url(raw_url, method)?;
+        let checked = self.check_url(raw_url, method).map_err(|err| {
+            self.note_scope_violation(&err);
+            err
+        })?;
         let url = checked.url.clone().expect("check_url sets the URL");
+        // Admit the request before building the client; the concurrency slot
+        // is released when this call returns (one request per client_for).
+        let _admission = self.admit_network(&checked.host_string, method, raw_url)?;
         let client = build_client(&checked, Duration::from_secs(30), None)?;
         Ok((client, url))
     }
@@ -400,12 +451,14 @@ impl NetGuard {
         let mut current = raw_url.to_string();
         for hop in 0..=MAX_REDIRECTS {
             let checked = self.check_url(&current, "GET").map_err(|err| {
+                self.note_scope_violation(&err);
                 if hop == 0 {
                     err
                 } else {
                     format!("redirect to {current} blocked: {err}")
                 }
             })?;
+            let _admission = self.admit_network(&checked.host_string, "GET", &current)?;
             let url = checked.url.clone().expect("check_url sets the URL");
             let client = build_client(&checked, Duration::from_secs(30), Some(user_agent))?;
             let response = client
@@ -757,6 +810,7 @@ fn handle_connect(mut client: UnixStream, target: &str, guard: &NetGuard) {
     let checked = match guard.check_host_port(host, port) {
         Ok(checked) => checked,
         Err(err) => {
+            guard.note_scope_violation(&err);
             let _ = send_error(&mut client, 403, &err);
             return;
         }
@@ -764,6 +818,7 @@ fn handle_connect(mut client: UnixStream, target: &str, guard: &NetGuard) {
     if let Some(scope) = guard.scope()
         && (scope.paths_restricted() || scope.methods_restricted())
     {
+        guard.note_scope_violation("CONNECT tunnels cannot enforce path or method scope");
         let _ = send_error(
             &mut client,
             403,
@@ -772,6 +827,14 @@ fn handle_connect(mut client: UnixStream, target: &str, guard: &NetGuard) {
         );
         return;
     }
+    let _admission = match guard.admit_network(&checked.host_string, "CONNECT", target) {
+        Ok(admission) => admission,
+        Err(err) => {
+            let status = if err.contains("rate limit") { 429 } else { 403 };
+            let _ = send_error(&mut client, status, &err);
+            return;
+        }
+    };
     let upstream = match connect_any(&checked.addrs) {
         Ok(stream) => stream,
         Err(err) => {
@@ -1005,6 +1068,7 @@ fn handle_forward(
     let checked = match guard.check_url(target, method) {
         Ok(checked) => checked,
         Err(err) => {
+            guard.note_scope_violation(&err);
             let _ = send_error(&mut client, 403, &err);
             return;
         }
@@ -1018,6 +1082,14 @@ fn handle_forward(
         Ok(framing) => framing,
         Err(err) => {
             let _ = send_error(&mut client, 400, &err);
+            return;
+        }
+    };
+    let _admission = match guard.admit_network(&checked.host_string, method, target) {
+        Ok(admission) => admission,
+        Err(err) => {
+            let status = if err.contains("rate limit") { 429 } else { 403 };
+            let _ = send_error(&mut client, status, &err);
             return;
         }
     };

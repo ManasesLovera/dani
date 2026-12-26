@@ -606,9 +606,10 @@ fn approve_task(board: &mut Board, task: usize, approve: bool) -> Result<String,
     };
     let name = call.name();
     if approve {
-        chat.run_tool(call);
+        chat.approve_tool(call);
         Ok(format!("Approved {name}."))
     } else {
+        chat.record_user_denial(&call);
         chat.push_tool_result(format!("User denied {name}."));
         chat.advance_tools();
         Ok(format!("Denied {name}."))

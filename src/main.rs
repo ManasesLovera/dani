@@ -8,6 +8,7 @@ mod compact;
 mod config;
 mod conversation;
 mod engagement;
+mod governor;
 mod guard;
 mod herdr;
 mod images;
@@ -20,6 +21,7 @@ mod netguard;
 mod process;
 mod question;
 mod question_view;
+mod ratelimit;
 mod runner;
 mod sandbox;
 mod scope;
@@ -113,6 +115,21 @@ enum CyberAction {
     /// Show the trusted engagement path and mode for a project.
     Show {
         /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+    },
+    /// Engage the cyber kill switch: stop one engagement (with --project)
+    /// or every cyber engagement and worker (without it).
+    Stop {
+        /// Project folder whose engagement is stopped; omit to stop every
+        /// cyber engagement with the global STOP flag.
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+    },
+    /// Release the cyber kill switch flag (one project, or globally).
+    Resume {
+        /// Project folder whose engagement flag is cleared; omit to clear
+        /// the global STOP flag.
         #[arg(long)]
         project: Option<std::path::PathBuf>,
     },
@@ -287,6 +304,40 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
             );
             Ok(())
         }
+        CyberAction::Stop { project } => {
+            let state = scope::default_state_root();
+            match project {
+                Some(project) => {
+                    let project = resolve_project(Some(project))?;
+                    let path = governor::set_engagement_stop(&state, &project)?;
+                    println!(
+                        "Stopped cyber engagement for {}: {}",
+                        project.display(),
+                        path.display()
+                    );
+                }
+                None => {
+                    let path = governor::set_global_stop(&state)?;
+                    println!("Stopped every cyber engagement: {}", path.display());
+                }
+            }
+            Ok(())
+        }
+        CyberAction::Resume { project } => {
+            let state = scope::default_state_root();
+            match project {
+                Some(project) => {
+                    let project = resolve_project(Some(project))?;
+                    governor::clear_engagement_stop(&state, &project)?;
+                    println!("Resumed cyber engagement for {}", project.display());
+                }
+                None => {
+                    governor::clear_global_stop(&state)?;
+                    println!("Resumed every cyber engagement");
+                }
+            }
+            Ok(())
+        }
         CyberAction::Show { project } => {
             let project = resolve_project(project)?;
             let path = scope::trusted_engagement_path(&project);
@@ -301,6 +352,16 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
                             scope::Mode::Greybox => "greybox",
                         }
                     );
+                    let state = scope::default_state_root();
+                    if governor::global_stop_active(&state) {
+                        println!("global kill switch = active ({})", governor::global_stop_path(&state).display());
+                    }
+                    if governor::engagement_stop_active(&state, &project) {
+                        println!(
+                            "engagement kill switch = active ({})",
+                            governor::engagement_stop_path(&state, &project).display()
+                        );
+                    }
                     Ok(())
                 }
                 Ok(None) => {
@@ -489,6 +550,26 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Cyber { action: CyberAction::Show { .. } })
+        ));
+        let cli = Cli::try_parse_from(["dani", "cyber", "stop"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Stop { project: None } })
+        ));
+        let cli = Cli::try_parse_from(["dani", "cyber", "stop", "--project", "/tmp/p"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Stop { project: Some(_) } })
+        ));
+        let cli = Cli::try_parse_from(["dani", "cyber", "resume"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Resume { project: None } })
+        ));
+        let cli = Cli::try_parse_from(["dani", "cyber", "resume", "--project", "/tmp/p"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Resume { project: Some(_) } })
         ));
     }
 

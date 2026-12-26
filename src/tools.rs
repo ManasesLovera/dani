@@ -1910,6 +1910,15 @@ fn search_client(
     }
 }
 
+/// The Exa endpoint `search_web` uses with the current environment; the
+/// conversation pre-checks it against the engagement scope when stopped.
+pub fn search_url() -> &'static str {
+    match std::env::var("EXA_API_KEY") {
+        Ok(key) if !key.trim().is_empty() => "https://api.exa.ai/search",
+        _ => "https://mcp.exa.ai/mcp",
+    }
+}
+
 /// Search through the paid Exa API, used when `EXA_API_KEY` is set.
 fn run_search_api(
     query: &str,
@@ -1917,7 +1926,7 @@ fn run_search_api(
     key: &str,
     guard: Option<&crate::netguard::NetGuard>,
 ) -> String {
-    let url = "https://api.exa.ai/search";
+    let url = search_url();
     let client = match search_client(url, guard) {
         Ok(client) => client,
         Err(err) => return err,
@@ -1983,7 +1992,7 @@ fn run_search_anonymous(
     num_results: usize,
     guard: Option<&crate::netguard::NetGuard>,
 ) -> String {
-    let url = "https://mcp.exa.ai/mcp";
+    let url = search_url();
     let client = match search_client(url, guard) {
         Ok(client) => client,
         Err(err) => return err,
