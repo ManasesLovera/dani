@@ -48,6 +48,11 @@ pub enum ToolCall {
         glob: Option<String>,
         ignore_case: bool,
     },
+    /// Loads a cyber playbook from the skill library by name or query.
+    LoadSkill {
+        name: Option<String>,
+        query: Option<String>,
+    },
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
     /// Read-only cyber tool inventory: detects host and sandbox tools and
@@ -91,7 +96,57 @@ pub enum ToolCall {
     ListTasks,
     StopTask { task: usize },
     DeleteTask { tasks: Vec<usize> },
+    /// Cyber-only persistent engagement state tools (T5).
+    FindingSave {
+        /// Existing finding id (`F-001`) to update; None creates a new one.
+        id: Option<String>,
+        title: String,
+        vuln_class: String,
+        target: String,
+        endpoint: Option<String>,
+        parameter: Option<String>,
+        severity: Option<String>,
+        status: Option<String>,
+        description: String,
+        evidence: Option<String>,
+        poc: Option<String>,
+    },
+    FindingList {
+        status: Option<String>,
+        vuln_class: Option<String>,
+        target: Option<String>,
+        limit: Option<usize>,
+    },
+    CoverageMark {
+        target: String,
+        endpoint: Option<String>,
+        parameter: Option<String>,
+        vuln_class: String,
+        status: Option<String>,
+        note: Option<String>,
+    },
+    CoverageList {
+        target: Option<String>,
+        endpoint: Option<String>,
+        parameter: Option<String>,
+        vuln_class: Option<String>,
+        status: Option<String>,
+        limit: Option<usize>,
+    },
+    EngagementNote { note: String },
+    BudgetStatus,
 }
+
+/// Tools that read or change persistent engagement state. They are only
+/// granted to cyber profiles.
+pub const ENGAGEMENT_TOOLS: [&str; 6] = [
+    "finding_save",
+    "finding_list",
+    "coverage_mark",
+    "coverage_list",
+    "engagement_note",
+    "budget_status",
+];
 
 /// A task as the main agent asks for it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -116,6 +171,7 @@ impl ToolCall {
             ToolCall::FetchWeb { .. } => "fetch_web",
             ToolCall::Glob { .. } => "glob",
             ToolCall::Grep { .. } => "grep",
+            ToolCall::LoadSkill { .. } => "load_skill",
             ToolCall::AskUser { .. } => "ask_user",
             ToolCall::CheckTools { .. } => "check_tools",
             ToolCall::SpawnAgent { .. } => "spawn_agent",
@@ -126,7 +182,26 @@ impl ToolCall {
             ToolCall::ListTasks => "list_tasks",
             ToolCall::StopTask { .. } => "stop_task",
             ToolCall::DeleteTask { .. } => "delete_task",
+            ToolCall::FindingSave { .. } => "finding_save",
+            ToolCall::FindingList { .. } => "finding_list",
+            ToolCall::CoverageMark { .. } => "coverage_mark",
+            ToolCall::CoverageList { .. } => "coverage_list",
+            ToolCall::EngagementNote { .. } => "engagement_note",
+            ToolCall::BudgetStatus => "budget_status",
         }
+    }
+
+    /// True for the cyber-only engagement state tools.
+    pub fn is_engagement_tool(&self) -> bool {
+        matches!(
+            self,
+            ToolCall::FindingSave { .. }
+                | ToolCall::FindingList { .. }
+                | ToolCall::CoverageMark { .. }
+                | ToolCall::CoverageList { .. }
+                | ToolCall::EngagementNote { .. }
+                | ToolCall::BudgetStatus
+        )
     }
 
     /// Handled by the task board instead of `execute`.
@@ -199,6 +274,11 @@ impl ToolCall {
                 }
                 text
             }
+            ToolCall::LoadSkill { name, query } => match (name, query) {
+                (Some(name), _) => format!("load_skill: {name}"),
+                (None, Some(query)) => format!("load_skill: query {query:?}"),
+                (None, None) => "load_skill".to_string(),
+            },
             ToolCall::AskUser { questions } => {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
@@ -243,6 +323,51 @@ impl ToolCall {
                 let ids: Vec<String> = tasks.iter().map(usize::to_string).collect();
                 format!("delete_task: {}", ids.join(", "))
             }
+            ToolCall::FindingSave { id, title, .. } => match (id.as_deref(), title.as_str()) {
+                (Some(id), title) if !title.is_empty() => format!("finding_save: {id} — {title}"),
+                (Some(id), _) => format!("finding_save: {id}"),
+                (None, title) => format!("finding_save: {title}"),
+            },
+            ToolCall::FindingList { status, vuln_class, target, .. } => {
+                let mut parts = Vec::new();
+                if let Some(status) = status {
+                    parts.push(format!("status={status}"));
+                }
+                if let Some(vuln_class) = vuln_class {
+                    parts.push(format!("class={vuln_class}"));
+                }
+                if let Some(target) = target {
+                    parts.push(format!("target={target}"));
+                }
+                if parts.is_empty() {
+                    "finding_list".to_string()
+                } else {
+                    format!("finding_list: {}", parts.join(" "))
+                }
+            }
+            ToolCall::CoverageMark { target, vuln_class, status, .. } => {
+                let status = status.as_deref().unwrap_or("tested");
+                format!("coverage_mark: {target} {vuln_class} ({status})")
+            }
+            ToolCall::CoverageList { status, vuln_class, target, .. } => {
+                let mut parts = Vec::new();
+                if let Some(status) = status {
+                    parts.push(format!("status={status}"));
+                }
+                if let Some(vuln_class) = vuln_class {
+                    parts.push(format!("class={vuln_class}"));
+                }
+                if let Some(target) = target {
+                    parts.push(format!("target={target}"));
+                }
+                if parts.is_empty() {
+                    "coverage_list".to_string()
+                } else {
+                    format!("coverage_list: {}", parts.join(" "))
+                }
+            }
+            ToolCall::EngagementNote { note } => format!("engagement_note: {}", brief(note)),
+            ToolCall::BudgetStatus => "budget_status".to_string(),
         }
     }
 }
@@ -605,6 +730,15 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         },
+        "load_skill" => ToolCall::LoadSkill {
+            name: line(args, "name"),
+            query: args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+                .map(str::to_string),
+        },
         "ask_user" | "question" => ToolCall::AskUser {
             questions: question::from_args(args)?,
         },
@@ -682,21 +816,79 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
         "delete_task" => ToolCall::DeleteTask {
             tasks: args.get("tasks")?.as_array()?.iter().map(number).collect::<Option<_>>()?,
         },
+        "finding_save" => ToolCall::FindingSave {
+            id: opt_str(args, "id"),
+            title: line(args, "title")?,
+            vuln_class: line(args, "vuln_class")?,
+            target: line(args, "target")?,
+            endpoint: opt_str(args, "endpoint"),
+            parameter: opt_str(args, "parameter"),
+            severity: opt_str(args, "severity"),
+            status: opt_str(args, "status"),
+            description: args
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|description| !description.is_empty())?
+                .to_string(),
+            evidence: opt_str(args, "evidence"),
+            poc: opt_str(args, "poc"),
+        },
+        "finding_list" => ToolCall::FindingList {
+            status: opt_str(args, "status"),
+            vuln_class: opt_str(args, "vuln_class"),
+            target: opt_str(args, "target"),
+            limit: opt_usize(args, "limit"),
+        },
+        "coverage_mark" => ToolCall::CoverageMark {
+            target: line(args, "target").or_else(|| line(args, "host"))?,
+            endpoint: opt_str(args, "endpoint"),
+            parameter: opt_str(args, "parameter"),
+            vuln_class: line(args, "vuln_class")?,
+            status: opt_str(args, "status"),
+            note: opt_str(args, "note"),
+        },
+        "coverage_list" => ToolCall::CoverageList {
+            target: opt_str(args, "target"),
+            endpoint: opt_str(args, "endpoint"),
+            parameter: opt_str(args, "parameter"),
+            vuln_class: opt_str(args, "vuln_class"),
+            status: opt_str(args, "status"),
+            limit: opt_usize(args, "limit"),
+        },
+        "engagement_note" => ToolCall::EngagementNote {
+            note: args
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|note| !note.is_empty())?
+                .to_string(),
+        },
+        "budget_status" => ToolCall::BudgetStatus,
         _ => return None,
     };
     Some(call)
 }
 
 /// JSON schemas for native (OpenAI-style) function calling. `only` limits them
-/// to what an agent may use.
+/// to what an agent may use; `None` (the main chat) leaves out the cyber-only
+/// engagement state tools.
 pub fn schemas(only: Option<&[&str]>) -> Value {
     let mut all = all_schemas();
-    if let (Some(only), Some(list)) = (only, all.as_array_mut()) {
-        list.retain(|tool| {
-            tool.pointer("/function/name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| only.contains(&name))
-        });
+    if let Some(list) = all.as_array_mut() {
+        match only {
+            Some(only) => list.retain(|tool| {
+                tool.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| only.contains(&name))
+            }),
+            None => list.retain(|tool| {
+                !tool
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| ENGAGEMENT_TOOLS.contains(&name))
+            }),
+        }
     }
     all
 }
@@ -758,6 +950,17 @@ fn all_schemas() -> Value {
                 "ignore_case": {"type": "boolean"},
             }),
             &["pattern"]),
+        tool("load_skill",
+            "Load a cybersecurity playbook (Markdown skill) by name, or search the skill \
+             library with keywords or tags when unsure of the name. Skills cover \
+             vulnerability classes, stacks, tool syntax, scenario playbooks, negative \
+             controls, CVSS and report templates; project and user skills replace built-ins \
+             of the same name. Load only the skills you need.",
+            json!({
+                "name": {"type": "string", "description": "Exact skill name such as `authz`, `ssrf` or `injection-sql`; case, a directory prefix and `.md` are ignored."},
+                "query": {"type": "string", "description": "Keywords or tags when the name is unknown, such as `ssrf`, `sql injection` or `report template`. Returns matching skill names when several fit."},
+            }),
+            &[]),
         tool("ask_user",
             "Ask the user 1 to 4 multiple-choice questions and wait for the answers. Only for \
              decisions that block the work and are the user's to make. A free-text choice is \
@@ -917,6 +1120,70 @@ fn all_schemas() -> Value {
                 },
             }),
             &["tasks"]),
+        tool("finding_save",
+            "Save a finding to the engagement findings ledger (`findings.jsonl`), which survives \
+             context loss. Omit `id` to create a new finding with the next stable `F-NNN` id. \
+             Pass an existing `id` to update it in place, keeping its id and creation time. \
+             Optional fields replace the stored value when given and are kept on update when \
+             omitted.",
+            json!({
+                "id": {"type": "string", "description": "Existing finding id to update, such as `F-001`; leave out to create a new finding."},
+                "title": {"type": "string", "description": "Short one-line title."},
+                "vuln_class": {"type": "string", "description": "Vulnerability class, such as `sql-injection` or `xss`."},
+                "target": {"type": "string", "description": "Target host or component."},
+                "endpoint": {"type": "string", "description": "Path or location, such as `/login`."},
+                "parameter": {"type": "string", "description": "Affected parameter, when one applies."},
+                "severity": {"type": "string", "description": "Severity token, such as `low`, `medium`, `high` or `critical`."},
+                "status": {"type": "string", "description": "Lifecycle status, such as `suspected` (default), `confirmed`, `validated` or `false-positive`."},
+                "description": {"type": "string", "description": "What the issue is, how it is triggered and its realistic impact."},
+                "evidence": {"type": "string", "description": "Reference to an evidence file under `evidence/`, relative to the engagement directory."},
+                "poc": {"type": "string", "description": "Reference to a PoC file under `pocs/` or the command that reproduces it."},
+            }),
+            &["title", "vuln_class", "target", "description"]),
+        tool("finding_list",
+            "List saved findings from the engagement ledger, newest last, optionally filtered. \
+             Use it before saving to avoid duplicates and to recover ids after context loss.",
+            json!({
+                "status": {"type": "string", "description": "Only findings with this status."},
+                "vuln_class": {"type": "string", "description": "Only findings of this vulnerability class."},
+                "target": {"type": "string", "description": "Only findings for this target."},
+                "limit": {"type": "integer", "description": "Most findings to return, from 1 to 100; default 20."},
+            }),
+            &[]),
+        tool("coverage_mark",
+            "Mark one cell of the coverage ledger, keyed by the normalized tuple (target, \
+             endpoint, parameter, vuln_class) in `coverage.jsonl`. Marking the same normalized \
+             key again updates its status and note instead of adding a duplicate; the stable \
+             `C-...` id and creation time are kept.",
+            json!({
+                "target": {"type": "string", "description": "Target host or component; `host` is accepted too."},
+                "endpoint": {"type": "string", "description": "Path or location; omit or leave empty when not applicable."},
+                "parameter": {"type": "string", "description": "Parameter tested; omit or leave empty when none."},
+                "vuln_class": {"type": "string", "description": "Vulnerability class tested, such as `sql-injection`."},
+                "status": {"type": "string", "description": "Coverage status token, such as `tested` (default), `planned` or `skipped`."},
+                "note": {"type": "string", "description": "Short note about the result or remaining work."},
+            }),
+            &["target", "vuln_class"]),
+        tool("coverage_list",
+            "List entries from the coverage ledger, optionally filtered by normalized target, \
+             endpoint, parameter, vulnerability class or status. Use it to find gaps.",
+            json!({
+                "target": {"type": "string", "description": "Only entries for this target."},
+                "endpoint": {"type": "string", "description": "Only entries for this endpoint."},
+                "parameter": {"type": "string", "description": "Only entries for this parameter."},
+                "vuln_class": {"type": "string", "description": "Only entries of this vulnerability class."},
+                "status": {"type": "string", "description": "Only entries with this status."},
+                "limit": {"type": "integer", "description": "Most entries to return, from 1 to 200; default 50."},
+            }),
+            &[]),
+        tool("engagement_note",
+            "Append a timestamped note to the engagement `notes.md`, which survives context loss.",
+            json!({"note": {"type": "string", "description": "Note to append; one concise entry."}}),
+            &["note"]),
+        tool("budget_status",
+            "Show the engagement budget counters (time spent, requests, rate tokens and tool \
+             calls) from `budget.json`.",
+            json!({}), &[]),
     ])
 }
 
@@ -935,6 +1202,15 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         ToolCall::Grep { pattern, path, glob, ignore_case } => {
             run_grep(cwd, pattern, path.as_deref(), glob.as_deref(), *ignore_case)
         }
+        ToolCall::LoadSkill { name, query } => {
+            crate::skills::execute(name.as_deref(), query.as_deref(), cwd)
+        }
+        ToolCall::FindingSave { .. }
+        | ToolCall::FindingList { .. }
+        | ToolCall::CoverageMark { .. }
+        | ToolCall::CoverageList { .. }
+        | ToolCall::EngagementNote { .. }
+        | ToolCall::BudgetStatus => run_engagement(call, cwd),
         ToolCall::AskUser { .. } => question::DECLINED.to_string(),
         ToolCall::CheckTools { scenario, tools } => crate::toolchain::execute_check_tools(
             cwd,
@@ -945,6 +1221,212 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         ),
         _ => format!("{} is not available here.", call.name()),
     }
+}
+
+/// Runs the cyber-only engagement state tools against the working
+/// directory's `.dani/cyber/<engagement-id>/` state.
+fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
+    let store = match crate::engagement::Store::open(cwd) {
+        Ok(store) => store,
+        Err(err) => return format!("Engagement state error: {err}"),
+    };
+    match call {
+        ToolCall::FindingSave {
+            id,
+            title,
+            vuln_class,
+            target,
+            endpoint,
+            parameter,
+            severity,
+            status,
+            description,
+            evidence,
+            poc,
+        } => {
+            let draft = crate::engagement::FindingDraft {
+                title: title.clone(),
+                vuln_class: vuln_class.clone(),
+                target: target.clone(),
+                endpoint: endpoint.clone(),
+                parameter: parameter.clone(),
+                severity: severity.clone(),
+                status: status.clone(),
+                description: description.clone(),
+                evidence: evidence.clone(),
+                poc: poc.clone(),
+            };
+            match store.save_finding(id.as_deref(), draft) {
+                Ok((finding, created)) => format!(
+                    "{} finding {}: {}",
+                    if created { "Saved" } else { "Updated" },
+                    finding.id,
+                    finding.title
+                ),
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
+        ToolCall::FindingList { status, vuln_class, target, limit } => {
+            let filter = crate::engagement::FindingFilter {
+                status: status.clone(),
+                vuln_class: vuln_class.clone(),
+                target: target.clone(),
+            };
+            match store.load_findings() {
+                Ok(findings) => {
+                    let matched: Vec<&crate::engagement::Finding> =
+                        findings.iter().filter(|finding| filter.matches(finding)).collect();
+                    if matched.is_empty() {
+                        return "No findings.".to_string();
+                    }
+                    let limit = limit.unwrap_or(20).clamp(1, 100);
+                    let total = matched.len();
+                    let mut lines: Vec<String> =
+                        matched.iter().take(limit).map(|finding| finding_line(finding)).collect();
+                    if total > limit {
+                        lines.push(format!("… ({} more findings not shown)", total - limit));
+                    }
+                    lines.join("\n")
+                }
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
+        ToolCall::CoverageMark { target, endpoint, parameter, vuln_class, status, note } => {
+            let mark = crate::engagement::CoverageMark {
+                target: target.clone(),
+                endpoint: endpoint.clone(),
+                parameter: parameter.clone(),
+                vuln_class: vuln_class.clone(),
+                status: status.clone(),
+                note: note.clone(),
+            };
+            match store.mark_coverage(mark) {
+                Ok((entry, created)) => format!(
+                    "{} coverage: {}",
+                    if created { "Marked" } else { "Updated" },
+                    coverage_line(&entry)
+                ),
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
+        ToolCall::CoverageList { target, endpoint, parameter, vuln_class, status, limit } => {
+            let filter = crate::engagement::CoverageFilter {
+                target: target.clone(),
+                endpoint: endpoint.clone(),
+                parameter: parameter.clone(),
+                vuln_class: vuln_class.clone(),
+                status: status.clone(),
+            };
+            match store.load_coverage() {
+                Ok(entries) => {
+                    let matched: Vec<&crate::engagement::CoverageEntry> =
+                        entries.iter().filter(|entry| filter.matches(entry)).collect();
+                    if matched.is_empty() {
+                        return "No coverage entries.".to_string();
+                    }
+                    let limit = limit.unwrap_or(50).clamp(1, 200);
+                    let total = matched.len();
+                    let mut lines: Vec<String> =
+                        matched.iter().take(limit).map(|entry| coverage_line(entry)).collect();
+                    if total > limit {
+                        lines.push(format!(
+                            "… ({} more coverage entries not shown)",
+                            total - limit
+                        ));
+                    }
+                    lines.join("\n")
+                }
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
+        ToolCall::EngagementNote { note } => match store.append_note(note) {
+            Ok(()) => match store.notes() {
+                Ok(notes) => format!(
+                    "Saved note to notes.md ({} notes).",
+                    notes.lines().filter(|line| line.trim_start().starts_with("- ")).count()
+                ),
+                Err(_) => "Saved note to notes.md.".to_string(),
+            },
+            Err(err) => format!("Engagement state error: {err}"),
+        },
+        ToolCall::BudgetStatus => match store.budget() {
+            Ok(budget) => {
+                let now = crate::engagement::unix_now();
+                format!(
+                    "Engagement budget:\n  started_at: {} (unix seconds)\n  time_spent_secs: {} \
+                     (elapsed {})\n  requests: {}\n  rate_tokens: {}\n  tool_calls: {}",
+                    budget.started_at,
+                    budget.time_spent_secs,
+                    budget.elapsed_secs(now),
+                    budget.requests,
+                    budget.rate_tokens,
+                    budget.tool_calls
+                )
+            }
+            Err(err) => format!("Engagement state error: {err}"),
+        },
+        _ => format!("{} is not available here.", call.name()),
+    }
+}
+
+fn finding_line(finding: &crate::engagement::Finding) -> String {
+    let mut text = format!("{} [{}] {}", finding.id, finding.status, finding.vuln_class);
+    if !finding.target.is_empty() {
+        text.push(' ');
+        text.push_str(&finding.target);
+    }
+    append_endpoint(&mut text, &finding.endpoint);
+    if !finding.parameter.is_empty() {
+        text.push_str(&format!(" param={}", finding.parameter));
+    }
+    if !finding.severity.is_empty() {
+        text.push_str(&format!(" severity={}", finding.severity));
+    }
+    text.push_str(&format!(" — {}", preview(&finding.title, 100)));
+    text
+}
+
+fn coverage_line(entry: &crate::engagement::CoverageEntry) -> String {
+    let mut text = format!("{} [{}] {}", entry.id, entry.status, entry.target);
+    append_endpoint(&mut text, &entry.endpoint);
+    if !entry.parameter.is_empty() {
+        text.push_str(&format!(" param={}", entry.parameter));
+    }
+    text.push(' ');
+    text.push_str(&entry.vuln_class);
+    if !entry.note.is_empty() {
+        text.push_str(&format!(" — {}", preview(&entry.note, 120)));
+    }
+    text
+}
+
+fn append_endpoint(text: &mut String, endpoint: &str) {
+    if endpoint.is_empty() {
+        return;
+    }
+    if endpoint.starts_with('/') {
+        text.push_str(endpoint);
+    } else {
+        text.push(' ');
+        text.push_str(endpoint);
+    }
+}
+
+/// Clips a single-line field for a listing, on a character boundary.
+fn preview(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        if index + ch.len_utf8() + '…'.len_utf8() > max {
+            break;
+        }
+        end = index + ch.len_utf8();
+    }
+    let mut out = text[..end].to_string();
+    out.push('…');
+    out
 }
 
 /// Runs a call for a cyber profile whose network targets must pass `guard`.
@@ -2408,5 +2890,366 @@ mod tests {
         assert!(missing.call.unwrap_err().contains("Required: path, content. Received: path"));
         let unknown = Block::native("teleport", "", false);
         assert!(unknown.call.unwrap_err().contains("Available tools: bash"));
+    }
+
+    #[test]
+    fn load_skill_parses_is_read_only_and_returns_skill_content() {
+        let named = build_call("load_skill", &json!({"name": "authz"})).unwrap();
+        assert!(matches!(&named, ToolCall::LoadSkill { name: Some(name), query: None } if name == "authz"));
+        assert_eq!(named.name(), "load_skill");
+        assert_eq!(named.summary(), "load_skill: authz");
+        for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+            assert_eq!(decision(mode, &named), ToolDecision::Allow, "{mode}");
+        }
+        assert!(!crate::untrusted::is_untrusted_tool(&named));
+
+        let queried = build_call("load_skill", &json!({"query": " sql injection "})).unwrap();
+        assert!(
+            matches!(&queried, ToolCall::LoadSkill { name: None, query: Some(q) } if q == "sql injection")
+        );
+        let empty = build_call("load_skill", &json!({})).unwrap();
+        assert!(matches!(&empty, ToolCall::LoadSkill { name: None, query: None }));
+
+        let schema = schemas(Some(&["load_skill"]));
+        assert_eq!(schema.as_array().unwrap().len(), 1);
+        assert_eq!(schema.pointer("/0/function/name").and_then(Value::as_str), Some("load_skill"));
+        assert!(schema.pointer("/0/function/parameters/properties/name").is_some());
+        assert!(schema.pointer("/0/function/parameters/properties/query").is_some());
+
+        let dir = std::env::temp_dir().join(format!("dani-load-skill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run = |call: ToolCall| execute(&call, &dir, &AtomicBool::new(false));
+        let loaded = run(ToolCall::LoadSkill { name: Some("vuln/authz.md".into()), query: None });
+        assert!(loaded.starts_with("Skill: authz — category: vuln — source: built-in"), "{loaded}");
+        let queried = run(ToolCall::LoadSkill { name: None, query: Some("sql injection".into()) });
+        assert!(queried.starts_with("Skill: injection-sql — "), "{queried}");
+        let missing = run(empty);
+        assert!(missing.starts_with("Error: load_skill needs a name or a query"), "{missing}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engagement_tools_parse_summarize_and_are_schema_documented() {
+        let save = first(parse(&block(
+            "finding_save",
+            json!({
+                "title": "Login SQL injection",
+                "vuln_class": "SQL Injection",
+                "target": "example.com",
+                "endpoint": "/login",
+                "parameter": "q",
+                "status": "suspected",
+                "description": "Union-based injection in the login query.",
+            }),
+        ))
+        .unwrap());
+        match &save {
+            ToolCall::FindingSave { id, title, vuln_class, target, endpoint, status, description, .. } => {
+                assert!(id.is_none());
+                assert_eq!(title, "Login SQL injection");
+                assert_eq!(vuln_class, "SQL Injection");
+                assert_eq!(target, "example.com");
+                assert_eq!(endpoint.as_deref(), Some("/login"));
+                assert_eq!(status.as_deref(), Some("suspected"));
+                assert!(description.contains("Union-based"));
+            }
+            other => panic!("expected finding_save, got {other:?}"),
+        }
+        assert_eq!(save.name(), "finding_save");
+        assert!(save.is_engagement_tool());
+        assert!(!save.for_board());
+        assert_eq!(save.summary(), "finding_save: Login SQL injection");
+        for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+            assert_eq!(decision(mode, &save), ToolDecision::Allow, "{mode}");
+        }
+
+        let update = build_call(
+            "finding_save",
+            &json!({
+                "id": "F-001",
+                "title": "Login SQL injection",
+                "vuln_class": "sql-injection",
+                "target": "example.com",
+                "description": "Confirmed.",
+                "status": "confirmed",
+            }),
+        )
+        .expect("update parses");
+        assert_eq!(update.summary(), "finding_save: F-001 — Login SQL injection");
+        assert!(build_call("finding_save", &json!({"title": "x"})).is_none());
+        assert!(build_call(
+            "finding_save",
+            &json!({"title": "x", "vuln_class": "xss", "target": "a", "description": "   "})
+        )
+        .is_none());
+
+        let list = first(parse(&block(
+            "finding_list",
+            json!({"status": "confirmed", "vuln_class": "xss", "target": "example.com", "limit": 5}),
+        ))
+        .unwrap());
+        match &list {
+            ToolCall::FindingList { status, vuln_class, target, limit } => {
+                assert_eq!(status.as_deref(), Some("confirmed"));
+                assert_eq!(vuln_class.as_deref(), Some("xss"));
+                assert_eq!(target.as_deref(), Some("example.com"));
+                assert_eq!(*limit, Some(5));
+            }
+            other => panic!("expected finding_list, got {other:?}"),
+        }
+        assert_eq!(list.summary(), "finding_list: status=confirmed class=xss target=example.com");
+        assert!(list.is_engagement_tool());
+
+        let mark = first(parse(&block(
+            "coverage_mark",
+            json!({
+                "host": "example.com",
+                "endpoint": "/login",
+                "parameter": "q",
+                "vuln_class": "SQL Injection",
+                "status": "planned",
+                "note": "check later",
+            }),
+        ))
+        .unwrap());
+        match &mark {
+            ToolCall::CoverageMark { target, endpoint, parameter, vuln_class, status, note } => {
+                assert_eq!(target, "example.com", "host alias is accepted");
+                assert_eq!(endpoint.as_deref(), Some("/login"));
+                assert_eq!(parameter.as_deref(), Some("q"));
+                assert_eq!(vuln_class, "SQL Injection");
+                assert_eq!(status.as_deref(), Some("planned"));
+                assert_eq!(note.as_deref(), Some("check later"));
+            }
+            other => panic!("expected coverage_mark, got {other:?}"),
+        }
+        assert_eq!(mark.summary(), "coverage_mark: example.com SQL Injection (planned)");
+        assert!(build_call("coverage_mark", &json!({"target": "example.com"})).is_none());
+
+        let coverage_list = build_call(
+            "coverage_list",
+            &json!({"target": "example.com", "endpoint": "/login", "parameter": "q", "status": "tested", "limit": 10}),
+        )
+        .expect("coverage_list parses");
+        assert!(matches!(coverage_list, ToolCall::CoverageList { limit: Some(10), .. }));
+        assert!(coverage_list.is_engagement_tool());
+
+        let note = first(parse(&block("engagement_note", json!({"note": "scope is example.com"}))).unwrap());
+        assert_eq!(note.name(), "engagement_note");
+        assert!(note.summary().contains("scope is example.com"));
+        assert!(build_call("engagement_note", &json!({"note": "   "})).is_none());
+
+        let budget = first(parse(&block("budget_status", json!({}))).unwrap());
+        assert!(matches!(budget, ToolCall::BudgetStatus));
+        assert_eq!(budget.name(), "budget_status");
+        assert_eq!(budget.summary(), "budget_status");
+
+        let main_schema = schemas(None);
+        let main_names: Vec<&str> = main_schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        for name in ENGAGEMENT_TOOLS {
+            assert!(!main_names.contains(&name), "main chat schema must omit {name}");
+        }
+        let schema = schemas(Some(&ENGAGEMENT_TOOLS));
+        let tools = schema.as_array().unwrap();
+        for name in ENGAGEMENT_TOOLS {
+            assert!(
+                tools.iter().any(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some(name)),
+                "schema missing {name}"
+            );
+        }
+        let save_schema = tools
+            .iter()
+            .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("finding_save"))
+            .expect("finding_save schema");
+        let required: Vec<&str> = save_schema
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["title", "vuln_class", "target", "description"]);
+        let scoped = schemas(Some(&["finding_save", "budget_status"]));
+        let names: Vec<&str> = scoped
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(names, ["finding_save", "budget_status"]);
+    }
+
+    #[test]
+    fn engagement_tools_execute_against_the_state_directory() {
+        let project = crate::sandbox::test_support::temp_dir("engage-tools");
+        let cancel = AtomicBool::new(false);
+
+        let save = ToolCall::FindingSave {
+            id: None,
+            title: "Login SQL injection".into(),
+            vuln_class: "SQL Injection".into(),
+            target: "Example.COM.".into(),
+            endpoint: Some("/login".into()),
+            parameter: Some("q".into()),
+            severity: Some("high".into()),
+            status: Some("suspected".into()),
+            description: "Union-based injection in the login query.".into(),
+            evidence: Some("evidence/F-001/request.txt".into()),
+            poc: None,
+        };
+        let out = execute(&save, &project, &cancel);
+        assert_eq!(out, "Saved finding F-001: Login SQL injection");
+        let update = ToolCall::FindingSave {
+            id: Some("f-001".into()),
+            title: "Login SQL injection".into(),
+            vuln_class: "sql-injection".into(),
+            target: "example.com".into(),
+            endpoint: None,
+            parameter: None,
+            severity: None,
+            status: Some("confirmed".into()),
+            description: "Confirmed with UNION SELECT.".into(),
+            evidence: None,
+            poc: Some("pocs/f001.sh".into()),
+        };
+        let out = execute(&update, &project, &cancel);
+        assert_eq!(out, "Updated finding F-001: Login SQL injection");
+        let mut bad = update.clone();
+        if let ToolCall::FindingSave { id, .. } = &mut bad {
+            *id = Some("F-404".into());
+        }
+        let out = execute(&bad, &project, &cancel);
+        assert!(out.contains("Engagement state error") && out.contains("unknown finding id"), "{out}");
+
+        let out = execute(&ToolCall::FindingList { status: None, vuln_class: None, target: None, limit: None }, &project, &cancel);
+        assert!(out.starts_with("F-001 [confirmed] sql-injection example.com/login param=q"), "{out}");
+        assert!(out.contains("severity=high") && out.contains("Login SQL injection"), "{out}");
+        let out = execute(&ToolCall::FindingList {
+            status: Some("confirmed".into()),
+            vuln_class: Some("SQL Injection".into()),
+            target: Some("EXAMPLE.com.".into()),
+            limit: Some(10),
+        }, &project, &cancel);
+        assert!(out.starts_with("F-001 [confirmed]"), "{out}");
+        let out = execute(&ToolCall::FindingList {
+            status: Some("false-positive".into()),
+            vuln_class: None,
+            target: None,
+            limit: None,
+        }, &project, &cancel);
+        assert_eq!(out, "No findings.");
+
+        let out = execute(&ToolCall::CoverageMark {
+            target: "Example.COM.".into(),
+            endpoint: Some("/api/../login".into()),
+            parameter: Some(" q ".into()),
+            vuln_class: "SQL Injection".into(),
+            status: Some("planned".into()),
+            note: Some("first pass".into()),
+        }, &project, &cancel);
+        assert!(out.starts_with("Marked coverage: C-"), "{out}");
+        assert!(out.contains("[planned] example.com/login param=q sql-injection — first pass"), "{out}");
+        let id = out
+            .split_whitespace()
+            .find(|word| word.starts_with("C-"))
+            .unwrap()
+            .to_string();
+        let out = execute(&ToolCall::CoverageMark {
+            target: "example.com".into(),
+            endpoint: Some("/login".into()),
+            parameter: Some("q".into()),
+            vuln_class: "sql_injection".into(),
+            status: Some("tested".into()),
+            note: None,
+        }, &project, &cancel);
+        assert_eq!(out, format!("Updated coverage: {id} [tested] example.com/login param=q sql-injection — first pass"));
+
+        let out = execute(&ToolCall::CoverageList {
+            target: Some("example.com".into()),
+            endpoint: None,
+            parameter: None,
+            vuln_class: None,
+            status: None,
+            limit: None,
+        }, &project, &cancel);
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.starts_with(&format!("{id} [tested]")), "{out}");
+        let out = execute(&ToolCall::CoverageList {
+            target: None,
+            endpoint: None,
+            parameter: None,
+            vuln_class: Some("XSS".into()),
+            status: None,
+            limit: None,
+        }, &project, &cancel);
+        assert_eq!(out, "No coverage entries.");
+
+        let out = execute(&ToolCall::EngagementNote { note: "Scope is example.com only.".into() }, &project, &cancel);
+        assert_eq!(out, "Saved note to notes.md (1 notes).");
+        let out = execute(&ToolCall::EngagementNote { note: "Login form\nuses CSRF.".into() }, &project, &cancel);
+        assert_eq!(out, "Saved note to notes.md (2 notes).");
+
+        // Status filters normalize the same way as stored statuses.
+        let mut progress = update.clone();
+        if let ToolCall::FindingSave { id, status, .. } = &mut progress {
+            *id = Some("F-001".into());
+            *status = Some("In Progress".into());
+        }
+        assert_eq!(execute(&progress, &project, &cancel), "Updated finding F-001: Login SQL injection");
+        let out = execute(&ToolCall::FindingList {
+            status: Some("in_progress".into()),
+            vuln_class: None,
+            target: None,
+            limit: None,
+        }, &project, &cancel);
+        assert!(out.starts_with("F-001 [in-progress]"), "{out}");
+        let out = execute(&ToolCall::CoverageMark {
+            target: "example.com".into(),
+            endpoint: Some("/login".into()),
+            parameter: Some("q".into()),
+            vuln_class: "SQL Injection".into(),
+            status: Some("In Progress".into()),
+            note: None,
+        }, &project, &cancel);
+        assert!(out.starts_with(&format!("Updated coverage: {id} [in-progress]")), "{out}");
+        let out = execute(&ToolCall::CoverageList {
+            target: None,
+            endpoint: None,
+            parameter: None,
+            vuln_class: None,
+            status: Some("In Progress".into()),
+            limit: None,
+        }, &project, &cancel);
+        assert!(out.starts_with(&format!("{id} [in-progress]")), "{out}");
+
+        let store = crate::engagement::Store::open(&project).unwrap();
+        store.record_request(3).unwrap();
+        let out = execute(&ToolCall::BudgetStatus, &project, &cancel);
+        assert!(out.contains("started_at:"), "{out}");
+        assert!(out.contains("time_spent_secs:"), "{out}");
+        assert!(out.contains("requests: 1"), "{out}");
+        assert!(out.contains("rate_tokens: 3"), "{out}");
+        assert!(out.contains("tool_calls: 0"), "{out}");
+
+        let dir = crate::engagement::engagement_dir(&project);
+        assert!(dir.join("findings.jsonl").is_file());
+        assert!(dir.join("coverage.jsonl").is_file());
+        assert!(dir.join("notes.md").is_file());
+        assert!(dir.join("budget.json").is_file());
+        assert!(dir.join("engagement.toml").is_file());
+        for sub in ["evidence", "pocs", "runs"] {
+            assert!(dir.join(sub).is_dir(), "{sub}");
+        }
+        let findings = std::fs::read_to_string(dir.join("findings.jsonl")).unwrap();
+        assert_eq!(findings.lines().count(), 1);
+        let notes = std::fs::read_to_string(dir.join("notes.md")).unwrap();
+        assert!(notes.contains("Scope is example.com only.") && notes.contains("Login form uses CSRF."));
+        let _ = std::fs::remove_dir_all(&project);
     }
 }

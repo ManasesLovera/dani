@@ -542,6 +542,11 @@ fn detail(call: &ToolCall) -> String {
         ToolCall::FetchWeb { url } => url.clone(),
         ToolCall::Glob { pattern, path } => search_args(pattern, path, &None),
         ToolCall::Grep { pattern, path, glob, .. } => search_args(pattern, path, glob),
+        ToolCall::LoadSkill { name, query } => match (name, query) {
+            (Some(name), _) => name.clone(),
+            (None, Some(query)) => format!("search \"{query}\""),
+            (None, None) => call.summary(),
+        },
         ToolCall::AskUser { .. } | ToolCall::ListTasks => call.summary(),
         ToolCall::CheckTools { scenario, tools } => {
             let mut parts = Vec::new();
@@ -572,6 +577,17 @@ fn detail(call: &ToolCall) -> String {
             let ids: Vec<String> = tasks.iter().map(usize::to_string).collect();
             format!("task {}", ids.join(", "))
         }
+        ToolCall::FindingSave { id, title, .. } => match id {
+            Some(id) => format!("{id} · {title}"),
+            None => title.clone(),
+        },
+        ToolCall::FindingList { .. } | ToolCall::CoverageList { .. } | ToolCall::BudgetStatus => {
+            call.summary()
+        }
+        ToolCall::CoverageMark { target, vuln_class, .. } => {
+            format!("{target} · {vuln_class}")
+        }
+        ToolCall::EngagementNote { .. } => call.summary(),
     }
 }
 
@@ -624,6 +640,12 @@ fn failed(call: &ToolCall, text: &str) -> bool {
                     || (text.starts_with("HTTP ") && text.contains(&format!(" for {url}: ")))
             }
             ToolCall::AskUser { .. } => false,
+            ToolCall::FindingSave { .. }
+            | ToolCall::FindingList { .. }
+            | ToolCall::CoverageMark { .. }
+            | ToolCall::CoverageList { .. }
+            | ToolCall::EngagementNote { .. }
+            | ToolCall::BudgetStatus => starts(&["Engagement state error", "Error: "]),
             _ => starts(&["Error: "]),
         }
 }

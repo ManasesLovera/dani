@@ -52,6 +52,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/sandbox.rs` | container runtime detection (Podman then Docker) and sandboxed commands for cyber profiles |
 | `src/scope.rs` | engagement scope parsing (`engagement.toml`) and host, CIDR, port, path and method matching |
 | `src/netguard.rs` | network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
+| `src/skills.rs` | cyber skill library: embedded `assets/cyber/skills/**` playbooks, `load_skill`, prompt hints and user/project overrides |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |
 | `src/workspace.rs` | git worktree and branch per coding task |
 | `src/sidebar.rs` | task panel: list and detail views |

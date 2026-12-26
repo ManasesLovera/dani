@@ -246,6 +246,32 @@ pub fn validate_skill_references(
     }
 }
 
+/// Validates that every skill name referenced by the catalog exists in the
+/// T7 skill library. Kept as a validation helper for tests and future
+/// catalog/skill consistency checks.
+#[allow(dead_code)]
+pub fn validate_catalog_skills(
+    catalog: &Catalog,
+    library: &crate::skills::Library,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for entry in &catalog.tools {
+        for skill in &entry.skills {
+            if library.get(skill).is_none() {
+                errors.push(format!(
+                    "tool {:?} references unknown skill {skill:?}",
+                    entry.name
+                ));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 /// What detection needs from the environment: the host `PATH`, the resolved
 /// sandbox runtime (if any) and the configured image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -724,15 +750,11 @@ fn now_text() -> String {
         .to_string()
 }
 
-/// Path of the recorded availability report:
+/// Path of the recorded availability report in the engagement working
+/// directory (T5's `engagement::engagement_dir`):
 /// `<cwd>/.dani/cyber/<engagement-id>/toolchain.json`.
 pub fn state_path(cwd: &Path) -> PathBuf {
-    let root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let id = crate::scope::project_engagement_id(&root);
-    root.join(".dani")
-        .join("cyber")
-        .join(id)
-        .join(STATE_FILE)
+    crate::engagement::engagement_dir(cwd).join(STATE_FILE)
 }
 
 /// Writes the availability report atomically into the engagement working
@@ -1104,6 +1126,24 @@ mod tests {
     #[test]
     fn skill_tool_references_exist_in_catalog() {
         let catalog = load_catalog().unwrap();
+        // Every skill the catalog references exists in the T7 skill library.
+        let root = temp_dir("toolchain-skills");
+        let library = crate::skills::Library::load(&root);
+        assert_eq!(validate_catalog_skills(&catalog, &library), Ok(()));
+        for tool in &catalog.tools {
+            for skill in &tool.skills {
+                assert!(
+                    library.get(skill).is_some(),
+                    "{} references unknown skill {skill:?}",
+                    tool.name
+                );
+            }
+        }
+        let missing_skill = crate::skills::Library::default();
+        let errors = validate_catalog_skills(&catalog, &missing_skill)
+            .expect_err("skill names must exist in the T7 library");
+        assert!(errors.iter().any(|error| error.contains("unknown skill")), "{errors:?}");
+
         // The inverse index of the catalog's own skills: every skill lists
         // tools that exist in the catalog.
         let mut refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1134,6 +1174,7 @@ mod tests {
             missing[0].contains("not-a-real-tool") && missing[0].contains("tool-syntax/x"),
             "{missing:?}"
         );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

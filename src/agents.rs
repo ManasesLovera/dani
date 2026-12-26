@@ -8,10 +8,22 @@ use crate::config;
 /// Tools an agent may be given. Agents never start other agents.
 const TOOLS: [&str; 10] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user", "check_tools",
+    "ask_user", "load_skill",
 ];
-const READ_ONLY: [&str; 7] =
-    ["bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user"];
+const READ_ONLY: [&str; 8] = [
+    "bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user", "load_skill",
+];
+/// Tools granted to cyber profiles: the common set plus the read-only tool
+/// inventory (T9) and persistent engagement state tools (T5). Runtime gating
+/// in `conversation.rs` refuses the engagement tools to every non-cyber chat
+/// or agent.
+const CYBER_TOOLS: [&str; 17] = [
+    "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
+    "ask_user", "load_skill", "check_tools", "finding_save", "finding_list", "coverage_mark",
+    "coverage_list", "engagement_note", "budget_status",
+];
+/// Every tool name a custom agent may list in its `tools:` header.
+const KNOWN_TOOLS: [&str; 17] = CYBER_TOOLS;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 const CODER: &str = "\
@@ -170,7 +182,7 @@ fn built_in() -> Vec<AgentDef> {
                 "cyber",
                 "audits the security of the app, its dependencies, network and system",
                 CYBER,
-                &TOOLS,
+                &CYBER_TOOLS,
             )
         },
     ]
@@ -232,6 +244,7 @@ fn parse(stem: &str, text: &str, main: ProviderId, known: &[AgentDef]) -> Result
         return Err(format!("{name:?} is not a usable name"));
     }
     let base = known.iter().find(|agent| agent.name == name);
+    let is_new = base.is_none();
     let mut agent = base.cloned().unwrap_or_else(|| AgentDef {
         description: String::new(),
         ..built_in().remove(0)
@@ -240,6 +253,7 @@ fn parse(stem: &str, text: &str, main: ProviderId, known: &[AgentDef]) -> Result
 
     let mut provider = None;
     let mut model = None;
+    let mut tools_set = false;
     for (key, value) in &pairs {
         let flag = || match *value {
             "true" | "yes" => Ok(true),
@@ -260,13 +274,14 @@ fn parse(stem: &str, text: &str, main: ProviderId, known: &[AgentDef]) -> Result
                 agent.effort = Some(effort.ok_or_else(|| format!("unknown effort {value:?}"))?);
             }
             "tools" => {
+                tools_set = true;
                 agent.tools = value
                     .trim_matches(['[', ']'])
                     .split(',')
                     .map(str::trim)
                     .filter(|tool| !tool.is_empty())
                     .map(|tool| {
-                        TOOLS
+                        KNOWN_TOOLS
                             .into_iter()
                             .find(|known| *known == tool)
                             .ok_or_else(|| format!("unknown tool {tool:?}"))
@@ -288,6 +303,18 @@ fn parse(stem: &str, text: &str, main: ProviderId, known: &[AgentDef]) -> Result
             }
             _ => return Err(format!("unknown setting {key:?}")),
         }
+    }
+    // A new cyber-profile agent that does not list tools gets the cyber
+    // toolset (including the engagement state tools); inheriting agents keep
+    // whatever the replaced agent or its own `tools:` header says.
+    if is_new
+        && !tools_set
+        && agent
+            .profile
+            .as_deref()
+            .is_some_and(|profile| profile == "cyber" || profile.starts_with("cyber-"))
+    {
+        agent.tools = CYBER_TOOLS.to_vec();
     }
     if provider.is_some() || model.is_some() {
         agent.model = Some(match (provider, model) {
@@ -408,6 +435,36 @@ mod tests {
     }
 
     #[test]
+    fn engagement_state_tools_are_granted_to_cyber_profiles_only() {
+        let agents = built_in();
+        let cyber = agents.iter().find(|agent| agent.name == "cyber").expect("cyber");
+        for tool in crate::tools::ENGAGEMENT_TOOLS {
+            assert!(cyber.tools.contains(&tool), "cyber lacks {tool}");
+        }
+        for agent in agents.iter().filter(|agent| agent.name != "cyber") {
+            for tool in crate::tools::ENGAGEMENT_TOOLS {
+                assert!(!agent.tools.contains(&tool), "{} must not have {tool}", agent.name);
+            }
+        }
+
+        // A new cyber-profile agent that omits `tools:` gets the cyber set.
+        let custom = read("auditor", "---\nprofile: cyber-source\n---\nAudit.\n").unwrap();
+        for tool in crate::tools::ENGAGEMENT_TOOLS {
+            assert!(custom.tools.contains(&tool), "custom cyber agent lacks {tool}");
+        }
+        // An explicit list is honoured, and the engagement tools are known.
+        let narrow = read(
+            "auditor",
+            "---\nprofile: cyber-source\ntools: read_file, finding_save, budget_status\n---\nAudit.\n",
+        )
+        .unwrap();
+        assert_eq!(narrow.tools, ["read_file", "finding_save", "budget_status"]);
+        // A non-cyber new agent keeps the general toolset.
+        let plain = read("docs", "---\ndescription: docs\n---\nWrite docs.\n").unwrap();
+        assert_eq!(plain.tools, TOOLS);
+    }
+
+    #[test]
     fn mistakes_are_reported() {
         for text in [
             "---\ntools: spawn_agent\n---\nx",
@@ -419,5 +476,14 @@ mod tests {
             assert!(read("docs", text).is_err(), "{text}");
         }
         assert!(read("a b", "x").is_err());
+    }
+
+    #[test]
+    fn load_skill_is_available_to_every_built_in_agent() {
+        for agent in built_in() {
+            assert!(agent.tools.contains(&"load_skill"), "{} lacks load_skill", agent.name);
+        }
+        let custom = read("auditor", "---\ntools: read_file, load_skill\n---\nAudit.").unwrap();
+        assert_eq!(custom.tools, ["read_file", "load_skill"]);
     }
 }

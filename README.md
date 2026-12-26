@@ -161,12 +161,14 @@ prompt.
 
 ## Tools
 
-dani exposes nine tools to the model: `bash` (run a shell command),
+dani exposes ten tools to the model: `bash` (run a shell command),
 `read_file`, `write_file`, `edit_file` (replace text in a file; the
 `old_string` must be unique unless `replace_all` is true), `glob` (find files
 by pattern, newest first), `grep` (regex search of file contents, optionally
 filtered by a glob), `search_web` (Exa web search), `fetch_web` (fetch a
-page and convert HTML to Markdown), and `ask_user` (ask you multiple-choice
+page and convert HTML to Markdown), `load_skill` (load a cybersecurity
+playbook from the skill library by name, or search it by keywords or tags),
+and `ask_user` (ask you multiple-choice
 questions). `read_file` returns long files in pages,
 continued with `offset` and `limit` (in lines). `glob` and `grep` respect `.gitignore`. The
 model can ask for several calls in one reply (OpenCode Go through native
@@ -184,7 +186,8 @@ Which tools run without asking depends on the current permission mode:
 | `acceptEdits` | auto | auto | ask |
 | `plan` | auto | blocked | blocked |
 
-`glob`, `grep`, `search_web` and `fetch_web` are read-only and run in every
+`glob`, `grep`, `search_web`, `fetch_web` and `load_skill` are read-only and
+run in every
 mode. `search_web` calls the Exa API when `EXA_API_KEY` is set and falls back to
 Exa's anonymous hosted endpoint otherwise.
 
@@ -485,6 +488,14 @@ max_time = "1h30m"                         # seconds or s/m/h/d duration
   `Expect: 100-continue` is answered with `100 Continue` and stripped before
   forwarding); pipelined bytes are never relayed. Tools that ignore the proxy
   variables cannot connect anywhere.
+- **Cyber skills:** built-in Markdown playbooks in `assets/cyber/skills/`
+  cover vulnerability classes, stacks, tool syntax, scenario playbooks,
+  negative controls, CVSS and report templates, and are embedded in the
+  binary. `load_skill` loads one by name or searches by tags/keywords; cyber
+  prompts include a compact index of the library. Project skills in
+  `<project>/.dani/skills/*.md` and user skills in
+  `~/.config/dani/skills/*.md` replace built-ins of the same name, inheriting
+  omitted fields (built-in, then user, then project).
 
 CLI flags override the config for that run. The picker writes the new selection
 back to the config.
@@ -501,6 +512,7 @@ back to the config.
 | `src/sandbox.rs` | Container runtime detection and sandboxed command execution for cyber profiles |
 | `src/scope.rs` | Engagement scope file parsing and host, CIDR, port, path and method matching |
 | `src/netguard.rs` | Network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
+| `src/skills.rs` | Cyber skill library: embedded `assets/cyber/skills/**` playbooks, `load_skill`, prompt hints and overrides |
 | `src/tasks.rs` | Task board: steps, scheduling, reviews and notices |
 | `src/workspace.rs` | Git branch and worktree of each coding task |
 | `src/sidebar.rs` | Task panel: list and detail views |
