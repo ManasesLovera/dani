@@ -64,7 +64,7 @@ const SUBDIRS: [&str; 3] = ["evidence", "pocs", "runs"];
 
 /// Placeholder written to `engagement.toml` when the file does not exist.
 /// It is a comment-only marker, not a usable scope template.
-const MARKER_TEXT: &str = "\
+pub(crate) const MARKER_TEXT: &str = "\
 # Non-authoritative working-state marker for dani cyber engagement artifacts.
 # Scope authority lives in the host state directory and is installed only by:
 #   dani cyber import --project <project>
@@ -80,6 +80,14 @@ pub fn engagement_dir(cwd: &Path) -> PathBuf {
     let root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let id = crate::scope::project_engagement_id(&root);
     root.join(".dani").join("cyber").join(id)
+}
+
+/// True when `path` holds exactly the comment-only working-state marker that
+/// `Store::open` writes. Template discovery (`scope::project_template_path`)
+/// ignores these files so the marker never shadows or competes with a real
+/// import template; a marker edited into real TOML is a candidate again.
+pub fn is_marker_placeholder(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text == MARKER_TEXT)
 }
 
 fn now_text() -> String {
@@ -224,7 +232,7 @@ pub struct FindingFilter {
 impl FindingFilter {
     pub fn matches(&self, finding: &Finding) -> bool {
         if let Some(status) = &self.status
-            && status.trim().to_ascii_lowercase() != finding.status.trim().to_ascii_lowercase()
+            && normalize_status_text(status) != normalize_status_text(&finding.status)
         {
             return false;
         }
@@ -276,7 +284,7 @@ impl CoverageFilter {
             return false;
         }
         if let Some(status) = &self.status
-            && status.trim().to_ascii_lowercase() != entry.status.trim().to_ascii_lowercase()
+            && normalize_status_text(status) != normalize_status_text(&entry.status)
         {
             return false;
         }
@@ -382,13 +390,30 @@ fn normalize_vuln_class(raw: &str) -> String {
     out
 }
 
+/// Lowercases and maps runs of whitespace, `_` and `-` to a single `-`.
+/// Shared by status storage (`normalize_token`) and status filters so
+/// `"In Progress"`, `"in_progress"` and `"in-progress"` all name the same
+/// status.
+fn normalize_status_text(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() || ch == '_' || ch == '-' {
+            pending_dash = !out.is_empty();
+        } else {
+            if pending_dash {
+                out.push('-');
+                pending_dash = false;
+            }
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 /// Validates a short lowercase token such as a coverage status.
 fn normalize_token(raw: &str, what: &str) -> Result<String, String> {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|ch| if ch.is_whitespace() || ch == '_' { '-' } else { ch.to_ascii_lowercase() })
-        .collect();
+    let cleaned = normalize_status_text(raw);
     if cleaned.is_empty() {
         return Err(format!("{what} must not be empty"));
     }
@@ -1347,6 +1372,97 @@ mod tests {
         assert_eq!(ids(FindingFilter { vuln_class: Some("SQL Injection".into()), ..Default::default() }).len(), 2);
         assert_eq!(ids(FindingFilter { target: Some("EXAMPLE.com.".into()), ..Default::default() }).len(), 2);
         assert_eq!(ids(FindingFilter { target: Some("other.test".into()), ..Default::default() }).len(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_filters_use_the_stored_status_normalization() {
+        let root = temp_root("status-filters");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let store = Store::open(&project).unwrap();
+        let (finding, _) = store
+            .save_finding(
+                None,
+                FindingDraft {
+                    status: Some("In Progress".to_string()),
+                    ..draft("Work in progress")
+                },
+            )
+            .unwrap();
+        assert_eq!(finding.status, "in-progress");
+        let (second, _) = store
+            .save_finding(
+                None,
+                FindingDraft {
+                    status: Some("false_positive".to_string()),
+                    ..draft("Not an issue")
+                },
+            )
+            .unwrap();
+        assert_eq!(second.status, "false-positive");
+        let (entry, _) = store
+            .mark_coverage(CoverageMark {
+                status: Some("In Progress".to_string()),
+                ..mark("example.com", Some("/login"), Some("q"), "SQL Injection")
+            })
+            .unwrap();
+        assert_eq!(entry.status, "in-progress");
+        let (other, _) = store
+            .mark_coverage(CoverageMark {
+                status: Some("false_positive".to_string()),
+                ..mark("example.com", Some("/login"), Some("q"), "xss")
+            })
+            .unwrap();
+        assert_eq!(other.status, "false-positive");
+
+        let findings = store.load_findings().unwrap();
+        for spelling in ["In Progress", "in_progress", "in-progress", " IN  PROGRESS "] {
+            let matched: Vec<&Finding> = findings
+                .iter()
+                .filter(|finding| {
+                    FindingFilter { status: Some(spelling.to_string()), ..Default::default() }
+                        .matches(finding)
+                })
+                .collect();
+            assert_eq!(matched.len(), 1, "{spelling:?}");
+            assert_eq!(matched[0].id, finding.id, "{spelling:?}");
+        }
+        for spelling in ["false_positive", "False Positive", "false-positive"] {
+            let matched: Vec<&Finding> = findings
+                .iter()
+                .filter(|finding| {
+                    FindingFilter { status: Some(spelling.to_string()), ..Default::default() }
+                        .matches(finding)
+                })
+                .collect();
+            assert_eq!(matched.len(), 1, "{spelling:?}");
+            assert_eq!(matched[0].id, second.id, "{spelling:?}");
+        }
+
+        let coverage = store.load_coverage().unwrap();
+        for spelling in ["In Progress", "in_progress", "in-progress"] {
+            let matched: Vec<&CoverageEntry> = coverage
+                .iter()
+                .filter(|entry| {
+                    CoverageFilter { status: Some(spelling.to_string()), ..Default::default() }
+                        .matches(entry)
+                })
+                .collect();
+            assert_eq!(matched.len(), 1, "{spelling:?}");
+            assert_eq!(matched[0].id, entry.id, "{spelling:?}");
+        }
+        for spelling in ["false_positive", "False Positive", "false-positive"] {
+            let matched: Vec<&CoverageEntry> = coverage
+                .iter()
+                .filter(|entry| {
+                    CoverageFilter { status: Some(spelling.to_string()), ..Default::default() }
+                        .matches(entry)
+                })
+                .collect();
+            assert_eq!(matched.len(), 1, "{spelling:?}");
+            assert_eq!(matched[0].id, other.id, "{spelling:?}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

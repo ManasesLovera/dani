@@ -3016,6 +3016,39 @@ mod tests {
         let out = execute(&ToolCall::EngagementNote { note: "Login form\nuses CSRF.".into() }, &project, &cancel);
         assert_eq!(out, "Saved note to notes.md (2 notes).");
 
+        // Status filters normalize the same way as stored statuses.
+        let mut progress = update.clone();
+        if let ToolCall::FindingSave { id, status, .. } = &mut progress {
+            *id = Some("F-001".into());
+            *status = Some("In Progress".into());
+        }
+        assert_eq!(execute(&progress, &project, &cancel), "Updated finding F-001: Login SQL injection");
+        let out = execute(&ToolCall::FindingList {
+            status: Some("in_progress".into()),
+            vuln_class: None,
+            target: None,
+            limit: None,
+        }, &project, &cancel);
+        assert!(out.starts_with("F-001 [in-progress]"), "{out}");
+        let out = execute(&ToolCall::CoverageMark {
+            target: "example.com".into(),
+            endpoint: Some("/login".into()),
+            parameter: Some("q".into()),
+            vuln_class: "SQL Injection".into(),
+            status: Some("In Progress".into()),
+            note: None,
+        }, &project, &cancel);
+        assert!(out.starts_with(&format!("Updated coverage: {id} [in-progress]")), "{out}");
+        let out = execute(&ToolCall::CoverageList {
+            target: None,
+            endpoint: None,
+            parameter: None,
+            vuln_class: None,
+            status: Some("In Progress".into()),
+            limit: None,
+        }, &project, &cancel);
+        assert!(out.starts_with(&format!("{id} [in-progress]")), "{out}");
+
         let store = crate::engagement::Store::open(&project).unwrap();
         store.record_request(3).unwrap();
         let out = execute(&ToolCall::BudgetStatus, &project, &cancel);
