@@ -783,6 +783,14 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             hash_opt_str(hash, glob.as_deref());
             hash_bytes(hash, &[*ignore_case as u8]);
         }
+        ToolCall::LoadSkill { name, query } => {
+            hash_opt_str(hash, name.as_deref());
+            hash_opt_str(hash, query.as_deref());
+        }
+        ToolCall::SecurityScan { path, min_severity } => {
+            hash_opt_str(hash, path.as_deref());
+            hash_opt_str(hash, min_severity.as_deref());
+        }
         ToolCall::AskUser { questions } => {
             hash_bytes(hash, &(questions.len() as u64).to_le_bytes());
             for question in questions {
@@ -794,6 +802,13 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
                     hash_str(hash, &option.label);
                     hash_str(hash, &option.description);
                 }
+            }
+        }
+        ToolCall::CheckTools { scenario, tools } => {
+            hash_opt_str(hash, scenario.as_deref());
+            hash_bytes(hash, &(tools.len() as u64).to_le_bytes());
+            for tool in tools {
+                hash_str(hash, tool);
             }
         }
         ToolCall::SpawnAgent { agent, title, prompt, model } => {
@@ -1949,6 +1964,23 @@ fn input_lines(
     (lines, cursor)
 }
 
+/// Cyber budget and kill-switch status shared by the status line and the
+/// sidebar.
+pub fn cyber_status(app: &App) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(status) = app.chat.budget_status() {
+        parts.push(status);
+    }
+    let root = &app.chat.cyber_state_root;
+    if (app.chat.is_cyber_profile() || !parts.is_empty())
+        && (crate::governor::global_stop_active(root)
+            || crate::governor::engagement_stop_active(root, &app.chat.cwd))
+    {
+        parts.push("KILL SWITCH ON".to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     let path = {
         let cwd = crate::app::cwd();
@@ -2002,6 +2034,11 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     if !rate.is_empty() {
         spans.push(separator());
         spans.push(Span::styled(rate, bold(Color::LightBlue)));
+    }
+
+    if let Some(cyber) = cyber_status(app) {
+        spans.push(separator());
+        spans.push(Span::styled(cyber, bold(Color::LightRed)));
     }
 
     Line::from(spans)

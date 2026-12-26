@@ -1,0 +1,265 @@
+# Cyber tool inventory (T9).
+#
+# One entry per external tool, base utility or dani Rust helper. Detection is
+# read-only: dani never installs packages or runs install commands on its own;
+# these hints are shown when a tool is missing, and the user must approve any
+# install with ask_user first.
+#
+# Fields:
+#   name        unique tool id (ASCII letters, digits, '-' or '_')
+#   purpose     one-line why it helps, shown when the tool is missing
+#   scenarios   catalog scenario ids that use the tool
+#   skills      skill ids that use the tool (validated against this catalog)
+#   binaries    executable names looked up on PATH / inside the sandbox image
+#   packages    optional package names per distro
+#   install     install commands per distro (required: apt, dnf, pacman)
+#   in_image    provided by the default assets/cyber/Containerfile image
+#   rust_helper provided by dani's T10 `dani-cyber-*` binaries in the image
+#   builtin     part of dani (a model tool): no binaries, always available
+#   intrusive   active probing/load/exploitation: ask the user before use
+
+version = 1
+
+[[tools]]
+name = "security_scan"
+purpose = "Offline deterministic rules for injection, web, crypto, configuration and CI workflow candidates; built into dani."
+scenarios = ["source-audit"]
+skills = ["source-audit"]
+binaries = []
+builtin = true
+
+[[tools]]
+name = "curl"
+purpose = "Transfer HTTP(S) data and inspect headers, redirects and TLS behavior; shipped in the sandbox image."
+scenarios = ["web-assessment", "network-recon"]
+skills = ["curl", "api-testing"]
+binaries = ["curl"]
+packages = { apt = "curl", dnf = "curl", pacman = "curl" }
+install = { apt = "sudo apt-get install -y curl", dnf = "sudo dnf install -y curl", pacman = "sudo pacman -S curl" }
+in_image = true
+rust_helper = false
+intrusive = false
+
+[[tools]]
+name = "openssl"
+purpose = "Inspect TLS certificates, protocol versions and cipher suites; shipped in the sandbox image."
+scenarios = ["tls-review", "web-assessment"]
+skills = ["openssl", "tls"]
+binaries = ["openssl"]
+packages = { apt = "openssl", dnf = "openssl", pacman = "openssl" }
+install = { apt = "sudo apt-get install -y openssl", dnf = "sudo dnf install -y openssl", pacman = "sudo pacman -S openssl" }
+in_image = true
+rust_helper = false
+intrusive = false
+
+[[tools]]
+name = "python3"
+purpose = "Run small analysis and harness scripts in a temp folder; shipped in the sandbox image."
+scenarios = ["source-audit", "web-assessment"]
+skills = ["python"]
+binaries = ["python3"]
+packages = { apt = "python3", dnf = "python3", pacman = "python" }
+install = { apt = "sudo apt-get install -y python3", dnf = "sudo dnf install -y python3", pacman = "sudo pacman -S python" }
+in_image = true
+rust_helper = false
+intrusive = false
+
+[[tools]]
+name = "nmap"
+purpose = "Port and service discovery on in-scope hosts with version detection; shipped in the sandbox image."
+scenarios = ["network-recon"]
+skills = ["nmap", "blackbox-web"]
+binaries = ["nmap"]
+packages = { apt = "nmap", dnf = "nmap", pacman = "nmap" }
+install = { apt = "sudo apt-get install -y nmap", dnf = "sudo dnf install -y nmap", pacman = "sudo pacman -S nmap" }
+in_image = true
+rust_helper = false
+intrusive = true
+
+[[tools]]
+name = "semgrep"
+purpose = "Fast multi-language static analysis for source audits: injection, authz and unsafe code patterns."
+scenarios = ["source-audit"]
+skills = ["semgrep", "source-audit", "injection-command", "injection-template"]
+binaries = ["semgrep"]
+packages = { dnf = "semgrep", pacman = "semgrep" }
+install = { apt = "sudo apt-get install -y pipx && pipx install semgrep", dnf = "sudo dnf install -y semgrep", pacman = "sudo pacman -S semgrep" }
+in_image = false
+rust_helper = false
+intrusive = false
+
+[[tools]]
+name = "trivy"
+purpose = "Scan dependencies, container images and filesystems for known vulnerabilities, secrets and misconfigurations."
+scenarios = ["source-audit", "container-hardening"]
+skills = ["trivy", "dependency-sca", "container-os"]
+binaries = ["trivy"]
+packages = { apt = "trivy", dnf = "trivy", pacman = "trivy" }
+install = { apt = "sudo apt-get install -y trivy (after adding the Aqua apt repository from https://trivy.dev/latest/docs/getting-started/installation/)", dnf = "sudo dnf install -y trivy (after adding the Aqua dnf repository from https://trivy.dev/latest/docs/getting-started/installation/)", pacman = "sudo pacman -S trivy" }
+in_image = false
+rust_helper = false
+intrusive = false
+
+[[tools]]
+name = "osv-scanner"
+purpose = "Query OSV for known vulnerabilities in lockfiles and installed dependencies."
+scenarios = ["source-audit", "dependency-review"]
+skills = ["osv-scanner", "dependency-sca", "source-audit"]
+binaries = ["osv-scanner"]
+packages = { pacman = "osv-scanner" }
+install = { apt = "CGO_ENABLED=0 go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest (or download the release binary from https://google.github.io/osv-scanner/installation/)", dnf = "CGO_ENABLED=0 go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest (or download the release binary from https://google.github.io/osv-scanner/installation/)", pacman = "sudo pacman -S osv-scanner" }
+in_image = false
+rust_helper = false
+intrusive = false
+
+[[tools]]
+name = "gitleaks"
+purpose = "Scan git history and working trees for committed secrets and credentials."
+scenarios = ["source-audit", "secrets-review"]
+skills = ["gitleaks", "secrets"]
+binaries = ["gitleaks"]
+packages = { apt = "gitleaks", dnf = "gitleaks", pacman = "gitleaks" }
+install = { apt = "sudo apt-get install -y gitleaks", dnf = "sudo dnf install -y gitleaks", pacman = "sudo pacman -S gitleaks" }
+in_image = false
+rust_helper = false
+intrusive = false
+
+[[tools]]
+name = "lynis"
+purpose = "Host and container hardening audit for operating-system configuration weaknesses."
+scenarios = ["system-hardening"]
+skills = ["container-os", "source-audit"]
+binaries = ["lynis"]
+packages = { apt = "lynis", dnf = "lynis", pacman = "lynis" }
+install = { apt = "sudo apt-get install -y lynis", dnf = "sudo dnf install -y lynis", pacman = "sudo pacman -S lynis" }
+in_image = false
+rust_helper = false
+intrusive = false
+
+[[tools]]
+name = "zaproxy"
+purpose = "Passive and active web application scanning for authz, injection, XSS and CSRF checks."
+scenarios = ["web-assessment"]
+skills = ["zap-baseline", "blackbox-web", "authz", "csrf", "xss"]
+binaries = ["zaproxy", "zap.sh"]
+packages = { apt = "zaproxy", dnf = "zaproxy" }
+install = { apt = "sudo apt-get install -y zaproxy", dnf = "sudo dnf install -y zaproxy", pacman = "download the ZAP bundle from https://www.zaproxy.org/download/ (no pacman package)" }
+in_image = false
+rust_helper = false
+intrusive = true
+
+[[tools]]
+name = "sqlmap"
+purpose = "Detect and verify SQL injection parameters on explicitly in-scope targets."
+scenarios = ["web-assessment"]
+skills = ["injection-sql", "blackbox-web"]
+binaries = ["sqlmap"]
+packages = { apt = "sqlmap", dnf = "sqlmap", pacman = "sqlmap" }
+install = { apt = "sudo apt-get install -y sqlmap", dnf = "sudo dnf install -y sqlmap", pacman = "sudo pacman -S sqlmap" }
+in_image = false
+rust_helper = false
+intrusive = true
+
+[[tools]]
+name = "nikto"
+purpose = "Web server scanner for risky files, outdated components and dangerous configuration."
+scenarios = ["web-assessment"]
+skills = ["blackbox-web", "api-testing", "zap-baseline"]
+binaries = ["nikto"]
+packages = { apt = "nikto", dnf = "nikto", pacman = "nikto" }
+install = { apt = "sudo apt-get install -y nikto", dnf = "sudo dnf install -y nikto", pacman = "sudo pacman -S nikto" }
+in_image = false
+rust_helper = false
+intrusive = true
+
+[[tools]]
+name = "k6"
+purpose = "Bounded load and rate-limit checks with explicit per-host RPS, concurrency and duration limits."
+scenarios = ["load-testing"]
+skills = ["api-testing", "blackbox-web"]
+binaries = ["k6"]
+packages = { apt = "k6", dnf = "k6", pacman = "k6" }
+install = { apt = "sudo apt-get install -y k6 (after adding the Grafana apt repository from https://grafana.com/docs/k6/latest/set-up/install-k6/)", dnf = "sudo dnf install -y k6 (after adding the Grafana rpm repository from https://grafana.com/docs/k6/latest/set-up/install-k6/)", pacman = "sudo pacman -S k6" }
+in_image = false
+rust_helper = false
+intrusive = true
+
+[[tools]]
+name = "dani-cyber-http"
+purpose = "Probe an in-scope URL and fingerprint HTTP headers, TLS certificate and technology hints."
+scenarios = ["web-assessment"]
+skills = ["blackbox-web", "openssl", "api-testing"]
+binaries = ["dani-cyber-http"]
+in_image = true
+rust_helper = true
+intrusive = true
+
+[[tools]]
+name = "dani-cyber-discover"
+purpose = "Discover endpoints from crawling, robots.txt, sitemaps, OpenAPI specs and JavaScript bundles."
+scenarios = ["web-assessment", "endpoint-discovery"]
+skills = ["blackbox-web", "api-testing"]
+binaries = ["dani-cyber-discover"]
+in_image = true
+rust_helper = true
+intrusive = true
+
+[[tools]]
+name = "dani-cyber-ports"
+purpose = "Check port and service reachability on in-scope hosts with safe banner grabs (nmap fallback)."
+scenarios = ["network-recon"]
+skills = ["nmap", "blackbox-web"]
+binaries = ["dani-cyber-ports"]
+in_image = true
+rust_helper = true
+intrusive = true
+
+[[tools]]
+name = "dani-cyber-db"
+purpose = "Probe scoped database ports for unauthenticated exposure and server posture without brute force."
+scenarios = ["database-exposure"]
+skills = ["db-exposure", "blackbox-web"]
+binaries = ["dani-cyber-db"]
+in_image = true
+rust_helper = true
+intrusive = true
+
+[[tools]]
+name = "dani-cyber-load"
+purpose = "Run bounded load and rate-limit checks with per-host RPS, concurrency, duration and jitter controls."
+scenarios = ["load-testing"]
+skills = ["api-testing", "blackbox-web"]
+binaries = ["dani-cyber-load"]
+in_image = true
+rust_helper = true
+intrusive = true
+
+[[tools]]
+name = "dani-cyber-poc"
+purpose = "Run and replay standalone proof-of-concept scripts, capturing deterministic request and response evidence."
+scenarios = ["validation", "web-assessment"]
+skills = ["negative-controls", "blackbox-web"]
+binaries = ["dani-cyber-poc"]
+in_image = true
+rust_helper = true
+intrusive = true
+
+[[tools]]
+name = "dani-cyber-cvss"
+purpose = "Validate CVSS vectors and compute base, temporal and environmental scores."
+scenarios = ["reporting"]
+skills = ["cvss"]
+binaries = ["dani-cyber-cvss"]
+in_image = true
+rust_helper = true
+intrusive = false
+
+[[tools]]
+name = "dani-cyber-report"
+purpose = "Export validated findings to Markdown and SARIF 2.1 reports with evidence references."
+scenarios = ["reporting"]
+skills = ["report-template", "cvss"]
+binaries = ["dani-cyber-report"]
+in_image = true
+rust_helper = true
+intrusive = false

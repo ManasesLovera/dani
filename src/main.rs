@@ -9,6 +9,7 @@ mod config;
 mod conversation;
 mod engagement;
 mod finding;
+mod governor;
 mod guard;
 mod herdr;
 mod images;
@@ -22,16 +23,19 @@ mod process;
 mod question;
 mod question_view;
 mod ratelimit;
+mod rules;
 mod runner;
 mod sandbox;
 mod scope;
 mod selection;
+mod skills;
 mod session_picker;
 mod shellparse;
 mod sessions;
 mod sidebar;
 mod tasks;
 mod theme;
+mod toolchain;
 mod tools;
 mod ui;
 mod untrusted;
@@ -111,9 +115,38 @@ enum CyberAction {
         #[arg(long)]
         template: Option<std::path::PathBuf>,
     },
+    /// Run the offline security rules over files of a project.
+    Scan {
+        /// Files or folders (default: the whole project).
+        paths: Vec<std::path::PathBuf>,
+        /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+        /// Lowest severity to list: info, low, medium, high or critical.
+        #[arg(long, default_value = "info")]
+        severity: String,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the trusted engagement path and mode for a project.
     Show {
         /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+    },
+    /// Engage the cyber kill switch: stop one engagement (with --project)
+    /// or every cyber engagement and worker (without it).
+    Stop {
+        /// Project folder whose engagement is stopped; omit to stop every
+        /// cyber engagement with the global STOP flag.
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+    },
+    /// Release the cyber kill switch flag (one project, or globally).
+    Resume {
+        /// Project folder whose engagement flag is cleared; omit to clear
+        /// the global STOP flag.
         #[arg(long)]
         project: Option<std::path::PathBuf>,
     },
@@ -288,6 +321,59 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
             );
             Ok(())
         }
+        CyberAction::Scan { paths, project, severity, json } => {
+            let project = resolve_project(project)?;
+            let severity = rules::Severity::parse(&severity)
+                .ok_or_else(|| format!("unknown severity {severity:?}"))?;
+            // Relative paths are resolved from the current directory.
+            let current = std::env::current_dir().map_err(|err| err.to_string())?;
+            let paths: Vec<_> = paths.iter().map(|path| current.join(path)).collect();
+            let report = rules::Scanner::for_project(&project)
+                .min_severity(severity)
+                .scan(&paths, &AtomicBool::new(false))?;
+            let text = if json {
+                serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+            } else {
+                report.render()
+            };
+            // A closed pipe (`| head`) is not an error worth reporting.
+            let _ = writeln!(stdout(), "{text}");
+            Ok(())
+        }
+        CyberAction::Stop { project } => {
+            let state = scope::default_state_root();
+            match project {
+                Some(project) => {
+                    let project = resolve_project(Some(project))?;
+                    let path = governor::set_engagement_stop(&state, &project)?;
+                    println!(
+                        "Stopped cyber engagement for {}: {}",
+                        project.display(),
+                        path.display()
+                    );
+                }
+                None => {
+                    let path = governor::set_global_stop(&state)?;
+                    println!("Stopped every cyber engagement: {}", path.display());
+                }
+            }
+            Ok(())
+        }
+        CyberAction::Resume { project } => {
+            let state = scope::default_state_root();
+            match project {
+                Some(project) => {
+                    let project = resolve_project(Some(project))?;
+                    governor::clear_engagement_stop(&state, &project)?;
+                    println!("Resumed cyber engagement for {}", project.display());
+                }
+                None => {
+                    governor::clear_global_stop(&state)?;
+                    println!("Resumed every cyber engagement");
+                }
+            }
+            Ok(())
+        }
         CyberAction::Show { project } => {
             let project = resolve_project(project)?;
             let path = scope::trusted_engagement_path(&project);
@@ -302,6 +388,16 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
                             scope::Mode::Greybox => "greybox",
                         }
                     );
+                    let state = scope::default_state_root();
+                    if governor::global_stop_active(&state) {
+                        println!("global kill switch = active ({})", governor::global_stop_path(&state).display());
+                    }
+                    if governor::engagement_stop_active(&state, &project) {
+                        println!(
+                            "engagement kill switch = active ({})",
+                            governor::engagement_stop_path(&state, &project).display()
+                        );
+                    }
                     Ok(())
                 }
                 Ok(None) => {
@@ -491,6 +587,44 @@ mod tests {
             cli.command,
             Some(Command::Cyber { action: CyberAction::Show { .. } })
         ));
+        let cli = Cli::try_parse_from(["dani", "cyber", "stop"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Stop { project: None } })
+        ));
+        let cli = Cli::try_parse_from(["dani", "cyber", "stop", "--project", "/tmp/p"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Stop { project: Some(_) } })
+        ));
+        let cli = Cli::try_parse_from(["dani", "cyber", "resume"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Resume { project: None } })
+        ));
+        let cli = Cli::try_parse_from(["dani", "cyber", "resume", "--project", "/tmp/p"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cyber { action: CyberAction::Resume { project: Some(_) } })
+        ));
+    }
+
+    #[test]
+    fn cyber_scan_parses_and_runs() {
+        let dir = std::env::temp_dir().join(format!("dani-scan-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.py"), "eval(x)").unwrap();
+        let project = dir.to_str().unwrap();
+        let run = |extra: &[&str]| {
+            let args = [&["dani", "cyber", "scan", "--project", project], extra].concat();
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Command::Cyber { action }) => run_cyber_command(action),
+                _ => panic!("expected cyber scan"),
+            }
+        };
+        assert!(run(&["--json", "--severity", "high"]).is_ok());
+        assert!(run(&["--severity", "huge"]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,58 @@
+# Browser, SQL and redirect sinks.
+[[rule]]
+id = "web.html-sink"
+category = "xss"
+cwe = "CWE-79"
+severity = "medium"
+confidence = "medium"
+langs = ["js", "html"]
+pattern = '''\.(innerHTML|outerHTML)\s*\+?=[^=]|\bdocument\.write(ln)?\s*\(|\.insertAdjacentHTML\s*\(|dangerouslySetInnerHTML'''
+unless = '''(innerHTML|outerHTML)\s*=\s*(["'][^"'$+]*["']|``)\s*(;|$)|DOMPurify\.sanitize'''
+explanation = "Writes HTML into the DOM; unsanitized input leads to cross-site scripting."
+remediation = "Use textContent or framework escaping, or sanitize with a maintained sanitizer."
+
+[[rule]]
+id = "web.script-without-sri"
+category = "supply-chain"
+cwe = "CWE-353"
+severity = "low"
+confidence = "high"
+langs = ["html", "php", "js", "ruby"]
+multiline = true
+pattern = '''<script\b[^>]*\bsrc\s*=\s*["'](https?:)?//[^>]*>'''
+unless = '''\bintegrity\s*='''
+explanation = "Third-party script is loaded without Subresource Integrity."
+remediation = "Add integrity and crossorigin attributes, or self-host the script."
+
+[[rule]]
+id = "sql.string-building"
+category = "injection"
+cwe = "CWE-89"
+severity = "high"
+confidence = "medium"
+langs = ["code"]
+pattern = '''(?i)["'`](select\b.+\bfrom\b|insert\s+into\b|update\s+\w+\s+set\b|delete\s+from\b).*["'`]\s*\+\s*[a-z_$]|(\bf["']|`)(select\b.+\bfrom\b|insert\s+into\b|update\s+\w+\s+set\b|delete\s+from\b).*(\$\{|\{[a-z_])|format!?\s*\(\s*"(select\b.+\bfrom\b|insert\s+into\b|update\s+\w+\s+set\b|delete\s+from\b)[^"]*\{|["'](select\b.+\bfrom\b|insert\s+into\b|update\s+\w+\s+set\b|delete\s+from\b).*["']\s*(%\s*[a-z_(]|\.format\s*\()|"(select\b.+\bfrom\b|insert\s+into\b|update\s+\w+\s+set\b|delete\s+from\b)[^"]*(\$[a-z_{]|#\{)'''
+explanation = "SQL text is assembled from variables instead of bound parameters."
+remediation = "Use parameterized queries; allowlist identifiers that cannot be bound."
+
+[[rule]]
+id = "web.open-redirect"
+category = "open-redirect"
+cwe = "CWE-601"
+severity = "medium"
+confidence = "low"
+langs = ["js", "python", "php", "ruby", "java", "csharp", "go"]
+pattern = '''(?i)\b(redirect|sendRedirect|redirect_to)\s*\(?\s*(req\.(query|body|params)|request\.(args|GET|POST|values|form|getParameter|query)|params\[|\$_(GET|POST|REQUEST)|r\.URL\.Query|r\.FormValue)|location(\.href)?\s*=[^=].*(searchParams\.get|URLSearchParams|location\.hash)|header\s*\(\s*["']Location:\s*["']\s*\.\s*\$_'''
+explanation = "Redirect target comes from request data."
+remediation = "Allow only relative paths or an allowlist of destinations."
+
+[[rule]]
+id = "web.cors-wildcard"
+category = "misconfiguration"
+cwe = "CWE-942"
+severity = "low"
+confidence = "medium"
+langs = ["code", "nginx", "apache", "conf", "yaml", "json", "toml", "xml"]
+pattern = '''(?i)Access-Control-Allow-Origin["']?\s*[,:=]?\s*["']?\*|allow_origins\s*=\s*\[\s*["']\*|\borigin\s*:\s*["']\*["']'''
+explanation = "Any origin may read responses."
+remediation = "List the trusted origins explicitly."

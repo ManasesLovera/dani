@@ -48,8 +48,28 @@ pub enum ToolCall {
         glob: Option<String>,
         ignore_case: bool,
     },
+    /// Loads a cyber playbook from the skill library by name or query.
+    LoadSkill {
+        name: Option<String>,
+        query: Option<String>,
+    },
+    /// Runs the deterministic security rules over files (`rules`).
+    SecurityScan {
+        path: Option<String>,
+        min_severity: Option<String>,
+    },
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
+    /// Read-only cyber tool inventory: detects host and sandbox tools and
+    /// reports missing ones with why they help and how to install them.
+    CheckTools {
+        /// Only tools used by this scenario id.
+        #[serde(default)]
+        scenario: Option<String>,
+        /// Only these tool names.
+        #[serde(default)]
+        tools: Vec<String>,
+    },
     // The task board carries out the ones below.
     SpawnAgent {
         agent: String,
@@ -161,7 +181,10 @@ impl ToolCall {
             ToolCall::FetchWeb { .. } => "fetch_web",
             ToolCall::Glob { .. } => "glob",
             ToolCall::Grep { .. } => "grep",
+            ToolCall::LoadSkill { .. } => "load_skill",
+            ToolCall::SecurityScan { .. } => "security_scan",
             ToolCall::AskUser { .. } => "ask_user",
+            ToolCall::CheckTools { .. } => "check_tools",
             ToolCall::SpawnAgent { .. } => "spawn_agent",
             ToolCall::CreateTasks { .. } => "create_tasks",
             ToolCall::MessageAgent { .. } => "message_agent",
@@ -264,9 +287,31 @@ impl ToolCall {
                 }
                 text
             }
+            ToolCall::LoadSkill { name, query } => match (name, query) {
+                (Some(name), _) => format!("load_skill: {name}"),
+                (None, Some(query)) => format!("load_skill: query {query:?}"),
+                (None, None) => "load_skill".to_string(),
+            },
+            ToolCall::SecurityScan { path, .. } => {
+                format!("security_scan: {}", path.as_deref().unwrap_or("."))
+            }
             ToolCall::AskUser { questions } => {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
+            }
+            ToolCall::CheckTools { scenario, tools } => {
+                let mut parts = Vec::new();
+                if let Some(scenario) = scenario {
+                    parts.push(format!("scenario {scenario}"));
+                }
+                if !tools.is_empty() {
+                    parts.push(tools.join(", "));
+                }
+                if parts.is_empty() {
+                    "check_tools".to_string()
+                } else {
+                    format!("check_tools: {}", parts.join("; "))
+                }
             }
             ToolCall::SpawnAgent { agent, title, model, .. } => {
                 let model = model.as_ref().map(|model| format!(", {model}")).unwrap_or_default();
@@ -709,8 +754,37 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         },
+        "load_skill" => ToolCall::LoadSkill {
+            name: line(args, "name"),
+            query: args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+                .map(str::to_string),
+        },
+        "security_scan" => ToolCall::SecurityScan {
+            path: opt_str(args, "path"),
+            min_severity: opt_str(args, "min_severity"),
+        },
         "ask_user" | "question" => ToolCall::AskUser {
             questions: question::from_args(args)?,
+        },
+        "check_tools" => ToolCall::CheckTools {
+            scenario: opt_str(args, "scenario"),
+            tools: args
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|tool| !tool.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
         "spawn_agent" => ToolCall::SpawnAgent {
             agent: opt_str(args, "agent").unwrap_or_else(|| "general".to_string()),
@@ -911,6 +985,25 @@ fn all_schemas() -> Value {
                 "ignore_case": {"type": "boolean"},
             }),
             &["pattern"]),
+        tool("load_skill",
+            "Load a cybersecurity playbook (Markdown skill) by name, or search the skill \
+             library with keywords or tags when unsure of the name. Skills cover \
+             vulnerability classes, stacks, tool syntax, scenario playbooks, negative \
+             controls, CVSS and report templates; project and user skills replace built-ins \
+             of the same name. Load only the skills you need.",
+            json!({
+                "name": {"type": "string", "description": "Exact skill name such as `authz`, `ssrf` or `injection-sql`; case, a directory prefix and `.md` are ignored."},
+                "query": {"type": "string", "description": "Keywords or tags when the name is unknown, such as `ssrf`, `sql injection` or `report template`. Returns matching skill names when several fit."},
+            }),
+            &[]),
+        tool("security_scan",
+            "Run dani's offline security rules (injection, web, crypto, config and CI workflow) \
+             over a file or folder. Hits are suspected candidates to verify.",
+            json!({
+                "path": {"type": "string", "description": "File or folder; the whole project by default."},
+                "min_severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
+            }),
+            &[]),
         tool("ask_user",
             "Ask the user 1 to 4 multiple-choice questions and wait for the answers. Only for \
              decisions that block the work and are the user's to make. A free-text choice is \
@@ -945,6 +1038,22 @@ fn all_schemas() -> Value {
                 },
             }),
             &["questions"]),
+        tool("check_tools",
+            "Read-only cyber tool inventory: detect which catalogued tools are available on \
+             the host and inside the sandbox image. Missing tools are returned with why each \
+             helps, the scenarios and skills that use it, its package names and install \
+             commands per distro. Prefer tools already in the sandbox image and the Rust \
+             helpers. This never installs anything: ask the user with ask_user before \
+             installing a tool or running any install command.",
+            json!({
+                "scenario": {"type": "string", "description": "Only tools used by this scenario id."},
+                "tools": {
+                    "type": "array",
+                    "description": "Only these catalogued tool names.",
+                    "items": {"type": "string"},
+                },
+            }),
+            &[]),
         tool("spawn_agent",
             "Start an agent in the background on one piece of work. It cannot see this chat, so \
              the prompt must hold everything it needs. Agents use a default model for this \
@@ -1156,13 +1265,26 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         ToolCall::Grep { pattern, path, glob, ignore_case } => {
             run_grep(cwd, pattern, path.as_deref(), glob.as_deref(), *ignore_case)
         }
+        ToolCall::LoadSkill { name, query } => {
+            crate::skills::execute(name.as_deref(), query.as_deref(), cwd)
+        }
         ToolCall::FindingSave { .. }
         | ToolCall::FindingList { .. }
         | ToolCall::CoverageMark { .. }
         | ToolCall::CoverageList { .. }
         | ToolCall::EngagementNote { .. }
         | ToolCall::BudgetStatus => run_engagement(call, cwd),
+        ToolCall::SecurityScan { path, min_severity } => {
+            run_security_scan(cwd, path.as_deref(), min_severity.as_deref(), cancel)
+        }
         ToolCall::AskUser { .. } => question::DECLINED.to_string(),
+        ToolCall::CheckTools { scenario, tools } => crate::toolchain::execute_check_tools(
+            cwd,
+            &crate::toolchain::DetectEnv::resolve(),
+            scenario.as_deref(),
+            tools,
+            false,
+        ),
         _ => format!("{} is not available here.", call.name()),
     }
 }
@@ -1414,6 +1536,26 @@ fn finding_details(args: &Value) -> crate::finding::FindingDetails {
         control_expected: text("control_expected"),
         fix: text("fix"),
         references: text("references"),
+    }
+}
+
+fn run_security_scan(
+    cwd: &Path,
+    path: Option<&str>,
+    min_severity: Option<&str>,
+    cancel: &AtomicBool,
+) -> String {
+    let severity = match min_severity {
+        Some(text) => match crate::rules::Severity::parse(text) {
+            Some(severity) => severity,
+            None => return format!("Error: unknown severity {text:?}"),
+        },
+        None => crate::rules::Severity::Info,
+    };
+    let paths: Vec<std::path::PathBuf> = path.into_iter().map(Into::into).collect();
+    match crate::rules::Scanner::for_project(cwd).min_severity(severity).scan(&paths, cancel) {
+        Ok(report) => truncate(report.render()),
+        Err(err) => format!("Error: {err}"),
     }
 }
 
@@ -1864,19 +2006,37 @@ fn run_search_guarded(
     }
 }
 
+/// A search HTTP client together with the governor's request admission.
+/// The admission is held until this value drops, so the concurrency lease
+/// covers the actual request and response-body read.
+struct SearchClient {
+    client: Client,
+    _admission: Option<crate::governor::RequestAdmission>,
+}
+
 fn search_client(
     url: &str,
     guard: Option<&crate::netguard::NetGuard>,
-) -> Result<Client, String> {
+) -> Result<SearchClient, String> {
     match guard {
         Some(guard) => guard
             .client_for(url, "POST")
-            .map(|(client, _)| client)
+            .map(|(client, _, admission)| SearchClient { client, _admission: admission })
             .map_err(|err| format!("Blocked by engagement scope: {err}")),
         None => Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
+            .map(|client| SearchClient { client, _admission: None })
             .map_err(|err| format!("Error building HTTP client: {err}")),
+    }
+}
+
+/// The Exa endpoint `search_web` uses with the current environment; the
+/// conversation pre-checks it against the engagement scope when stopped.
+pub fn search_url() -> &'static str {
+    match std::env::var("EXA_API_KEY") {
+        Ok(key) if !key.trim().is_empty() => "https://api.exa.ai/search",
+        _ => "https://mcp.exa.ai/mcp",
     }
 }
 
@@ -1887,8 +2047,8 @@ fn run_search_api(
     key: &str,
     guard: Option<&crate::netguard::NetGuard>,
 ) -> String {
-    let url = "https://api.exa.ai/search";
-    let client = match search_client(url, guard) {
+    let url = search_url();
+    let search = match search_client(url, guard) {
         Ok(client) => client,
         Err(err) => return err,
     };
@@ -1900,7 +2060,8 @@ fn run_search_api(
         "contents": { "text": { "maxCharacters": 1200 } }
     });
 
-    let response = match client
+    let response = match search
+        .client
         .post(url)
         .header("x-api-key", key)
         .header("content-type", "application/json")
@@ -1953,8 +2114,8 @@ fn run_search_anonymous(
     num_results: usize,
     guard: Option<&crate::netguard::NetGuard>,
 ) -> String {
-    let url = "https://mcp.exa.ai/mcp";
-    let client = match search_client(url, guard) {
+    let url = search_url();
+    let search = match search_client(url, guard) {
         Ok(client) => client,
         Err(err) => return err,
     };
@@ -1972,7 +2133,8 @@ fn run_search_anonymous(
         }
     });
 
-    let response = match client
+    let response = match search
+        .client
         .post(url)
         .header("accept", "application/json, text/event-stream")
         .header("content-type", "application/json")
@@ -2609,6 +2771,24 @@ mod tests {
     }
 
     #[test]
+    fn security_scan_is_advertised_parsed_and_executed() {
+        let dir = std::env::temp_dir().join(format!("dani-scan-tool-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.py"), "eval(x)\n").unwrap();
+        assert_eq!(schemas(Some(&["security_scan"])).as_array().unwrap().len(), 1);
+        let run = |args: Value| {
+            let call = build_call("security_scan", &args).unwrap();
+            assert_eq!(decision("plan", &call), ToolDecision::Allow);
+            execute(&call, &dir, &AtomicBool::new(false))
+        };
+        assert!(run(json!({})).contains("script.eval"));
+        assert!(run(json!({"path": "a.py", "min_severity": "critical"})).starts_with("0 suspected"));
+        assert!(run(json!({"path": "nope"})).starts_with("Error: "));
+        assert!(run(json!({"min_severity": "huge"})).starts_with("Error: "));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn glob_and_grep_find_files_and_lines() {
         let dir = std::env::temp_dir().join(format!("dani-search-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2809,6 +2989,50 @@ mod tests {
     }
 
     #[test]
+    fn check_tools_parses_describes_and_never_needs_approval() {
+        let text = canonical_block(
+            "check_tools",
+            &json!({"scenario": "web-assessment", "tools": [" semgrep ", "trivy", ""]}),
+        );
+        let parsed = parse(&text).expect("parses");
+        match first(parsed) {
+            call @ ToolCall::CheckTools { .. } => {
+                let ToolCall::CheckTools { scenario, tools } = &call else { unreachable!() };
+                assert_eq!(scenario.as_deref(), Some("web-assessment"));
+                assert_eq!(tools, &["semgrep", "trivy"]);
+                assert_eq!(call.name(), "check_tools");
+                assert_eq!(call.summary(), "check_tools: scenario web-assessment; semgrep, trivy");
+                assert!(!call.for_board());
+                for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+                    assert_eq!(decision(mode, &call), ToolDecision::Allow, "{mode}");
+                }
+            }
+            other => panic!("expected check_tools, got {other:?}"),
+        }
+        let empty = build_call("check_tools", &json!({})).expect("all fields optional");
+        assert_eq!(empty.summary(), "check_tools");
+        let schema = schemas(None);
+        let tool = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| {
+                tool.pointer("/function/name").and_then(Value::as_str) == Some("check_tools")
+            })
+            .expect("schema entry");
+        let required = tool
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(required.is_empty(), "{required:?}");
+        let about = tool.pointer("/function/description").and_then(Value::as_str).unwrap();
+        assert!(
+            about.contains("Read-only") && about.contains("ask_user") && about.contains("never installs"),
+            "{about}"
+        );
+    }
+
+    #[test]
     fn bad_native_calls_say_what_was_wrong() {
         let cut = Block::native("write_file", r#"{"path":"a","content":"fn"#, true);
         assert!(cut.call.unwrap_err().contains("output token limit"));
@@ -2816,6 +3040,43 @@ mod tests {
         assert!(missing.call.unwrap_err().contains("Required: path, content. Received: path"));
         let unknown = Block::native("teleport", "", false);
         assert!(unknown.call.unwrap_err().contains("Available tools: bash"));
+    }
+
+    #[test]
+    fn load_skill_parses_is_read_only_and_returns_skill_content() {
+        let named = build_call("load_skill", &json!({"name": "authz"})).unwrap();
+        assert!(matches!(&named, ToolCall::LoadSkill { name: Some(name), query: None } if name == "authz"));
+        assert_eq!(named.name(), "load_skill");
+        assert_eq!(named.summary(), "load_skill: authz");
+        for mode in ["plan", "manual", "ask", "acceptEdits", "auto"] {
+            assert_eq!(decision(mode, &named), ToolDecision::Allow, "{mode}");
+        }
+        assert!(!crate::untrusted::is_untrusted_tool(&named));
+
+        let queried = build_call("load_skill", &json!({"query": " sql injection "})).unwrap();
+        assert!(
+            matches!(&queried, ToolCall::LoadSkill { name: None, query: Some(q) } if q == "sql injection")
+        );
+        let empty = build_call("load_skill", &json!({})).unwrap();
+        assert!(matches!(&empty, ToolCall::LoadSkill { name: None, query: None }));
+
+        let schema = schemas(Some(&["load_skill"]));
+        assert_eq!(schema.as_array().unwrap().len(), 1);
+        assert_eq!(schema.pointer("/0/function/name").and_then(Value::as_str), Some("load_skill"));
+        assert!(schema.pointer("/0/function/parameters/properties/name").is_some());
+        assert!(schema.pointer("/0/function/parameters/properties/query").is_some());
+
+        let dir = std::env::temp_dir().join(format!("dani-load-skill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run = |call: ToolCall| execute(&call, &dir, &AtomicBool::new(false));
+        let loaded = run(ToolCall::LoadSkill { name: Some("vuln/authz.md".into()), query: None });
+        assert!(loaded.starts_with("Skill: authz — category: vuln — source: built-in"), "{loaded}");
+        let queried = run(ToolCall::LoadSkill { name: None, query: Some("sql injection".into()) });
+        assert!(queried.starts_with("Skill: injection-sql — "), "{queried}");
+        let missing = run(empty);
+        assert!(missing.starts_with("Error: load_skill needs a name or a query"), "{missing}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

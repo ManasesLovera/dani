@@ -5,7 +5,8 @@
 //! checked and hashed are what runs (`sh -c`), so a script cannot change
 //! between approval and execution. Each script must be allowed outright by the
 //! approval rules: nobody sees its contents to confirm them. Network access
-//! goes through the engagement's scope gate and each run takes a rate slot.
+//! goes through the engagement's scope gate, where the governor admits every
+//! request; the governor also stops replays and counts failed ones.
 
 use std::fs;
 use std::io::Write;
@@ -133,7 +134,14 @@ fn check_target(guard: &NetGuard, target: &str) -> Result<(), String> {
             _ => guard.check_host(target),
         }
     };
-    checked.map(drop).map_err(|err| format!("blocked by engagement scope: {err}"))
+    checked.map(drop).map_err(|err| {
+        if let Some(governor) = guard.governor()
+            && crate::governor::is_scope_reason(&err)
+        {
+            governor.record_scope_violation(&err);
+        }
+        format!("blocked by engagement scope: {err}")
+    })
 }
 
 struct Ran {
@@ -165,7 +173,10 @@ fn replay(
     }
 
     let mut execute = |script: &Script| -> Result<Ran, String> {
-        crate::ratelimit::admit(store, guard.scope(), cancel)?;
+        // The kill switch or a budget may have tripped since admission.
+        if let Some(governor) = guard.governor() {
+            governor.check_ready()?;
+        }
         let started_at = now_text();
         let output = run_script(&script.text)?;
         if cancel.load(Ordering::Relaxed) {
@@ -230,6 +241,14 @@ fn replay(
     let json = serde_json::to_string_pretty(&record).map_err(|err| err.to_string())?;
     save("record.json", &json)?;
     let status = store.record_validation(&finding, record.clone())?;
+    if let Some(governor) = guard.governor() {
+        match verdict {
+            ValidationVerdict::Passed => governor.record_validator_success(),
+            ValidationVerdict::Failed => {
+                governor.record_validator_failure(&format!("{} did not reproduce", finding.id));
+            }
+        }
+    }
 
     let line = |name: &str, check: &CheckRecord, ran: &Ran| {
         let mut end = ran.stdout.len().min(EXCERPT);
@@ -360,7 +379,6 @@ mod tests {
         let dir = fixture.store.dir();
         assert!(fs::read_to_string(dir.join(&record.positive.output)).unwrap().contains("LEAKED"));
         assert!(fs::read_to_string(dir.join(&record.negative.output)).unwrap().contains("no results"));
-        assert_eq!(fixture.store.budget().unwrap().requests, 2);
     }
 
     #[test]
@@ -402,7 +420,6 @@ mod tests {
         reject(&source, "approval");
         update(|d| d.status = Some("false-positive".into()));
         reject(&source, "false-positive");
-        assert_eq!(fixture.store.budget().unwrap().requests, 0);
     }
 
     #[test]

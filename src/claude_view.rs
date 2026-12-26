@@ -474,6 +474,7 @@ fn tool_call(
         Ok(call @ ToolCall::SetTaskModel { .. }) => ("Model", detail(call)),
         Ok(call @ ToolCall::EditTask { .. }) => ("Edit task", detail(call)),
         Ok(ToolCall::ListTasks) => ("List tasks", String::new()),
+        Ok(call @ ToolCall::CheckTools { .. }) => ("Check tools", detail(call)),
         Ok(call @ ToolCall::StopTask { .. }) => ("Stop", detail(call)),
         Ok(call @ ToolCall::DeleteTask { .. }) => ("Delete", detail(call)),
         _ => (block.name.as_str(), String::new()),
@@ -541,7 +542,23 @@ fn detail(call: &ToolCall) -> String {
         ToolCall::FetchWeb { url } => url.clone(),
         ToolCall::Glob { pattern, path } => search_args(pattern, path, &None),
         ToolCall::Grep { pattern, path, glob, .. } => search_args(pattern, path, glob),
+        ToolCall::LoadSkill { name, query } => match (name, query) {
+            (Some(name), _) => name.clone(),
+            (None, Some(query)) => format!("search \"{query}\""),
+            (None, None) => call.summary(),
+        },
+        ToolCall::SecurityScan { path, .. } => short_path(path.as_deref().unwrap_or(".")),
         ToolCall::AskUser { .. } | ToolCall::ListTasks => call.summary(),
+        ToolCall::CheckTools { scenario, tools } => {
+            let mut parts = Vec::new();
+            if let Some(scenario) = scenario {
+                parts.push(format!("scenario {scenario}"));
+            }
+            if !tools.is_empty() {
+                parts.push(tools.join(", "));
+            }
+            parts.join(" · ")
+        }
         ToolCall::SpawnAgent { agent, title, model, .. } => {
             let model = model.as_ref().map(|model| format!(" · {model}")).unwrap_or_default();
             format!("{title} · {agent}{model}")

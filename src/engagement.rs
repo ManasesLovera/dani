@@ -47,7 +47,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -293,9 +293,6 @@ pub struct Budget {
     /// Tool calls made in the engagement.
     #[serde(default)]
     pub tool_calls: u64,
-    /// Unix milliseconds of the last admitted request, for pacing.
-    #[serde(default)]
-    pub last_request_ms: u64,
 }
 
 impl Budget {
@@ -627,32 +624,6 @@ impl Store {
         Ok(status)
     }
 
-    /// Records one request and returns zero, or returns how long to wait
-    /// for the next slot. An exhausted time budget is an error.
-    pub fn admit_request(
-        &self,
-        interval: Duration,
-        max_time: Option<Duration>,
-    ) -> Result<Duration, String> {
-        let _lock = lock_exclusive(&self.dir)?;
-        let mut budget = self.read_budget()?;
-        let now = unix_now();
-        if max_time.is_some_and(|max| budget.elapsed_secs(now) >= max.as_secs()) {
-            return Err("the engagement time budget is exhausted".to_string());
-        }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as u64);
-        let since = Duration::from_millis(now_ms.saturating_sub(budget.last_request_ms));
-        if budget.last_request_ms != 0 && since < interval {
-            return Ok(interval - since);
-        }
-        budget.record_request(now, 1);
-        budget.last_request_ms = now_ms;
-        self.write_budget(&budget)?;
-        Ok(Duration::ZERO)
-    }
-
     /// All valid coverage entries in file order. Malformed lines are skipped.
     pub fn load_coverage(&self) -> Result<Vec<CoverageEntry>, String> {
         let _lock = lock_shared(&self.dir)?;
@@ -799,15 +770,11 @@ impl Store {
         let _lock = lock_exclusive(&self.dir)?;
         let mut budget = self.read_budget()?;
         update(&mut budget, now);
-        self.write_budget(&budget)?;
-        Ok(budget)
-    }
-
-    fn write_budget(&self, budget: &Budget) -> Result<(), String> {
-        let mut text = serde_json::to_string_pretty(budget)
+        let mut text = serde_json::to_string_pretty(&budget)
             .map_err(|err| format!("cannot encode {BUDGET_FILE}: {err}"))?;
         text.push('\n');
-        atomic_write(&self.dir, BUDGET_FILE, text.as_bytes())
+        atomic_write(&self.dir, BUDGET_FILE, text.as_bytes())?;
+        Ok(budget)
     }
 
     /// A concise, bounded summary of the state for the system prompt. It
