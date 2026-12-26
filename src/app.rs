@@ -809,6 +809,7 @@ impl App {
     /// Reads the agent definitions, once the working folder is known.
     pub fn load_agents(&mut self) {
         let (defs, problems) = agents::load(&self.cwd, self.provider);
+        self.board.layers = crate::layers::Layers::load(&self.cwd);
         self.board.defs = defs;
         self.chat.agent_catalog = self.board.catalog();
         for problem in problems {

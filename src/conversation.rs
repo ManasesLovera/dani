@@ -103,6 +103,47 @@ impl Drop for Compaction {
 /// Answers a request with events. Tests replace it with a script.
 pub type Backend = Arc<dyn Fn(ChatRequest, Sender<LlmEvent>, Arc<AtomicBool>) + Send + Sync>;
 
+/// Usage accumulated during one model request, logged once when it ends.
+/// Streaming providers report partial events (Claude `message_delta`,
+/// Antigravity step updates), so logging happens only after the request ends.
+#[derive(Debug, Default)]
+struct PendingUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+    cost_usd: Option<f64>,
+}
+
+impl PendingUsage {
+    /// Merges one usage event. Claude repeats cumulative output tokens across
+    /// events, so its tokens take the maximum; other providers report
+    /// additive per-call or per-step tokens.
+    fn merge(&mut self, usage: &llm::UsageUpdate, additive: bool, cost: Option<f64>) {
+        fn combine(slot: &mut Option<u64>, value: Option<u64>, additive: bool) {
+            if let Some(value) = value {
+                *slot = Some(match *slot {
+                    Some(old) if additive => old.saturating_add(value),
+                    Some(old) => old.max(value),
+                    None => value,
+                });
+            }
+        }
+        combine(&mut self.prompt_tokens, usage.prompt_tokens, additive);
+        combine(&mut self.completion_tokens, usage.output_tokens, additive);
+        combine(&mut self.cached_tokens, usage.cached_tokens, additive);
+        if let Some(cost) = cost {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prompt_tokens.is_none()
+            && self.completion_tokens.is_none()
+            && self.cached_tokens.is_none()
+            && self.cost_usd.is_none()
+    }
+}
+
 pub struct Conversation {
     pub messages: Vec<ChatMessage>,
     pub provider: ProviderId,
@@ -201,6 +242,10 @@ pub struct Conversation {
     pub sandbox_path: Option<std::ffi::OsString>,
     /// The model to switch to once the call in progress finishes.
     pending_model: Option<&'static ModelInfo>,
+    /// Set once the deterministic-only mode notice was shown.
+    deterministic_noticed: bool,
+    /// Usage of the request in flight, logged once when it ends.
+    pending_usage: Option<PendingUsage>,
 }
 
 impl Conversation {
@@ -258,6 +303,8 @@ impl Conversation {
             startup_rx: None,
             approved_by_user: false,
             running_ticket: None,
+            deterministic_noticed: false,
+            pending_usage: None,
             question_ticket: None,
             #[cfg(test)]
             sandbox_path: None,
@@ -275,6 +322,7 @@ impl Conversation {
         }
         self.stream_rx = None;
         self.streaming = false;
+        self.flush_pending_usage();
         self.compacting = None;
         self.tool_rx = None;
         self.startup_rx = None;
@@ -466,6 +514,7 @@ impl Conversation {
     }
 
     pub fn send_request(&mut self) {
+        self.flush_pending_usage();
         self.apply_pending_model();
         // Provider requests are refused when the engagement is stopped, not
         // only tool calls: a kill switch, exhausted budget or automatic stop
@@ -591,6 +640,7 @@ impl Conversation {
     /// Drops the failed assistant reply so the same history can be retried or
     /// sent to a fallback model without losing earlier turns or tool results.
     pub fn discard_failed_reply(&mut self) {
+        self.flush_pending_usage();
         self.failure = None;
         self.failure_kind = None;
         self.streaming = false;
@@ -1409,10 +1459,17 @@ impl Conversation {
         let worker_call = call.clone();
         let cwd = self.cwd.clone();
         let cyber = self.is_cyber_profile();
+        let layers = crate::layers::Layers::load_with(
+            &self.cwd,
+            &crate::config::load(),
+            &self.cyber_state_root,
+        );
+        let pattern_rules = layers.pattern_rules;
         self.run_job(call, move |cancel| {
             let mut result = tools::execute(&worker_call, &cwd, cancel);
             // Cyber chats get advisory rule notes on the files they change.
             if cyber
+                && pattern_rules
                 && let ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } =
                     &worker_call
                 && !result.starts_with("Error")
@@ -1492,13 +1549,25 @@ impl Conversation {
         self.scroll = 0;
 
         // Cyber chats never show the model a secret value, and hear about
-        // ones their edits and commits expose.
+        // ones their edits and commits expose. Layer switches can turn the
+        // commit/push feedback off without affecting the work itself.
+        let layers = crate::layers::Layers::load_with(
+            &self.cwd,
+            &crate::config::load(),
+            &self.cyber_state_root,
+        );
+        let push = matches!(
+            self.running_tool.as_ref(),
+            Some(ToolCall::Bash { command })
+                if command.contains("git") && command.contains("push")
+        );
+        let secret_feedback = layers.secret_feedback_enabled(push);
         let cyber = self.is_cyber_profile().then(|| (self.cwd.clone(), self.running_tool.clone()));
         thread::spawn(move || {
             let mut result = job(&cancel);
             if let Some((cwd, Some(call))) = cyber {
                 result = crate::secrets::Scanner::for_project(&cwd).redact(&result);
-                if let Some(notes) = crate::secrets::feedback(&cwd, &call) {
+                if secret_feedback && let Some(notes) = crate::secrets::feedback(&cwd, &call) {
                     result = format!("{result}\n{notes}");
                 }
             }
@@ -1523,6 +1592,28 @@ impl Conversation {
         let call = self.running_tool.take();
         if let Some(ticket) = self.running_ticket.take() {
             ticket.finish(&result);
+        }
+        // The audit/output file stays raw; only the copy sent to the model is
+        // filtered for model egress.
+        let settings = crate::egress::Settings::load_with(
+            &self.cwd,
+            &crate::config::load(),
+            &self.cyber_state_root,
+        );
+        let result = match &call {
+            Some(call) => crate::egress::filter_tool_output(&self.cwd, call, &result, &settings),
+            None => result,
+        };
+        if self.is_cyber_profile()
+            && let Some(call) = &call
+        {
+            let entry = crate::accounting::UsageEntry::tool(
+                self.provider,
+                self.model,
+                call.name(),
+                Some("cyber"),
+            );
+            let _ = crate::accounting::append(&self.cwd, &entry);
         }
         if self.is_cyber_profile()
             && call.as_ref().is_some_and(crate::untrusted::is_untrusted_tool)
@@ -1586,6 +1677,12 @@ impl Conversation {
             result.truncate(result.trim_end().len());
             result.push_str("\nInterrupted.");
         }
+        let settings = crate::egress::Settings::load_with(
+            &self.cwd,
+            &crate::config::load(),
+            &self.cyber_state_root,
+        );
+        let result = crate::egress::filter_shell_output(&self.cwd, &result, &settings);
         self.shell = None;
         if let Some(message) = self
             .messages
@@ -1840,6 +1937,8 @@ impl Conversation {
         } else {
             self.streaming = false;
             self.stream_cancel = None;
+            // Log the request's usage once, before any pending model switch.
+            self.flush_pending_usage();
             // Fill in an empty reply before sessions snapshot how many turns
             // the provider now holds, or the fallback text would be resent.
             self.finish_assistant();
@@ -1866,6 +1965,7 @@ impl Conversation {
                 let _ = governor.record_tokens(value);
             }
         }
+        let mut reported_cost = usage.cost_usd;
         if let Some(value) = usage.cost_usd {
             self.session_cost_usd += value;
         }
@@ -1874,7 +1974,9 @@ impl Conversation {
                 .claude_session
                 .as_mut()
                 .map_or(0.0, |session| std::mem::replace(&mut session.cost_usd, total));
-            self.session_cost_usd += (total - before).max(0.0);
+            let delta = (total - before).max(0.0);
+            self.session_cost_usd += delta;
+            reported_cost = Some(reported_cost.unwrap_or(0.0) + delta);
         }
         if let Some(value) = usage.five_hour_used_pct {
             self.five_hour_used_pct = Some(value);
@@ -1885,6 +1987,38 @@ impl Conversation {
         if let Some(value) = usage.seven_day_used_pct {
             self.seven_day_used_pct = Some(value);
         }
+        let has_usage = usage.prompt_tokens.is_some()
+            || usage.output_tokens.is_some()
+            || usage.cached_tokens.is_some()
+            || reported_cost.is_some();
+        if has_usage {
+            let additive = self.provider != ProviderId::Claude;
+            self.pending_usage
+                .get_or_insert_with(PendingUsage::default)
+                .merge(&usage, additive, reported_cost);
+        }
+    }
+
+    /// Logs the usage of the finished request once. The log is working data
+    /// of cyber engagements and runs; plain coding chats do not create
+    /// `.dani/cyber` in the project.
+    pub fn flush_pending_usage(&mut self) {
+        let Some(pending) = self.pending_usage.take() else {
+            return;
+        };
+        if pending.is_empty() || !self.is_cyber_profile() {
+            return;
+        }
+        let entry = crate::accounting::UsageEntry::model(
+            self.provider,
+            self.model,
+            pending.prompt_tokens,
+            pending.completion_tokens,
+            pending.cached_tokens,
+            pending.cost_usd,
+            self.agent.as_ref().map(|_| "agent").or(Some("chat")),
+        );
+        let _ = crate::accounting::append(&self.cwd, &entry);
     }
 
     /// Records what the Claude session now holds after a Claude request ends.
@@ -2328,6 +2462,36 @@ impl Conversation {
         }
     }
 
+    /// Tells the user once that LLM layers are unavailable or switched off
+    /// and the deterministic security features still run. Returns whether a
+    /// notice was added.
+    pub fn notice_deterministic_mode(&mut self) -> bool {
+        let layers = crate::layers::Layers::load_with(
+            &self.cwd,
+            &crate::config::load(),
+            &self.cyber_state_root,
+        );
+        self.notice_deterministic_mode_with(&layers)
+    }
+
+    /// Same notice with explicit layers, so deterministic-only mode is
+    /// testable without touching credentials or the user's config.
+    pub fn notice_deterministic_mode_with(&mut self, layers: &crate::layers::Layers) -> bool {
+        if self.deterministic_noticed {
+            return false;
+        }
+        let Some(reason) = layers.deterministic_reason() else {
+            return false;
+        };
+        self.deterministic_noticed = true;
+        self.system(format!(
+            "Deterministic-only mode ({reason}): offline security rules, the secret scanner \
+             and git baseline checks still run (`dani cyber scan`, `dani cyber secrets`); \
+             LLM diff/commit reviews and cyber workers are skipped."
+        ));
+        true
+    }
+
     pub fn system(&mut self, text: String) {
         self.messages.push(ChatMessage {
             role: Role::System,
@@ -2765,6 +2929,137 @@ mod tests {
         if let Some(path) = crate::config::config_path() {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn deterministic_only_mode_is_noticed_once_and_deterministic_layers_stay_on() {
+        let dir = std::env::temp_dir().join(format!(
+            "dani-conv-det-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut chat = Conversation::new(ProviderId::OpencodeGo, "deepseek-v4.1-flash", "medium");
+        chat.cwd = dir.clone();
+        chat.path = crate::display_path(&dir);
+
+        let mut layers = crate::layers::Layers::default();
+        layers.deterministic_only = true;
+        // Deterministic pattern rules and the secret scanner feedback layer
+        // stay on in deterministic-only mode; LLM layers are effectively off.
+        assert!(layers.pattern_rules);
+        assert!(layers.secret_feedback_enabled(false));
+        assert!(!layers.layer_enabled(crate::layers::LAYER_DIFF_REVIEW));
+        assert!(!layers.layer_enabled(crate::layers::LAYER_CYBER_REVIEWS));
+        assert!(!layers.layer_enabled(crate::layers::LAYER_CYBER_WORKERS));
+        assert!(chat.notice_deterministic_mode_with(&layers));
+        assert!(!chat.notice_deterministic_mode_with(&layers), "notice must appear once");
+        let notices: Vec<&str> = chat
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .map(|message| message.text.as_str())
+            .filter(|text| text.contains("Deterministic-only mode"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("dani cyber scan") && notices[0].contains("secret scanner"));
+        // No LLM layer is needed: an all-disabled set is deterministic-only too.
+        let mut off = crate::layers::Layers::default();
+        off.cyber_reviews = false;
+        off.cyber_workers = false;
+        off.llm_diff_review = false;
+        off.commit_review = false;
+        off.push_review = false;
+        assert!(off.deterministic_only_with(|_| true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn egress_filter_keeps_secrets_out_of_model_tool_results() {
+        let dir = std::env::temp_dir().join(format!(
+            "dani-conv-egress-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = "a1B2c3D4e5F6g7H8i9J0kLmNpQrStUvWxYz"
+            .chars()
+            .cycle()
+            .skip(3)
+            .step_by(7)
+            .take(48)
+            .collect();
+        let secret = format!("sk-proj-{body}");
+        std::fs::write(dir.join(".env"), format!("TOKEN={secret}\n")).unwrap();
+        let settings = crate::egress::Settings::default();
+        let call = ToolCall::ReadFile { path: ".env".into(), offset: None, limit: None };
+        let raw = std::fs::read_to_string(dir.join(".env")).unwrap();
+        let filtered = crate::egress::filter_tool_output(&dir, &call, &raw, &settings);
+        assert!(filtered.contains("warning: .env is excluded"), "{filtered}");
+        assert!(!filtered.contains(&secret), "secret leaked: {filtered}");
+        // The local file stays raw; only model egress is filtered.
+        assert!(std::fs::read_to_string(dir.join(".env")).unwrap().contains(&secret));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_usage_events_are_logged_once_per_request() {
+        let root = std::env::temp_dir().join(format!(
+            "dani-conv-usage-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        import_root_scope(&project, "mode = \"source\"\n");
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.provider = ProviderId::Claude;
+        chat.model = "claude-sonnet-5-6";
+        chat.cyber_tools = Some("Cyber tool check (host): ok".into());
+        chat.backend = Arc::new(|_request, tx, _cancel| {
+            // Claude streams an output-only usage event, then a terminal one.
+            let _ = tx.send(LlmEvent::Usage(llm::UsageUpdate {
+                output_tokens: Some(4),
+                ..Default::default()
+            }));
+            let _ = tx.send(LlmEvent::Usage(llm::UsageUpdate {
+                prompt_tokens: Some(100),
+                cached_tokens: Some(20),
+                output_tokens: Some(40),
+                claude_total_usd: Some(0.02),
+                ..Default::default()
+            }));
+            let _ = tx.send(LlmEvent::Done);
+        });
+        chat.send_prompt("first".to_string(), Vec::new(), "t1".to_string());
+        settle_chat(&mut chat);
+        let entries = crate::accounting::read_entries(&project).unwrap();
+        let models: Vec<_> = entries.iter().filter(|entry| entry.kind == "model").collect();
+        assert_eq!(models.len(), 1, "{entries:?}");
+        assert_eq!(models[0].prompt_tokens, Some(100));
+        assert_eq!(models[0].completion_tokens, Some(40), "cumulative output, not summed");
+        assert_eq!(models[0].cached_tokens, Some(20));
+        assert_eq!(models[0].cost_usd, 0.02);
+        assert!(!models[0].estimated);
+
+        // A second request adds one more entry, never one per streaming event.
+        chat.backend = Arc::new(|_request, tx, _cancel| {
+            let _ = tx.send(LlmEvent::Usage(llm::UsageUpdate {
+                prompt_tokens: Some(10),
+                output_tokens: Some(5),
+                claude_total_usd: Some(0.05),
+                ..Default::default()
+            }));
+            let _ = tx.send(LlmEvent::Done);
+        });
+        chat.send_prompt("second".to_string(), Vec::new(), "t2".to_string());
+        settle_chat(&mut chat);
+        let entries = crate::accounting::read_entries(&project).unwrap();
+        assert_eq!(entries.iter().filter(|entry| entry.kind == "model").count(), 2, "{entries:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn cyber_state_root(cwd: &Path) -> PathBuf {

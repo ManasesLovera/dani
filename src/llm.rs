@@ -385,6 +385,10 @@ pub struct UsageUpdate {
     pub context_used_pct: Option<f32>,
     /// Tokens the last reply occupied in the context window.
     pub context_tokens: Option<u64>,
+    /// Prompt/input tokens the provider billed for this call, when reported.
+    pub prompt_tokens: Option<u64>,
+    /// Cached input tokens, when the provider reports them.
+    pub cached_tokens: Option<u64>,
     /// Tokens one finished model message generated.
     pub output_tokens: Option<u64>,
     /// USD spent on the turn (and by extension the session).
@@ -1034,6 +1038,9 @@ fn openai_usage(usage: &Value, model: &str) -> Option<UsageUpdate> {
     Some(UsageUpdate {
         context_used_pct,
         context_tokens: Some(total),
+        prompt_tokens: Some(input),
+        cached_tokens: (cached > 0).then_some(cached),
+        output_tokens: Some(output),
         cost_usd,
         ..Default::default()
     })
@@ -1592,9 +1599,13 @@ fn parse_claude_event(
             }
 
             if let Some(context_used_pct) = claude_context_used(value) {
+                let (prompt, cached, output) = claude_call_usage(value);
                 let _ = tx.send(LlmEvent::Usage(UsageUpdate {
                     context_used_pct: Some(context_used_pct),
                     context_tokens: claude_tokens(value).map(|(tokens, _)| tokens),
+                    prompt_tokens: prompt,
+                    cached_tokens: cached,
+                    output_tokens: output,
                     claude_total_usd: value.get("total_cost_usd").and_then(Value::as_f64),
                     ..Default::default()
                 }));
@@ -1909,6 +1920,8 @@ fn agy_usage(usage: &Value) -> Option<UsageUpdate> {
     let total = input + cache + output;
     Some(UsageUpdate {
         context_tokens: (total > 0).then_some(total),
+        prompt_tokens: (input + cache > 0).then_some(input + cache),
+        cached_tokens: (cache > 0).then_some(cache),
         output_tokens: Some(output),
         ..Default::default()
     })
@@ -2165,6 +2178,27 @@ fn claude_tokens(value: &Value) -> Option<(u64, u64)> {
     .sum::<u64>();
 
     Some((tokens, window))
+}
+
+/// Prompt, cached-input and output tokens of the last Claude Code call in a
+/// `result` event, when reported.
+fn claude_call_usage(value: &Value) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let usage = match value.get("usage") {
+        Some(usage) => usage,
+        None => return (None, None, None),
+    };
+    let last = usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .and_then(|calls| calls.last())
+        .unwrap_or(usage);
+    let field = |key: &str| last.get(key).and_then(Value::as_u64);
+    let input = field("input_tokens").unwrap_or(0)
+        + field("cache_read_input_tokens").unwrap_or(0)
+        + field("cache_creation_input_tokens").unwrap_or(0);
+    let cached = field("cache_read_input_tokens").and_then(|n| (n > 0).then_some(n));
+    let output = field("output_tokens");
+    ((input > 0).then_some(input), cached, output)
 }
 
 fn snippet(text: &str) -> String {
