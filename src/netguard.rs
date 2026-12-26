@@ -181,17 +181,26 @@ enum GuardState {
 pub struct NetGuard {
     state: GuardState,
     resolver: Arc<dyn Resolver>,
+    approval: crate::approval::Rules,
 }
 
 impl NetGuard {
     /// No engagement configured: deny every network target.
     pub fn closed() -> NetGuard {
-        NetGuard { state: GuardState::Closed, resolver: Arc::new(SystemResolver) }
+        NetGuard {
+            state: GuardState::Closed,
+            resolver: Arc::new(SystemResolver),
+            approval: crate::approval::Rules::default(),
+        }
     }
 
     /// Source-audit mode: no network scope.
     pub fn source() -> NetGuard {
-        NetGuard { state: GuardState::Source, resolver: Arc::new(SystemResolver) }
+        NetGuard {
+            state: GuardState::Source,
+            resolver: Arc::new(SystemResolver),
+            approval: crate::approval::Rules::default(),
+        }
     }
 
     /// A guard for a targeted scope (blackbox/greybox).
@@ -199,16 +208,24 @@ impl NetGuard {
         NetGuard {
             state: GuardState::Targeted(Arc::new(scope)),
             resolver: Arc::new(SystemResolver),
+            approval: crate::approval::Rules::default(),
         }
     }
 
-    /// Builds a guard from a parsed engagement.
+    /// Builds a guard from a parsed engagement, pinning its approval rules.
     pub fn from_engagement(engagement: &Engagement) -> NetGuard {
-        if engagement.is_source() {
+        let mut guard = if engagement.is_source() {
             NetGuard::source()
         } else {
             NetGuard::targeted(engagement.scope.clone())
-        }
+        };
+        guard.approval = engagement.approval.clone();
+        guard
+    }
+
+    /// Shell approval rules pinned from the trusted engagement.
+    pub fn approval(&self) -> &crate::approval::Rules {
+        &self.approval
     }
 
     /// Loads the trusted engagement for `cwd` from an explicit host state

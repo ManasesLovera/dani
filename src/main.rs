@@ -1,5 +1,6 @@
 mod agents;
 mod app;
+mod approval;
 mod auth;
 mod catalog;
 mod claude_view;
@@ -23,6 +24,7 @@ mod sandbox;
 mod scope;
 mod selection;
 mod session_picker;
+mod shellparse;
 mod sessions;
 mod sidebar;
 mod tasks;

@@ -170,6 +170,9 @@ pub struct Conversation {
     /// every scope check uses this in-memory guard, never a file the sandbox
     /// can write. `Some(Err)` caches a fail-closed load error.
     cyber_guard: Option<Result<crate::netguard::NetGuard, String>>,
+    /// Pinned shell approval rules: trusted engagement rules united with the
+    /// global `[approval]` config. `Some(Err)` caches a fail-closed error.
+    cyber_rules: Option<Result<crate::approval::Rules, String>>,
     /// Tests point sandbox detection at a fake PATH; None uses the real one.
     #[cfg(test)]
     pub sandbox_path: Option<std::ffi::OsString>,
@@ -227,6 +230,7 @@ impl Conversation {
             sandbox_consent: sandbox::Consent::Unasked,
             cyber_state_root: crate::scope::default_state_root(),
             cyber_guard: None,
+            cyber_rules: None,
             #[cfg(test)]
             sandbox_path: None,
             pending_model: None,
@@ -270,6 +274,7 @@ impl Conversation {
         self.stop();
         self.sandbox_consent = sandbox::Consent::Unasked;
         self.cyber_guard = None;
+        self.cyber_rules = None;
         self.claude_session = None;
         self.opencode_session = new_opencode_session();
         self.messages.clear();
@@ -355,9 +360,11 @@ impl Conversation {
         self.tool_queue.clear();
         self.turn_started = Some(Instant::now());
         self.turn_tokens = 0;
-        // Pin the trusted scope when a cyber chat starts its first turn.
+        // Pin the trusted scope and approval rules when a cyber chat starts
+        // its first turn.
         if self.is_cyber_profile() {
             let _ = self.cyber_guard();
+            let _ = self.cyber_rules();
         }
         self.send_request();
     }
@@ -802,6 +809,62 @@ impl Conversation {
         loaded
     }
 
+    /// Returns the chat's pinned shell approval rules: the trusted
+    /// engagement's rules united with the global `[approval]` config. An
+    /// invalid rule fails closed for the rest of the chat.
+    fn cyber_rules(&mut self) -> Result<crate::approval::Rules, String> {
+        if let Some(cached) = &self.cyber_rules {
+            return cached.clone();
+        }
+        let loaded = match self.cyber_guard() {
+            Ok(guard) => {
+                let config = crate::config::load();
+                crate::approval::Rules::from_lists(&config.approval.allow, &config.approval.confirm)
+                    .map(|global| guard.approval().union(&global))
+                    .map_err(|err| format!("config [approval] {err}"))
+            }
+            Err(err) => Err(err),
+        };
+        self.cyber_rules = Some(loaded.clone());
+        loaded
+    }
+
+    /// Decides a tool call. Non-cyber calls and non-bash tools use
+    /// `tools::decision` unchanged; cyber bash combines the mode decision
+    /// with the shell approval policy, taking the most restrictive result.
+    fn tool_decision(&mut self, call: &ToolCall) -> (tools::ToolDecision, Option<String>) {
+        let mode_decision = tools::decision(self.mode(), call);
+        if !self.is_cyber_profile() || !matches!(call, ToolCall::Bash { .. }) {
+            return (mode_decision, None);
+        }
+        if mode_decision == tools::ToolDecision::Block {
+            return (mode_decision, None);
+        }
+        let guard = match self.cyber_guard() {
+            Ok(guard) => guard,
+            Err(err) => {
+                return (
+                    tools::ToolDecision::Block,
+                    Some(format!("Engagement scope error: {err}")),
+                );
+            }
+        };
+        let rules = match self.cyber_rules() {
+            Ok(rules) => rules,
+            Err(err) => {
+                return (
+                    tools::ToolDecision::Block,
+                    Some(format!("Approval policy error: {err}")),
+                );
+            }
+        };
+        match crate::approval::evaluate(self.mode(), &rules, &guard, call) {
+            crate::approval::Verdict::Allow => (mode_decision, None),
+            crate::approval::Verdict::Confirm(_) => (tools::ToolDecision::Confirm, None),
+            crate::approval::Verdict::Deny(reason) => (tools::ToolDecision::Block, Some(reason)),
+        }
+    }
+
     /// True when a model write or edit targets a trusted control path (the
     /// host cyber state directory or a project-local engagement template).
     fn writes_control_file(&self, call: &ToolCall) -> bool {
@@ -1157,7 +1220,8 @@ impl Conversation {
                 self.scroll = 0;
                 return;
             }
-            match tools::decision(self.mode(), &call) {
+            let (decision, reason) = self.tool_decision(&call);
+            match decision {
                 tools::ToolDecision::Allow => return self.run_tool(call),
                 tools::ToolDecision::Confirm => {
                     self.deny_selected = false;
@@ -1166,10 +1230,18 @@ impl Conversation {
                 }
                 tools::ToolDecision::Block => {
                     let name = call.name();
-                    self.push_tool_result(format!(
-                        "Tool {name} is blocked in {} mode. Do not retry it; answer without it.",
-                        self.mode()
-                    ));
+                    let text = match reason {
+                        Some(reason) => format!(
+                            "Tool {name} is blocked in {} mode: {}. Do not retry it; answer without it.",
+                            self.mode(),
+                            reason.trim_end_matches('.')
+                        ),
+                        None => format!(
+                            "Tool {name} is blocked in {} mode. Do not retry it; answer without it.",
+                            self.mode()
+                        ),
+                    };
+                    self.push_tool_result(text);
                 }
             }
         }
@@ -2807,6 +2879,141 @@ mod tests {
         wait_tool(&mut chat);
         assert_eq!(last_tool(&chat), "exit 0\nconfigured-host");
         clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_bash_approval_is_shell_aware_and_pinned() {
+        let root = crate::sandbox::test_support::temp_dir("conv-approval");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let mut config = crate::config::load();
+        config.approval = crate::config::ApprovalSettings {
+            allow: vec!["echo from-config".into()],
+            confirm: Vec::new(),
+        };
+        crate::config::save(&config).unwrap();
+        import_scope(
+            &project,
+            "acme/engagement.toml",
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"203.0.113.10\"]\nports = [80, 443]\n[approval]\nallow = [\"nmap -sV\"]\n",
+        );
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        let queue = |chat: &mut Conversation, command: &str| {
+            let parsed = tools::parse(&tools::canonical_block(
+                "bash",
+                &serde_json::json!({"command": command}),
+            ))
+            .unwrap();
+            chat.tool_queue = parsed.calls.into();
+            chat.advance_tools();
+        };
+
+        // Manual mode still confirms an allowlisted command.
+        chat.mode_override = Some("manual");
+        queue(&mut chat, "nmap -sV 203.0.113.10");
+        assert_eq!(
+            chat.pending_tool.as_ref().map(|call| call.summary()),
+            Some("bash: nmap -sV 203.0.113.10".to_string())
+        );
+
+        // Out of scope is denied before any mode confirmation.
+        chat.pending_tool = None;
+        queue(&mut chat, "nmap -sV 198.51.100.5");
+        assert!(chat.pending_tool.is_none());
+        let blocked = last_tool(&chat);
+        assert!(
+            blocked.starts_with("Tool bash is blocked in manual mode: ")
+                && blocked.contains("engagement scope"),
+            "{blocked}"
+        );
+
+        // The second compound command is denied even though curl alone would
+        // be confirmed and its target is in scope.
+        chat.pending_tool = None;
+        queue(&mut chat, "nmap -sV 203.0.113.10; curl http://203.0.113.10/");
+        assert!(chat.pending_tool.is_none());
+        let blocked = last_tool(&chat);
+        assert!(blocked.contains("not in the approval allowlist"), "{blocked}");
+
+        // The global config rule is united with the engagement rule.
+        chat.pending_tool = None;
+        queue(&mut chat, "echo from-config");
+        assert_eq!(
+            chat.pending_tool.as_ref().map(|call| call.summary()),
+            Some("bash: echo from-config".to_string())
+        );
+
+        // Auto mode runs an allowlisted command in the sandbox.
+        chat.pending_tool = None;
+        chat.mode_override = Some("auto");
+        queue(&mut chat, "echo from-config");
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nfake-stdout\n\nfake-stderr\n");
+        assert!(!crate::sandbox::test_support::calls(&log).is_empty());
+
+        // Unmatched local commands are denied by default.
+        queue(&mut chat, "echo not-allowed");
+        assert!(chat.pending_tool.is_none());
+        assert!(
+            last_tool(&chat).contains("not in the approval allowlist"),
+            "{}",
+            last_tool(&chat)
+        );
+
+        // An invalid config rule fails closed for new chats.
+        config.approval.allow = vec!["bad; rule".into()];
+        crate::config::save(&config).unwrap();
+        let mut broken = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        broken.mode_override = Some("auto");
+        let parsed = tools::parse(&tools::canonical_block(
+            "bash",
+            &serde_json::json!({"command": "nmap -sV 203.0.113.10"}),
+        ))
+        .unwrap();
+        broken.tool_queue = parsed.calls.into();
+        broken.advance_tools();
+        assert!(broken.pending_tool.is_none());
+        assert!(
+            last_tool(&broken).contains("Approval policy error"),
+            "{}",
+            last_tool(&broken)
+        );
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_cyber_chats_keep_the_existing_mode_decisions() {
+        let root = crate::sandbox::test_support::temp_dir("conv-non-cyber");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let queue = |chat: &mut Conversation, command: &str| {
+            let parsed = tools::parse(&tools::canonical_block(
+                "bash",
+                &serde_json::json!({"command": command}),
+            ))
+            .unwrap();
+            chat.tool_queue = parsed.calls.into();
+            chat.advance_tools();
+        };
+        let mut chat = cyber_chat(&project, None, "coder");
+        chat.mode_override = Some("auto");
+        queue(&mut chat, "printf plain-ok");
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nplain-ok");
+
+        chat.mode_override = Some("manual");
+        queue(&mut chat, "printf confirm-me");
+        assert!(chat.pending_tool.is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

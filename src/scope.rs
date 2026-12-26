@@ -55,6 +55,9 @@ pub struct Engagement {
     pub name: Option<String>,
     pub mode: Mode,
     pub scope: Scope,
+    /// Shell approval rules (`[approval]`); empty rules deny unmatched
+    /// commands in cyber profiles.
+    pub approval: crate::approval::Rules,
 }
 
 /// A host entry in `allowed_hosts` or `excluded_hosts`.
@@ -598,6 +601,15 @@ struct RawEngagement {
     mode: String,
     #[serde(default)]
     scope: RawScope,
+    #[serde(default)]
+    approval: RawApproval,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct RawApproval {
+    allow: Vec<String>,
+    confirm: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -647,6 +659,8 @@ pub fn parse_engagement(text: &str) -> Result<Engagement, String> {
     };
     let id = text_field(raw.id, "id")?;
     let name = text_field(raw.name, "name")?;
+    let approval = crate::approval::Rules::from_lists(&raw.approval.allow, &raw.approval.confirm)
+        .map_err(|err| format!("approval: {err}"))?;
 
     if mode.is_source() {
         if raw.scope.has_network_or_budget_fields() {
@@ -655,11 +669,11 @@ pub fn parse_engagement(text: &str) -> Result<Engagement, String> {
                     .to_string(),
             );
         }
-        return Ok(Engagement { id, name, mode, scope: Scope::default() });
+        return Ok(Engagement { id, name, mode, scope: Scope::default(), approval });
     }
 
     let scope = parse_scope(raw.scope)?;
-    Ok(Engagement { id, name, mode, scope })
+    Ok(Engagement { id, name, mode, scope, approval })
 }
 
 fn parse_scope(raw: RawScope) -> Result<Scope, String> {
@@ -1807,5 +1821,47 @@ methods = ["POST"]"#,
         assert_eq!(normalize_host("App.Example.Com.").unwrap(), NormalizedHost::Name("app.example.com".into()));
         assert_eq!(normalize_host("[2001:DB8::1]").unwrap(), NormalizedHost::Ip("2001:db8::1".parse().unwrap()));
         assert_eq!(normalize_host("::ffff:127.0.0.1").unwrap(), NormalizedHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn approval_rules_parse_in_targeted_and_source_engagement() {
+        let engagement = parse(
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"app.example.com\"]\n[approval]\nallow = [\"nmap -sV\", \"echo \\\"hi there\\\"\"]\nconfirm = [\"cat\"]\n",
+        );
+        assert_eq!(
+            engagement.approval.allow,
+            vec![
+                vec!["nmap".to_string(), "-sV".to_string()],
+                vec!["echo".to_string(), "hi there".to_string()],
+            ]
+        );
+        assert_eq!(engagement.approval.confirm, vec![vec!["cat".to_string()]]);
+
+        let source = parse("mode = \"source\"\n[approval]\nallow = [\"grep -R\"]\n");
+        assert_eq!(
+            source.approval.allow,
+            vec![vec!["grep".to_string(), "-R".to_string()]]
+        );
+        let no_rules = parse("mode = \"source\"\n");
+        assert!(no_rules.approval.allow.is_empty());
+        assert!(no_rules.approval.confirm.is_empty());
+
+        for bad in [
+            "nmap -sV; curl x",
+            "nmap | sh",
+            "FOO=1 nmap",
+            "nmap $X",
+            "nmap > out",
+            "nmap |",
+        ] {
+            let text = format!("mode = \"source\"\n[approval]\nallow = [{:?}]\n", bad);
+            let err = parse_engagement(&text).unwrap_err();
+            assert!(err.contains("approval") && err.contains("allow"), "{bad}: {err}");
+        }
+        let unknown = parse_engagement(
+            "mode = \"source\"\n[approval]\nallow = [\"cat\"]\nextra = true\n",
+        )
+        .unwrap_err();
+        assert!(unknown.contains("extra"), "{unknown}");
     }
 }
