@@ -1,0 +1,52 @@
+# GitHub Actions. Rules without a pattern are implemented in src/rules.rs.
+[[rule]]
+id = "gha.run-injection"
+category = "ci-injection"
+cwe = "CWE-94"
+severity = "critical"
+confidence = "high"
+explanation = "An outsider-controlled expression is expanded into a script before the shell runs it."
+remediation = "Pass the value through an env variable and quote it in the script."
+
+[[rule]]
+id = "gha.privileged-secrets"
+category = "ci-privilege"
+cwe = "CWE-269"
+severity = "medium"
+confidence = "medium"
+explanation = "A workflow that outsiders can trigger (pull_request_target, workflow_run, issue_comment) uses secrets."
+remediation = "Gate on the actor's permission, or move the secret-bearing work to a workflow outsiders cannot trigger."
+
+[[rule]]
+id = "gha.untrusted-checkout"
+category = "ci-privilege"
+cwe = "CWE-829"
+severity = "critical"
+confidence = "medium"
+explanation = "A privileged workflow checks out pull request code, which later steps may execute with secrets and a write token."
+remediation = "Use the pull_request trigger, or never execute the checked-out code in the privileged job."
+
+[[rule]]
+id = "gha.unpinned-action"
+category = "supply-chain"
+cwe = "CWE-829"
+severity = "low"
+confidence = "high"
+langs = ["yaml"]
+path = '''(^|/)\.github/(workflows|actions)/|(^|/)action\.ya?ml$'''
+pattern = '''^\s*(-\s+)?uses\s*:\s*["']?[\w.-]+/[\w./-]+@'''
+unless = '''@[0-9a-f]{40}\b'''
+explanation = "A tag or branch reference can be moved to different code."
+remediation = "Pin the action to a full commit SHA."
+
+[[rule]]
+id = "gha.write-all"
+category = "ci-privilege"
+cwe = "CWE-269"
+severity = "medium"
+confidence = "high"
+langs = ["yaml"]
+path = '''(^|/)\.github/workflows/'''
+pattern = '''^\s*permissions\s*:\s*write-all\b'''
+explanation = "The job token gets every write permission."
+remediation = "Grant only the permissions each job needs."

@@ -23,7 +23,7 @@ use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 25] = [
+const TOOL_DOCS: [(&str, &str); 26] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -33,6 +33,7 @@ const TOOL_DOCS: [(&str, &str); 25] = [
     ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
     ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
     ("load_skill", "{\"name\": string?, \"query\": string?} load a cybersecurity skill playbook by name, or search the skill library by keywords or tags when unsure of the name; returns the skill or a list of matching names to load"),
+    ("security_scan", "{\"path\": string?, \"min_severity\": string?} run dani's offline security rules (injection, web, crypto, config, CI) over a file or folder; hits are suspected candidates to verify"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
     ("check_tools", "{\"scenario\": string?, \"tools\": [string]?} read-only cyber tool inventory: detect which catalogued tools are available on the host and in the sandbox image; missing tools come with why each helps, the scenarios and skills that use it and install commands per distro; prefer tools in the sandbox image and ask the user with ask_user before installing anything or running an install command"),
     ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer and cyber, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
@@ -1406,7 +1407,24 @@ impl Conversation {
         }
         let worker_call = call.clone();
         let cwd = self.cwd.clone();
-        self.run_job(call, move |cancel| tools::execute(&worker_call, &cwd, cancel));
+        let cyber = self.is_cyber_profile();
+        self.run_job(call, move |cancel| {
+            let mut result = tools::execute(&worker_call, &cwd, cancel);
+            // Cyber chats get advisory rule notes on the files they change.
+            if cyber
+                && let ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } =
+                    &worker_call
+                && !result.starts_with("Error")
+                && let Some(notes) = crate::rules::edit_feedback(&cwd, path)
+            {
+                // The notes quote file content, so frame them as untrusted.
+                if let Ok((framed, _)) = crate::untrusted::wrap_fresh(&notes) {
+                    result.push('\n');
+                    result.push_str(&framed);
+                }
+            }
+            result
+        });
     }
 
     /// True when this chat's agent has a cyber profile (`cyber` or `cyber-*`).
@@ -3090,6 +3108,23 @@ mod tests {
             "{}\n"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_writes_get_framed_security_rule_notes() {
+        let project = crate::sandbox::test_support::temp_dir("conv-rule-notes");
+        let write = |chat: &mut Conversation| {
+            chat.run_tool(ToolCall::WriteFile { path: "a.py".into(), content: "eval(x)\n".into() });
+            wait_tool(chat);
+            last_tool(chat)
+        };
+        let notes = write(&mut cyber_chat(&project, None, "cyber"));
+        assert!(notes.starts_with("Wrote ") && notes.contains("script.eval"), "{notes}");
+        assert!(notes.contains("<<<UNTRUSTED DATA nonce="), "{notes}");
+        let mut plain = cyber_chat(&project, None, "cyber");
+        plain.agent = None;
+        assert!(!write(&mut plain).contains("script.eval"));
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]

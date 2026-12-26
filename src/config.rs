@@ -24,6 +24,23 @@ pub struct Config {
     /// Shell approval rules for cyber profiles: exact argv prefixes.
     #[serde(skip_serializing_if = "ApprovalSettings::is_empty")]
     pub approval: ApprovalSettings,
+    /// Preferences of the deterministic security rules.
+    #[serde(skip_serializing_if = "RuleSettings::is_empty")]
+    pub rules: RuleSettings,
+}
+
+/// The `[rules]` table. `policy_severity` is the severity of preference rules
+/// (TLS 1.3, key sizes, post-quantum): `info` by default, or `off`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleSettings {
+    pub policy_severity: Option<String>,
+}
+
+impl RuleSettings {
+    pub fn is_empty(&self) -> bool {
+        self.policy_severity.is_none()
+    }
 }
 
 /// The `[approval]` table: `allow` and `confirm` lists of exact argv prefixes
@@ -391,6 +408,7 @@ mod tests {
             tasks: tasks.clone(),
             sandbox: SandboxSettings::default(),
             approval: ApprovalSettings::default(),
+            rules: RuleSettings::default(),
         };
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();

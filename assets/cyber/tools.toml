@@ -15,9 +15,18 @@
 #   install     install commands per distro (required: apt, dnf, pacman)
 #   in_image    provided by the default assets/cyber/Containerfile image
 #   rust_helper provided by dani's T10 `dani-cyber-*` binaries in the image
+#   builtin     part of dani (a model tool): no binaries, always available
 #   intrusive   active probing/load/exploitation: ask the user before use
 
 version = 1
+
+[[tools]]
+name = "security_scan"
+purpose = "Offline deterministic rules for injection, web, crypto, configuration and CI workflow candidates; built into dani."
+scenarios = ["source-audit"]
+skills = ["source-audit"]
+binaries = []
+builtin = true
 
 [[tools]]
 name = "curl"

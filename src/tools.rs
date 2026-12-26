@@ -53,6 +53,11 @@ pub enum ToolCall {
         name: Option<String>,
         query: Option<String>,
     },
+    /// Runs the deterministic security rules over files (`rules`).
+    SecurityScan {
+        path: Option<String>,
+        min_severity: Option<String>,
+    },
     /// Answered in the interface, so it never reaches `execute`.
     AskUser { questions: Vec<Question> },
     /// Read-only cyber tool inventory: detects host and sandbox tools and
@@ -172,6 +177,7 @@ impl ToolCall {
             ToolCall::Glob { .. } => "glob",
             ToolCall::Grep { .. } => "grep",
             ToolCall::LoadSkill { .. } => "load_skill",
+            ToolCall::SecurityScan { .. } => "security_scan",
             ToolCall::AskUser { .. } => "ask_user",
             ToolCall::CheckTools { .. } => "check_tools",
             ToolCall::SpawnAgent { .. } => "spawn_agent",
@@ -279,6 +285,9 @@ impl ToolCall {
                 (None, Some(query)) => format!("load_skill: query {query:?}"),
                 (None, None) => "load_skill".to_string(),
             },
+            ToolCall::SecurityScan { path, .. } => {
+                format!("security_scan: {}", path.as_deref().unwrap_or("."))
+            }
             ToolCall::AskUser { questions } => {
                 let texts: Vec<&str> = questions.iter().map(|q| q.text.as_str()).collect();
                 format!("ask_user: {}", texts.join(" "))
@@ -739,6 +748,10 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
                 .filter(|query| !query.is_empty())
                 .map(str::to_string),
         },
+        "security_scan" => ToolCall::SecurityScan {
+            path: opt_str(args, "path"),
+            min_severity: opt_str(args, "min_severity"),
+        },
         "ask_user" | "question" => ToolCall::AskUser {
             questions: question::from_args(args)?,
         },
@@ -959,6 +972,14 @@ fn all_schemas() -> Value {
             json!({
                 "name": {"type": "string", "description": "Exact skill name such as `authz`, `ssrf` or `injection-sql`; case, a directory prefix and `.md` are ignored."},
                 "query": {"type": "string", "description": "Keywords or tags when the name is unknown, such as `ssrf`, `sql injection` or `report template`. Returns matching skill names when several fit."},
+            }),
+            &[]),
+        tool("security_scan",
+            "Run dani's offline security rules (injection, web, crypto, config and CI workflow) \
+             over a file or folder. Hits are suspected candidates to verify.",
+            json!({
+                "path": {"type": "string", "description": "File or folder; the whole project by default."},
+                "min_severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
             }),
             &[]),
         tool("ask_user",
@@ -1211,6 +1232,9 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         | ToolCall::CoverageList { .. }
         | ToolCall::EngagementNote { .. }
         | ToolCall::BudgetStatus => run_engagement(call, cwd),
+        ToolCall::SecurityScan { path, min_severity } => {
+            run_security_scan(cwd, path.as_deref(), min_severity.as_deref(), cancel)
+        }
         ToolCall::AskUser { .. } => question::DECLINED.to_string(),
         ToolCall::CheckTools { scenario, tools } => crate::toolchain::execute_check_tools(
             cwd,
@@ -1444,6 +1468,26 @@ pub fn execute_guarded(
             run_search_guarded(query, *num_results, guard)
         }
         _ => execute(call, cwd, cancel),
+    }
+}
+
+fn run_security_scan(
+    cwd: &Path,
+    path: Option<&str>,
+    min_severity: Option<&str>,
+    cancel: &AtomicBool,
+) -> String {
+    let severity = match min_severity {
+        Some(text) => match crate::rules::Severity::parse(text) {
+            Some(severity) => severity,
+            None => return format!("Error: unknown severity {text:?}"),
+        },
+        None => crate::rules::Severity::Info,
+    };
+    let paths: Vec<std::path::PathBuf> = path.into_iter().map(Into::into).collect();
+    match crate::rules::Scanner::for_project(cwd).min_severity(severity).scan(&paths, cancel) {
+        Ok(report) => truncate(report.render()),
+        Err(err) => format!("Error: {err}"),
     }
 }
 
@@ -2656,6 +2700,24 @@ mod tests {
             }
             _ => panic!("expected grep"),
         }
+    }
+
+    #[test]
+    fn security_scan_is_advertised_parsed_and_executed() {
+        let dir = std::env::temp_dir().join(format!("dani-scan-tool-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.py"), "eval(x)\n").unwrap();
+        assert_eq!(schemas(Some(&["security_scan"])).as_array().unwrap().len(), 1);
+        let run = |args: Value| {
+            let call = build_call("security_scan", &args).unwrap();
+            assert_eq!(decision("plan", &call), ToolDecision::Allow);
+            execute(&call, &dir, &AtomicBool::new(false))
+        };
+        assert!(run(json!({})).contains("script.eval"));
+        assert!(run(json!({"path": "a.py", "min_severity": "critical"})).starts_with("0 suspected"));
+        assert!(run(json!({"path": "nope"})).starts_with("Error: "));
+        assert!(run(json!({"min_severity": "huge"})).starts_with("Error: "));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

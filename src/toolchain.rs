@@ -69,6 +69,9 @@ pub struct ToolEntry {
     pub in_image: bool,
     #[serde(default)]
     pub rust_helper: bool,
+    /// Part of dani itself: always available, nothing to detect or install.
+    #[serde(default)]
+    pub builtin: bool,
     #[serde(default)]
     pub intrusive: bool,
 }
@@ -126,7 +129,7 @@ pub fn validate_catalog(catalog: &Catalog) -> Result<(), Vec<String>> {
                 errors.push(format!("{at}: {field} contains an empty entry"));
             }
         }
-        if entry.binaries.is_empty() {
+        if entry.binaries.is_empty() && !entry.builtin {
             errors.push(format!("{at}: binaries must not be empty"));
         }
         let mut seen_binaries = BTreeSet::new();
@@ -142,7 +145,18 @@ pub fn validate_catalog(catalog: &Catalog) -> Result<(), Vec<String>> {
         }
         validate_distro_map(&mut errors, &at, "packages", &entry.packages);
         validate_distro_map(&mut errors, &at, "install", &entry.install);
-        if entry.rust_helper {
+        if entry.builtin {
+            if entry.rust_helper
+                || entry.in_image
+                || !entry.binaries.is_empty()
+                || !entry.packages.is_empty()
+                || !entry.install.is_empty()
+            {
+                errors.push(format!(
+                    "{at}: built-in tools carry no binaries, packages, install hints or image flags"
+                ));
+            }
+        } else if entry.rust_helper {
             if !entry.packages.is_empty() || !entry.install.is_empty() {
                 errors.push(format!(
                     "{at}: Rust helpers are provided by the sandbox image and must not carry packages or install hints"
@@ -507,7 +521,8 @@ pub fn startup_summary(cwd: &Path, env: &DetectEnv) -> String {
 
 /// One-line plus policy summary of a report for the system prompt.
 pub fn summary(catalog: &Catalog, report: &Report) -> String {
-    let total = catalog.tools.len();
+    // External tools only: built-ins cannot be missing.
+    let total = catalog.tools.iter().filter(|tool| !tool.builtin).count();
     let place = match report.environment {
         Environment::Sandbox => match &report.sandbox {
             SandboxProbe::Available { runtime, image, .. } => {
@@ -579,6 +594,7 @@ pub fn detect(env: &DetectEnv, catalog: &Catalog) -> Report {
     let missing: Vec<String> = catalog
         .tools
         .iter()
+        .filter(|entry| !entry.builtin)
         .filter(|entry| {
             let status = tools
                 .iter()
@@ -843,6 +859,14 @@ pub fn format_report(catalog: &Catalog, report: &Report, filter: &Filter) -> Str
                 .to_string(),
         ),
     }
+    let builtin: Vec<&str> = scoped
+        .iter()
+        .filter(|entry| entry.builtin)
+        .map(|entry| entry.name.as_str())
+        .collect();
+    if !builtin.is_empty() {
+        lines.push(format!("Built into dani: {}", builtin.join(", ")));
+    }
     if !sandbox_available.is_empty() {
         lines.push(format!("Available in sandbox: {}", sandbox_available.join(", ")));
     }
@@ -980,6 +1004,7 @@ mod tests {
             ]),
             in_image: false,
             rust_helper: false,
+            builtin: false,
             intrusive: false,
         }
     }
@@ -1066,6 +1091,25 @@ mod tests {
     }
 
     #[test]
+    fn builtin_tools_are_available_without_detection() {
+        let catalog = load_catalog().unwrap();
+        assert!(catalog.tool("security_scan").unwrap().builtin);
+        let env = DetectEnv {
+            host_path: "".into(),
+            runtime: None,
+            image: "img".into(),
+        };
+        let report = detect(&env, &catalog);
+        assert!(!report.missing.iter().any(|name| name == "security_scan"));
+        let text = format_report(&catalog, &report, &Filter::default());
+        assert!(text.contains("Built into dani: security_scan"), "{text}");
+
+        let mut bad = fixture_catalog(vec![entry("x")]);
+        bad.tools[0].builtin = true;
+        assert!(validate_catalog(&bad).is_err());
+    }
+
+    #[test]
     fn catalog_validation_rejects_bad_entries() {
         let good = fixture_catalog(vec![entry("example")]);
         assert_eq!(validate_catalog(&good), Ok(()));
@@ -1102,6 +1146,7 @@ mod tests {
             binaries: vec!["dani-cyber-x".to_string()],
             in_image: true,
             rust_helper: true,
+            builtin: false,
             install: BTreeMap::new(),
             packages: BTreeMap::new(),
             ..helper.tools[0].clone()

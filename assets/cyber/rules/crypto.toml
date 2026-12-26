@@ -1,0 +1,255 @@
+# Cryptography and API misuse.
+[[rule]]
+id = "crypto.weak-hash"
+category = "crypto"
+cwe = "CWE-328"
+severity = "medium"
+confidence = "medium"
+langs = ["code"]
+pattern = '''(?i)hashlib\.(md5|sha1)\s*\(|hashlib\.new\s*\(\s*["'](md4|md5|sha1)|createH(ash|mac)\s*\(\s*["'](md4|md5|sha1)["']|MessageDigest\.getInstance\s*\(\s*"(MD[245]|SHA-?1)"|Mac\.getInstance\s*\(\s*"Hmac(MD5|SHA1)"|\b(md5|sha1)\.(New|Sum)\s*\(|\bhmac\.New\s*\(\s*(md5|sha1)\.|\bhmac\.new\s*\([^)\n]*\b(md5|sha1)\b|\bhmac\.digest\s*\([^)\n]*["'`]?(md5|sha1)|\b(Md5|Sha1)::(new|digest)|\b(MD5|SHA1)\.Create\s*\(|(^|[^.\w>])(md5|sha1)\s*\(|Digest::(MD5|SHA1)\b'''
+unless = '''usedforsecurity\s*=\s*False'''
+explanation = "MD5 and SHA-1 are collision-broken and unsuitable for security use."
+remediation = "Use SHA-256 or stronger, or HMAC-SHA-256."
+
+[[rule]]
+id = "crypto.weak-cipher"
+category = "crypto"
+cwe = "CWE-327"
+severity = "high"
+confidence = "medium"
+langs = ["code", "nginx", "apache", "conf"]
+pattern = '''(?i)\b(DES|DESede|RC4|RC2|Blowfish|ARC4)/|getInstance\s*\(\s*"(DES|DESede|RC4|RC2|Blowfish)\b|create(De)?cipher(iv)?\s*\(\s*["'](des|rc4|rc5|rc2|bf|blowfish)\b|\b(des|rc4|blowfish)\.New(Cipher|TripleDESCipher)?\s*\(|\b(DES3?|ARC4|ARC2|Blowfish)\.new\s*\(|algorithms\.(TripleDES|ARC4|Blowfish)\b|\b(DESCryptoServiceProvider|TripleDES\.Create|RC2CryptoServiceProvider)\b|\bssl_ciphers\b.*[:\s"'](RC4|DES-CBC3|3DES)'''
+explanation = "DES, 3DES, RC2, RC4 and Blowfish are obsolete ciphers."
+remediation = "Use AES-GCM or ChaCha20-Poly1305."
+
+[[rule]]
+id = "crypto.ecb-mode"
+category = "crypto"
+cwe = "CWE-327"
+severity = "high"
+confidence = "high"
+langs = ["code"]
+pattern = '''(?i)MODE_ECB|modes\.ECB\b|CipherMode\.ECB|["']aes-?(128|192|256)-?ecb["']|"AES/ECB/|getInstance\s*\(\s*"AES"\s*\)|NewECB(En|De)crypter'''
+explanation = "ECB leaks plaintext structure and gives no integrity."
+remediation = "Use an AEAD mode such as AES-GCM."
+
+[[rule]]
+id = "crypto.static-iv"
+category = "crypto"
+cwe = "CWE-323"
+severity = "high"
+confidence = "medium"
+langs = ["code"]
+pattern = '''(?i)\b(iv|nonce)\s*(:?=|:\s*&?\[u8[^=]*=)\s*&?(\[0(u8)?\s*;|b?["'][^"'$]{8,}["']|Buffer\.alloc\s*\(|Buffer\.from\s*\(\s*["']|bytes\s*\(\s*\d+\s*\)|new\s+byte\s*\[|\[\]byte\s*\(\s*")|createCipher\s*\('''
+unless = '''(?i)random|rand\.|urandom|token_bytes|\.fill'''
+explanation = "A fixed or predictable IV/nonce breaks confidentiality, and for GCM also integrity."
+remediation = "Generate a fresh nonce from a CSPRNG, or a strictly unique counter, for every message."
+
+[[rule]]
+id = "crypto.weak-random"
+category = "crypto"
+cwe = "CWE-338"
+severity = "high"
+confidence = "medium"
+langs = ["code"]
+pattern = '''(?i)\b\w*(token|secret|password|passwd|session_?id|nonce|salt|otp|api_?key|reset_?code)\w*\s*(:?=|:).*(Math\.random\s*\(|\brandom\.(random|randint|choice|choices|randrange|getrandbits)\s*\(|\brand\.(Intn|Int63|Int31|Int)\s*\(|new\s+Random\s*\(|\bmt_rand\s*\(|(^|[^.\w])rand\s*\(|SmallRng|seed_from_u64)'''
+explanation = "A non-cryptographic generator produces a security value."
+remediation = "Use the platform CSPRNG (crypto.randomBytes, secrets, crypto/rand, getrandom, SecureRandom)."
+
+[[rule]]
+id = "crypto.timing-unsafe-compare"
+category = "crypto"
+cwe = "CWE-208"
+severity = "medium"
+confidence = "low"
+langs = ["code"]
+pattern = '''(?i)\b\w*(signature|hmac|digest|api_?key|secret|csrf_?token|auth_?token)\s*(===|==|!==|!=)\s*[a-z_$]'''
+unless = '''(?i)(==|!=)=?\s*(null|none|nil|undefined|true|false|["']{2})|compare_digest|timingSafeEqual|ConstantTimeCompare|constant_time|ct_eq'''
+explanation = "Ordinary comparison of a secret leaks matching prefixes through timing."
+remediation = "Use a constant-time comparison."
+
+[[rule]]
+id = "jwt.verification-disabled"
+category = "authentication"
+cwe = "CWE-347"
+severity = "critical"
+confidence = "high"
+langs = ["code"]
+pattern = '''(?i)verify_signature["']?\s*[:=]\s*False|jwt\.decode\s*\(.*\bverify\s*=\s*False|algorithms?["']?\s*[:=]\s*\[?\s*["']none["']|dangerous(_insecure)?_decode|insecure_disable_signature_validation|\bParseUnverified\s*\(|SignatureAlgorithm\.NONE|(ValidateIssuerSigningKey|RequireSignedTokens)\s*=\s*false'''
+explanation = "Token signatures are not verified, so claims can be forged."
+remediation = "Always verify signatures with an explicit algorithm allowlist."
+
+[[rule]]
+id = "jwt.algorithm-confusion"
+category = "authentication"
+cwe = "CWE-347"
+severity = "high"
+confidence = "medium"
+langs = ["code"]
+pattern = '''(?i)algorithms\b.*\bHS(256|384|512)\b.*\b(RS|ES|PS)(256|384|512)\b|algorithms\b.*\b(RS|ES|PS)(256|384|512)\b.*\bHS(256|384|512)\b'''
+explanation = "Accepting both HMAC and public-key algorithms lets a public key be used as an HMAC secret."
+remediation = "Allow only the algorithm family matching the key type."
+
+[[rule]]
+id = "crypto.empty-or-fallback-key"
+category = "authentication"
+cwe = "CWE-1188"
+severity = "high"
+confidence = "medium"
+langs = ["code"]
+redact = true
+pattern = '''(?i)jwt\.(sign|verify|decode|encode)\s*\([^,]+,\s*(["']{2})|\b\w*(jwt|secret|signing_?key|verif\w*key|hmac_?key)\w*\s*(:?=|:).*(\|\||\?\?|\bor\b|unwrap_or(_else)?\s*\(|getenv\s*\([^,)]+,|environ\.get\s*\([^,)]+,|ENV\.fetch\s*\([^,)]+,)\s*(\|\w*\|\s*)?["']'''
+explanation = "A verification or signing key can be empty or fall back to a value visible in the source."
+remediation = "Fail at startup when the key is missing."
+
+[[rule]]
+id = "crypto.fast-password-hash"
+category = "crypto"
+cwe = "CWE-916"
+severity = "high"
+confidence = "medium"
+langs = ["code"]
+pattern = '''(?i)\b(md5|sha1|sha256|sha384|sha512|sha3_\d+)(\.new|\.Sum\d*|::digest)?\s*\(.*(password|passwd|\bpwd)|createHash\s*\(.*\.update\s*\(.*(password|passwd|\bpwd)'''
+unless = '''(?i)pbkdf2|scrypt|argon2|bcrypt|hmac'''
+explanation = "Fast general-purpose hashes make offline password guessing cheap."
+remediation = "Use Argon2id, scrypt, bcrypt or PBKDF2 with a current work factor."
+
+[[rule]]
+id = "crypto.low-work-factor"
+category = "crypto"
+cwe = "CWE-916"
+severity = "medium"
+confidence = "medium"
+langs = ["code"]
+pattern = '''(?i)pbkdf2\w*\s*\(.*[,=]\s*\d{1,5}\s*[,)]|bcrypt\.(hash|hashSync|genSalt|genSaltSync|gensalt)\s*\((.*(rounds\s*=|,)\s*)?[4-9]\s*[,)]'''
+explanation = "The password hashing work factor is far below current guidance."
+remediation = "Use at least bcrypt cost 10 or PBKDF2-HMAC-SHA256 with 600000 iterations (OWASP)."
+
+[[rule]]
+id = "secret.private-key"
+category = "secrets"
+cwe = "CWE-321"
+severity = "critical"
+confidence = "high"
+langs = ["any"]
+redact = true
+pattern = '''-----BEGIN ([A-Z]+ )?PRIVATE KEY( BLOCK)?-----'''
+explanation = "Private key material is stored with the code."
+remediation = "Remove it, rotate the key and load it from a secret store."
+
+[[rule]]
+id = "secret.hardcoded"
+category = "secrets"
+cwe = "CWE-798"
+severity = "high"
+confidence = "medium"
+langs = ["any"]
+redact = true
+pattern = '''(?i)\b\w*(secret|api_?key|apikey|password|passwd|private_?key|access_?token|auth_?token|signing_?key|encryption_?key)(_?key)?["']?\s*(:?=|:|=>)\s*[bf]?["'][^"'\s$<{]{8,}["']|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36}\b'''
+unless = '''(?i)example|changeme|placeholder|dummy|xxxx|\*\*\*\*|your[-_]'''
+explanation = "A credential or key appears as a literal."
+remediation = "Rotate it and load it from the environment or a secret store."
+
+[[rule]]
+id = "crypto.weak-asymmetric-key"
+category = "crypto"
+cwe = "CWE-326"
+severity = "high"
+confidence = "high"
+langs = ["code", "dockerfile", "yaml"]
+pattern = '''(rsa\.GenerateKey\s*\([^,]+,\s*|key_size\s*=\s*|modulusLength\s*:\s*|RsaPrivateKey::new\s*\([^,]+,\s*|RSA\.generate\s*\(\s*|RSA\.Create\s*\(\s*|createDiffieHellman\s*\(\s*|genrsa\b.*\s|dhparam\b.*\s|rsa:)(512|768|1024)\b|getDiffieHellman\s*\(\s*["']modp(1|2|5)["']'''
+explanation = "RSA or DH keys below 2048 bits can be broken."
+remediation = "Use at least 2048 bits, preferably 3072."
+
+[[rule]]
+id = "crypto.short-cipher-key"
+category = "crypto"
+cwe = "CWE-326"
+severity = "high"
+confidence = "medium"
+langs = ["code"]
+redact = true
+pattern = '''AES\.new\s*\(\s*b?["'][^"']{1,15}["']|createCipheriv\s*\([^,]+,\s*["'][^"']{1,15}["']|new\s+SecretKeySpec\s*\(\s*"[^"]{1,15}"'''
+explanation = "The cipher key is shorter than 128 bits."
+remediation = "Use a random 128 or 256-bit key."
+
+[[rule]]
+id = "crypto.weak-signature-hash"
+category = "crypto"
+cwe = "CWE-327"
+severity = "high"
+confidence = "medium"
+langs = ["code"]
+pattern = '''(?i)\b(RSA-SHA1|RSA-MD5)\b|(SHA1|MD5)with(RSA|ECDSA|DSA)|create(Sign|Verify)\s*\(\s*["'](sha1|md5)|Sign(PKCS1v15|PSS)\s*\(.*crypto\.(SHA1|MD5)|\.sign\s*\(.*hashes\.(SHA1|MD5)\s*\('''
+explanation = "Signatures over MD5 or SHA-1 can be forged."
+remediation = "Sign with SHA-256 or stronger."
+
+[[rule]]
+id = "tls.verification-disabled"
+category = "transport"
+cwe = "CWE-295"
+severity = "high"
+confidence = "high"
+langs = ["code", "yaml", "json", "toml", "conf", "dockerfile"]
+pattern = '''\bverify\s*=\s*False\b|rejectUnauthorized["']?\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED["'\]]*\s*[:=]\s*["']?0|InsecureSkipVerify\s*:\s*true|danger_accept_invalid_(certs|hostnames)\s*\(\s*true|CURLOPT_SSL_VERIFY(PEER|HOST)\s*,\s*(false|0)\b|\bCERT_NONE\b|_create_unverified_context|check_hostname\s*=\s*False|VERIFY_NONE\b|ServerCertificate(Custom)?ValidationCallback\s*\+?=.*true|(?i:verify_?(ssl|tls))["']?\s*[:=]\s*(false|False)\b|\bcurl\s(.*\s)?(-k|--insecure)\b'''
+unless = '''jwt\.'''
+explanation = "Certificate or hostname verification is disabled, allowing interception."
+remediation = "Keep verification on and trust the required CA explicitly."
+
+[[rule]]
+id = "tls.old-version"
+category = "transport"
+cwe = "CWE-327"
+severity = "high"
+confidence = "medium"
+langs = ["code", "yaml", "json", "toml", "conf", "nginx", "apache"]
+pattern = '''PROTOCOL_(SSLv3|TLSv1(_1)?)\b|TLSVersion\.(SSLv3|TLSv1(_1)?)\b|VersionTLS1[01]\b|VersionSSL30|SecurityProtocolType\.(Ssl3|Tls11|Tls)\b|SslProtocols\.(Ssl3|Tls11|Tls)\b|\b(ssl_protocols|SSLProtocol)\s(.*\s)?\+?(SSLv[23]|TLSv1(\.1)?)(\s|;|$)|(minVersion|secureProtocol|min_version)["']?\s*[:=]\s*["'](TLSv1(\.[01])?|TLSv1(_1)?_method|SSLv3_method|1\.[01])["']|\b(tls|Version)::TLSv?1_[01]\b'''
+explanation = "SSL 3.0, TLS 1.0 and TLS 1.1 are deprecated (RFC 8996)."
+remediation = "Require TLS 1.2 or later."
+
+# Preferences: severity comes from `[rules] policy_severity` in the user config.
+[[rule]]
+id = "policy.prefer-tls13"
+category = "policy"
+severity = "info"
+confidence = "medium"
+langs = ["code", "nginx", "apache", "conf", "yaml"]
+policy = true
+pattern = '''VersionTLS12\b|TLSVersion\.TLSv1_2\b|minVersion["']?\s*:\s*["']TLSv1\.2|\b(ssl_protocols|SSLProtocol)\s.*TLSv1\.2'''
+unless = '''TLSv1\.3|MaxVersion'''
+explanation = "TLS 1.2 is allowed where TLS 1.3 is preferred."
+remediation = "Prefer TLS 1.3 when all peers support it."
+
+[[rule]]
+id = "policy.key-size"
+category = "policy"
+severity = "info"
+confidence = "medium"
+langs = ["code"]
+policy = true
+pattern = '''(rsa\.GenerateKey\s*\([^,]+,\s*|key_size\s*=\s*|modulusLength\s*:\s*|RsaPrivateKey::new\s*\([^,]+,\s*)2048\b|["'](aes-128-\w+)["']|pbkdf2\w*\s*\(.*[,=]\s*[1-5]\d{5}\s*[,)]'''
+explanation = "Meets common minimums but not the stricter preference (RSA 3072, AES-256, 600000 PBKDF2 iterations)."
+remediation = "Raise the size or work factor if compatibility allows."
+
+[[rule]]
+id = "policy.post-quantum-signature"
+category = "policy"
+severity = "info"
+confidence = "low"
+langs = ["code"]
+policy = true
+pattern = '''\b(rsa|ecdsa|ed25519)\.(GenerateKey|generate_private_key)\b|\bec\.generate_private_key\b|generateKeyPair(Sync)?\s*\(\s*["'](rsa|ec|ed25519)["']|\bRsaPrivateKey::new\b'''
+explanation = "Classical signature keys are not quantum resistant."
+remediation = "For long-lived signatures plan for ML-DSA (FIPS 204), possibly in a hybrid."
+
+[[rule]]
+id = "policy.post-quantum-kex"
+category = "policy"
+severity = "info"
+confidence = "low"
+langs = ["code", "nginx", "conf"]
+policy = true
+pattern = '''\bX25519\b|\becdh\.X25519\b|createECDH\s*\(|\bssl_ecdh_curve\b|\bECDH\s*\('''
+unless = '''(?i)mlkem|ml_kem|ml-kem'''
+explanation = "Classical key exchange is exposed to harvest-now-decrypt-later."
+remediation = "Prefer the X25519MLKEM768 hybrid group or ML-KEM (FIPS 203) where supported."

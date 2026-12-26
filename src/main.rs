@@ -22,6 +22,7 @@ mod process;
 mod question;
 mod question_view;
 mod ratelimit;
+mod rules;
 mod runner;
 mod sandbox;
 mod scope;
@@ -111,6 +112,20 @@ enum CyberAction {
         /// the single .dani/cyber/<id>/engagement.toml of the project).
         #[arg(long)]
         template: Option<std::path::PathBuf>,
+    },
+    /// Run the offline security rules over files of a project.
+    Scan {
+        /// Files or folders (default: the whole project).
+        paths: Vec<std::path::PathBuf>,
+        /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+        /// Lowest severity to list: info, low, medium, high or critical.
+        #[arg(long, default_value = "info")]
+        severity: String,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show the trusted engagement path and mode for a project.
     Show {
@@ -302,6 +317,25 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
                     scope::Mode::Greybox => "greybox",
                 }
             );
+            Ok(())
+        }
+        CyberAction::Scan { paths, project, severity, json } => {
+            let project = resolve_project(project)?;
+            let severity = rules::Severity::parse(&severity)
+                .ok_or_else(|| format!("unknown severity {severity:?}"))?;
+            // Relative paths are resolved from the current directory.
+            let current = std::env::current_dir().map_err(|err| err.to_string())?;
+            let paths: Vec<_> = paths.iter().map(|path| current.join(path)).collect();
+            let report = rules::Scanner::for_project(&project)
+                .min_severity(severity)
+                .scan(&paths, &AtomicBool::new(false))?;
+            let text = if json {
+                serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+            } else {
+                report.render()
+            };
+            // A closed pipe (`| head`) is not an error worth reporting.
+            let _ = writeln!(stdout(), "{text}");
             Ok(())
         }
         CyberAction::Stop { project } => {
@@ -571,6 +605,24 @@ mod tests {
             cli.command,
             Some(Command::Cyber { action: CyberAction::Resume { project: Some(_) } })
         ));
+    }
+
+    #[test]
+    fn cyber_scan_parses_and_runs() {
+        let dir = std::env::temp_dir().join(format!("dani-scan-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.py"), "eval(x)").unwrap();
+        let project = dir.to_str().unwrap();
+        let run = |extra: &[&str]| {
+            let args = [&["dani", "cyber", "scan", "--project", project], extra].concat();
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Command::Cyber { action }) => run_cyber_command(action),
+                _ => panic!("expected cyber scan"),
+            }
+        };
+        assert!(run(&["--json", "--severity", "high"]).is_ok());
+        assert!(run(&["--severity", "huge"]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

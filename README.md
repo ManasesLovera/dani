@@ -161,14 +161,15 @@ prompt.
 
 ## Tools
 
-dani exposes ten tools to the model: `bash` (run a shell command),
+dani exposes eleven tools to the model: `bash` (run a shell command),
 `read_file`, `write_file`, `edit_file` (replace text in a file; the
 `old_string` must be unique unless `replace_all` is true), `glob` (find files
 by pattern, newest first), `grep` (regex search of file contents, optionally
 filtered by a glob), `search_web` (Exa web search), `fetch_web` (fetch a
 page and convert HTML to Markdown), `load_skill` (load a cybersecurity
 playbook from the skill library by name, or search it by keywords or tags),
-and `ask_user` (ask you multiple-choice
+`security_scan` (offline [security rules](#security-rules)), and `ask_user`
+(ask you multiple-choice
 questions). `read_file` returns long files in pages,
 continued with `offset` and `limit` (in lines). `glob` and `grep` respect `.gitignore`. The
 model can ask for several calls in one reply (OpenCode Go through native
@@ -394,6 +395,39 @@ image = "localhost/dani-cyber:latest" # build from assets/cyber/Containerfile
 
 Themes for Claude: `auto`, `dark`, `light`, `dark-colorblind`,
 `light-colorblind`, `dark-ansi` and `light-ansi`, chosen with `/theme`.
+
+## Security rules
+
+`dani cyber scan [paths] [--project <dir>] [--severity <level>] [--json]`, and
+the `security_scan` tool, run deterministic rules with no model and no network:
+injection and web sinks, crypto and TLS misuse, secrets, server, container and
+infrastructure configuration, and GitHub Actions workflows. Every hit is a
+`suspected` candidate to verify. In cyber chats, files the model writes or edits
+also get advisory notes.
+
+Preference rules (TLS 1.3, larger keys, post-quantum algorithms) are
+informational. Set their severity, or turn them off, in your config:
+
+```toml
+[rules]
+policy_severity = "low" # info (default), low, medium, high, critical or off
+```
+
+A project can add rules, never disable or downgrade built-in ones, in
+`.dani/cyber/rules.toml`. The file is untrusted repository content.
+
+```toml
+guidance = "Money moves through src/pay/."
+
+[[rule]]
+id = "no-raw-query"
+substring = "raw_query(" # or pattern = '<Rust regex>'
+severity = "high"
+explanation = "raw_query skips tenant filtering."
+remediation = "Use query()." # optional
+include = ["src/**/*.rs"] # optional globs
+exclude = ["**/tests/**"] # optional globs
+```
 
 ## Cyber engagement scope
 
