@@ -2172,6 +2172,66 @@ fn snippet(text: &str) -> String {
     cleaned.chars().take(800).collect()
 }
 
+/// Longest error quoted in a task notice.
+const BRIEF_ERROR_CHARS: usize = 160;
+
+/// A short, one-line form of a provider error that is safe to show in a notice:
+/// anything that looks like a key, token or address is left out.
+pub fn brief_error(text: &str) -> String {
+    let cleaned: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let separator = |c: char| !(c.is_alphanumeric() || "-_.+~@".contains(c));
+    let mut brief = String::new();
+    let mut rest = cleaned.as_str();
+    // The last word, and whether what follows it assigns it a value.
+    let (mut key, mut assigned) = (String::new(), false);
+    while !rest.is_empty() {
+        let gap = rest.find(|c| !separator(c)).unwrap_or(rest.len());
+        brief.push_str(&rest[..gap]);
+        assigned |= rest[..gap].contains([':', '=']);
+        rest = &rest[gap..];
+        let end = rest.find(separator).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        if word.is_empty() {
+            continue;
+        }
+        let secret = looks_secret(word)
+            || key == "bearer"
+            || (assigned && is_secret_name(&key));
+        brief.push_str(if secret { "[redacted]" } else { word });
+        key = word.to_ascii_lowercase();
+        assigned = false;
+    }
+    if brief.chars().count() > BRIEF_ERROR_CHARS {
+        brief = brief.chars().take(BRIEF_ERROR_CHARS - 1).collect();
+        brief.push('…');
+    }
+    brief
+}
+
+fn is_secret_name(word: &str) -> bool {
+    ["key", "token", "secret", "password", "authorization", "cookie"]
+        .iter()
+        .any(|name| word.ends_with(name))
+}
+
+fn looks_secret(word: &str) -> bool {
+    let prefixed = ["sk-", "sk_", "ghp_", "gho_", "github_pat_", "AIza", "ya29.", "eyJ", "xox"]
+        .iter()
+        .any(|prefix| word.starts_with(prefix));
+    let random = word.len() >= 24
+        && word.chars().any(|c| c.is_ascii_digit())
+        && word.chars().any(|c| c.is_ascii_alphabetic());
+    // An address is private even though it is no secret.
+    prefixed || random || word.len() >= 40 || word.contains('@')
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2181,6 +2241,28 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn brief_errors_keep_the_cause_and_hide_secrets() {
+        let cause = "could not start claude: Argument list too long (os error 7)";
+        assert_eq!(brief_error(cause), cause);
+        for (input, secret) in [
+            ("Authorization: Bearer abc.def", "abc.def"),
+            ("header Bearer hunter2", "hunter2"),
+            (r#"{"access_token":"hunter2"}"#, "hunter2"),
+            ("request with OPENROUTER_API_KEY=hunter2 failed", "hunter2"),
+            ("bad key sk-ant-oat01-abc", "sk-ant"),
+            ("got eyJhbGciOiJIUzI1NiJ9.e30.sig", "eyJ"),
+            ("opaque 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c", "9f8a"),
+            ("account someone@example.com is limited", "someone"),
+        ] {
+            let brief = brief_error(input);
+            assert!(brief.contains("[redacted]") && !brief.contains(secret), "{brief}");
+        }
+        let long = brief_error(&"claude exited\nwith a long story ".repeat(50));
+        assert_eq!(long.chars().count(), BRIEF_ERROR_CHARS);
+        assert!(!long.contains('\n'));
+    }
+
     #[test]
     fn realtime_access_is_described_by_status() {
         assert!(super::describe_realtime(Ok(200)).ends_with("available"));

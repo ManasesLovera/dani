@@ -1,7 +1,7 @@
 //! The session this dani works in, and the `/sessions` popup that switches it.
 
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -307,8 +307,12 @@ impl App {
         let Some(active) = &self.session else {
             return;
         };
-        match RunnerClient::connect(&active.runtime()) {
-            Ok(client) => self.set_runner(client),
+        let dir = active.runtime();
+        match RunnerClient::connect(&dir) {
+            Ok(client) => {
+                self.set_runner(client);
+                self.warn_if_outdated_runner(&dir);
+            }
             Err(_) => {
                 // No runner: anything still marked running was interrupted.
                 self.board.mark_interrupted();
@@ -328,9 +332,22 @@ impl App {
         runner::ensure_supervisor(&self.cwd, &dir)?;
         let client = RunnerClient::connect(&dir)?;
         self.set_runner(client);
+        self.warn_if_outdated_runner(&dir);
         Ok(())
     }
+
+    /// A runner outlives updates, and restarting it would stop its tasks, so
+    /// only say so and leave the moment to the user.
+    fn warn_if_outdated_runner(&mut self, dir: &Path) {
+        if runner::runs_replaced_binary(dir) {
+            self.system(OUTDATED_RUNNER.to_string());
+        }
+    }
 }
+
+const OUTDATED_RUNNER: &str = "dani was updated, but the task runner of this session still runs \
+    the old build, so its tasks miss the newest fixes. When its tasks have finished, close \
+    dani on this session, wait 30 seconds and open it again.";
 
 pub fn draw(frame: &mut Frame, app: &App, picker: &SessionsPicker, theme: Theme) {
     let screen = frame.area();
@@ -412,8 +429,6 @@ pub fn draw(frame: &mut Frame, app: &App, picker: &SessionsPicker, theme: Theme)
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
