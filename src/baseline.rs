@@ -538,8 +538,39 @@ impl Repo {
         Ok((now, changes))
     }
 
+    /// The start of a blob and whether there was more; nothing when it is not
+    /// there.
+    fn head_of(&self, oid: &str, max: usize) -> (Vec<u8>, bool) {
+        let mut command = self.git();
+        command.args(["cat-file", "blob", oid]);
+        match run(&mut command, Stdio::null(), max) {
+            Ok((done, cut)) => (done.stdout, cut),
+            Err(_) => (Vec::new(), false),
+        }
+    }
+
     /// The patch of one change, cut at `max` bytes with a marker.
     fn patch(&self, old: &str, new: &str, change: &Change, max: usize) -> String {
+        let patch = self.patch_with(old, new, change, max, &[]);
+        // Attributes (`binary`, `-diff`) can hide the lines of a text file, and
+        // `.git/info/attributes` cannot be switched off: go by the content.
+        let hidden = patch.lines().any(|line| line.starts_with("Binary files "));
+        // git's own test: a NUL in the first 8000 bytes.
+        let text = |oid: &String| !self.head_of(oid, 8000).0.contains(&0);
+        if hidden && text(&change.old_oid) && text(&change.new_oid) {
+            return self.patch_with(old, new, change, max, &["--text"]);
+        }
+        patch
+    }
+
+    fn patch_with(
+        &self,
+        old: &str,
+        new: &str,
+        change: &Change,
+        max: usize,
+        extra: &[&str],
+    ) -> String {
         let name = change.path.display();
         let mut command = self.git();
         command.args([
@@ -550,6 +581,7 @@ impl Repo {
             "-r",
             "-p",
         ]);
+        command.args(extra);
         // An exact rename needs no content to be found again.
         let exact = change.old_oid == change.new_oid;
         command.args([
@@ -587,22 +619,29 @@ impl Repo {
         text
     }
 
-    /// Labels a changed file by its path and the start of its content (the old
-    /// content for a deletion).
+    /// Labels a changed file by its paths (both, for a rename) and the start of
+    /// its content (the old content for a deletion).
     pub fn classify_change(&self, change: &Change) -> FileClass {
         let oid = if change.status == Status::Deleted {
             &change.old_oid
         } else {
             &change.new_oid
         };
-        let mut command = self.git();
-        command.args(["cat-file", "blob", oid]);
         // Content that is not there leaves the path to go by.
-        let head = match run(&mut command, Stdio::null(), self.limits.classify_bytes) {
-            Ok((done, _)) if change.new_mode != GITLINK => done.stdout,
-            _ => Vec::new(),
+        let (head, truncated) = if change.new_mode == GITLINK {
+            (Vec::new(), false)
+        } else {
+            self.head_of(oid, self.limits.classify_bytes)
         };
-        classify(&change.path, &head)
+        let mut class = classify(&change.path, &head);
+        class.truncated = truncated;
+        // Renaming `.env` to `notes.txt` does not make it less of a secret.
+        if let Some(old) = &change.old_path {
+            let before = classify(old, &[]);
+            class.derived |= before.derived;
+            class.secret_shaped |= before.secret_shaped;
+        }
+        class
     }
 
     fn parents(&self, commit: &str) -> Result<Vec<String>, String> {
@@ -865,6 +904,8 @@ pub struct FileClass {
     pub secret_shaped: bool,
     /// Encrypted, so reading it tells nothing.
     pub encrypted: bool,
+    /// Only the start of the content was read, so a later mark may be missed.
+    pub truncated: bool,
 }
 
 /// Labels a file from its path and the first bytes of its content.
@@ -928,6 +969,7 @@ pub fn classify(path: &Path, head: &[u8]) -> FileClass {
         derived: vendored || lock || generated,
         secret_shaped,
         encrypted,
+        truncated: false,
     }
 }
 
@@ -1115,6 +1157,56 @@ mod tests {
         repo.sweep(None, "HEAD").unwrap();
         repo.single("HEAD").unwrap();
         assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+    }
+
+    #[test]
+    fn attributes_cannot_hide_the_lines_of_a_text_file() {
+        let fixture = Fixture::new();
+        fixture.write("blob", b"\0old");
+        let everything = fixture.0.0.join("attributes");
+        fs::write(&everything, "* -diff\n").unwrap();
+        for source in [
+            ".gitattributes",
+            ".git/info/attributes",
+            "core.attributesFile",
+        ] {
+            match source {
+                "core.attributesFile" => {
+                    fixture.git(&["config", source, &everything.to_string_lossy()]);
+                }
+                _ => fixture.write(source, "* binary\n"),
+            }
+            let repo = fixture.open();
+            let baseline = repo.snapshot().unwrap();
+            fixture.write("a.txt", format!("{source}\n"));
+            fixture.write("blob", format!("\0{source}"));
+            let (now, changes) = repo.changes_since(&baseline).unwrap();
+            let diff = repo.diff(&baseline.tree, &now.tree, &changes);
+            assert!(diff.contains(&format!("+{source}")), "{source}: {diff}");
+            // Real binary content stays out.
+            assert!(diff.contains("Binary files a/blob"), "{source}: {diff}");
+            if source == "core.attributesFile" {
+                fixture.git(&["config", "--unset", source]);
+            } else {
+                fs::remove_file(fixture.dir().join(source)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn renamed_and_long_files_keep_their_labels_honest() {
+        let fixture = Fixture::new();
+        fixture.write(".env", "KEY=1\n");
+        fixture.write("vendor/x", "x\n");
+        let mut repo = fixture.open();
+        repo.limits.classify_bytes = 4;
+        let baseline = repo.snapshot().unwrap();
+        fs::rename(fixture.dir().join(".env"), fixture.dir().join("notes.txt")).unwrap();
+        fs::rename(fixture.dir().join("vendor/x"), fixture.dir().join("mine")).unwrap();
+        let changes = repo.changes_since(&baseline).unwrap().1;
+        let [mine, notes] = [0, 1].map(|at| repo.classify_change(&changes[at]));
+        assert!(mine.derived && !mine.truncated, "{mine:?}");
+        assert!(notes.secret_shaped && notes.truncated, "{notes:?}");
     }
 
     #[test]
