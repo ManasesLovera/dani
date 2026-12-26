@@ -2031,13 +2031,30 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
                 annotation: None,
             };
             match registry.propose(request) {
-                Ok((record, created)) => format!(
-                    "{} suppression {} ({}, pending operator; it suppresses nothing yet): {}",
-                    if created { "Proposed" } else { "Existing" },
-                    record.id,
-                    record.scope.display(),
-                    record.reason
-                ),
+                Ok((record, created)) => {
+                    let status = record.effective_status(crate::engagement::unix_now());
+                    let state = match status {
+                        crate::suppression::EffectiveStatus::Accepted => {
+                            "accepted risk (operator-confirmed)"
+                        }
+                        crate::suppression::EffectiveStatus::Expired => {
+                            "expired; the finding surfaces again"
+                        }
+                        crate::suppression::EffectiveStatus::Rejected => "rejected",
+                        crate::suppression::EffectiveStatus::Revoked => "revoked",
+                        crate::suppression::EffectiveStatus::Proposed => {
+                            "pending operator; it suppresses nothing yet"
+                        }
+                    };
+                    format!(
+                        "{} suppression {} ({}, {}): {}",
+                        if created { "Proposed" } else { "Existing" },
+                        record.id,
+                        record.scope.display(),
+                        state,
+                        record.reason
+                    )
+                }
                 Err(err) => format!("Engagement state error: {err}"),
             }
         }
@@ -3736,6 +3753,16 @@ mod tests {
         // The operator confirmation path accepts, and the finding stays listed.
         let accepted = execute_operator(&accept, &dir);
         assert!(accepted.starts_with("Accepted suppression S-001"), "{accepted}");
+        let existing_accepted = run(
+            "suppression_propose",
+            json!({"finding": "F-001", "reason": "again"}),
+        );
+        assert!(
+            existing_accepted.starts_with("Existing suppression S-001")
+                && existing_accepted.contains("accepted risk")
+                && !existing_accepted.contains("pending operator"),
+            "{existing_accepted}"
+        );
         let findings = run("finding_list", json!({}));
         assert!(
             findings.contains("accepted-risk S-001 (legacy checksum only)"),
@@ -3765,6 +3792,52 @@ mod tests {
             json!({"rule": "crypto.weak-hash", "path": "src/a.rs:3", "reason": "duplicate"}),
         );
         assert!(second.starts_with("Existing suppression S-002"), "{second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn operator_accept_of_an_expired_entry_requires_a_new_forward_expiry() {
+        let dir = crate::sandbox::test_support::temp_dir("suppression-expired-tool");
+        let run = |name: &str, args: Value| {
+            execute(&build_call(name, &args).unwrap(), &dir, &AtomicBool::new(false))
+        };
+        run(
+            "finding_save",
+            json!({
+                "title": "Weak hash",
+                "vuln_class": "crypto",
+                "target": "repository",
+                "endpoint": "src/a.rs:3",
+                "parameter": "crypto.weak-hash",
+                "description": "md5 used.",
+            }),
+        );
+        let proposed = run(
+            "suppression_propose",
+            json!({
+                "finding": "F-001",
+                "reason": "temporary exception",
+                "expires_at": "2000-01-01T00:00:00+00:00",
+            }),
+        );
+        assert!(proposed.contains("expired"), "{proposed}");
+        let refused = execute_operator(
+            &build_call("suppression_accept", &json!({"id": "S-001"})).unwrap(),
+            &dir,
+        );
+        assert!(refused.starts_with("Engagement state error:") && refused.contains("expired"), "{refused}");
+        let accepted = execute_operator(
+            &build_call(
+                "suppression_accept",
+                &json!({"id": "S-001", "expires_at": "2999-01-01T00:00:00+00:00"}),
+            )
+            .unwrap(),
+            &dir,
+        );
+        assert!(accepted.starts_with("Accepted suppression S-001"), "{accepted}");
+        let listed = run("suppression_list", json!({"status": "accepted"}));
+        assert!(listed.contains("S-001 [accepted]"), "{listed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

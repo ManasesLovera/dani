@@ -398,6 +398,7 @@ pub struct Scanner {
     min_severity: Severity,
     notices: Vec<String>,
     guidance: Option<String>,
+    syntax: crate::suppression::AnnotationSyntax,
 }
 
 impl Scanner {
@@ -410,6 +411,7 @@ impl Scanner {
             min_severity: Severity::Info,
             notices: Vec::new(),
             guidance: None,
+            syntax: crate::suppression::AnnotationSyntax::default(),
         }
     }
 
@@ -417,7 +419,8 @@ impl Scanner {
     /// (`[rules] policy_severity` in the user config: a severity or `off`).
     pub fn for_project(root: &Path) -> Self {
         let mut scanner = Self::builtin(root);
-        if let Some(value) = crate::config::load().rules.policy_severity {
+        let settings = crate::config::load().rules;
+        if let Some(value) = settings.policy_severity {
             match Severity::parse(&value) {
                 Some(severity) => scanner.policy = Some(severity),
                 None if value.trim().eq_ignore_ascii_case("off") => scanner.policy = None,
@@ -425,6 +428,12 @@ impl Scanner {
                     .notices
                     .push(format!("Ignoring unknown rules.policy_severity {value:?}.")),
             }
+        }
+        if !settings.annotation_markers.is_empty() {
+            let (syntax, notices) =
+                crate::suppression::AnnotationSyntax::from_config(&settings.annotation_markers);
+            scanner.syntax = syntax;
+            scanner.notices.extend(notices);
         }
         scanner.load_project_rules();
         scanner
@@ -601,11 +610,8 @@ impl Scanner {
             report.files_scanned += 1;
             let text = String::from_utf8_lossy(&bytes);
             let hits = self.scan_content(&shown, &text, &mut report.notices);
-            let annotations = crate::suppression::parse_annotations(
-                &shown,
-                &text,
-                &crate::suppression::AnnotationSyntax::default(),
-            );
+            let annotations =
+                crate::suppression::parse_annotations(&shown, &text, &self.syntax);
             if report.annotations.len() < 200 {
                 report.annotations.extend(
                     annotations
@@ -1524,6 +1530,30 @@ disables = "script.eval"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+
+    #[test]
+    fn annotation_syntax_is_configurable_from_user_config() {
+        let dir = temp("annotation-config");
+        write(&dir, "a.py", "eval(x)  # audit-ok: reviewed by security\n");
+        let mut config = crate::config::load();
+        config.rules.annotation_markers = vec!["audit-ok=line".into()];
+        crate::config::save(&config).unwrap();
+        let report = run(&dir);
+        assert_eq!(report.annotations.len(), 1, "{:#?}", report.annotations);
+        assert_eq!(report.annotations[0].marker, "audit-ok");
+        assert_eq!(report.annotations[0].justification, "reviewed by security");
+        // The rule hit is still reported; the custom marker only proposes a claim.
+        assert!(report.findings.iter().any(|hit| hit.rule_id == "script.eval"));
+        // The default marker is no longer active when markers are configured.
+        write(&dir, "b.py", "eval(x)  # dani-ignore: script.eval legacy\n");
+        let report = run(&dir);
+        assert!(report
+            .annotations
+            .iter()
+            .all(|annotation| annotation.file != "b.py"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn inline_annotations_are_claims_never_suppressors() {

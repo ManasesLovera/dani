@@ -131,15 +131,20 @@ mod lenient {
 
 /// The `[rules]` table. `policy_severity` is the severity of preference rules
 /// (TLS 1.3, key sizes, post-quantum): `info` by default, or `off`.
+/// `annotation_markers` configures inline source annotation syntax (T22):
+/// entries like `"audit-ok=rule"` (needs a rule id) or `"cyber-safe=line"`
+/// (any rule on the line); an empty list keeps the defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleSettings {
     pub policy_severity: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub annotation_markers: Vec<String>,
 }
 
 impl RuleSettings {
     pub fn is_empty(&self) -> bool {
-        self.policy_severity.is_none()
+        self.policy_severity.is_none() && self.annotation_markers.is_empty()
     }
 }
 

@@ -258,8 +258,8 @@ pub fn counts(data: &ReportData) -> Counts {
     let mut counts = Counts {
         findings: data.findings.len(),
         coverage: data.coverage.len(),
-        not_covered: not_covered(data).len(),
-        suppressed_coverage: suppressed_coverage(data).len(),
+        not_covered: not_covered(data, now).len(),
+        suppressed_coverage: suppressed_coverage(data, now).len(),
         ..Counts::default()
     };
     for finding in &data.findings {
@@ -535,25 +535,121 @@ fn normalize_status(status: &str) -> String {
     status.trim().to_ascii_lowercase().replace(['_', ' '], "-")
 }
 
-/// Coverage cells explicitly marked as suppressed/accepted risk. They are
-/// kept apart from untested gaps in the not-covered section.
-fn is_suppressed_coverage(entry: &CoverageEntry) -> bool {
+/// Coverage statuses an agent may use to claim a cell is an accepted risk.
+/// Such a claim only counts when backed by an active, operator-accepted
+/// suppression (see `coverage_backed_by_accepted`).
+fn claims_suppressed(entry: &CoverageEntry) -> bool {
     matches!(
         normalize_status(&entry.status).as_str(),
         "suppressed" | "accepted-risk" | "risk-accepted"
     )
 }
 
-fn suppressed_coverage(data: &ReportData) -> Vec<&CoverageEntry> {
-    data.coverage.iter().filter(|entry| is_suppressed_coverage(entry)).collect()
+fn note_suppression_ids(note: &str) -> Vec<String> {
+    note.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+        .filter(|token| {
+            token.len() > 2
+                && token[..2].eq_ignore_ascii_case("S-")
+                && token[2..].bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map(str::to_string)
+        .collect()
 }
 
-/// Coverage ledger cells that are neither `tested` nor suppressed
-/// (accepted risk), in ledger order.
-fn not_covered(data: &ReportData) -> Vec<&CoverageEntry> {
+fn normalize_cover_text(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase().replace('\\', "/")
+}
+
+/// True when `entry` is backed by an active, unexpired operator-accepted
+/// suppression: the note names its id (`S-001`) or its scope matches the
+/// coverage cell (a finding with the same normalized key, or a rule scope
+/// matching the target and path/class/parameter).
+fn coverage_backed_by_accepted(data: &ReportData, entry: &CoverageEntry, now: u64) -> bool {
+    let active: Vec<&Suppression> = data
+        .suppressions
+        .iter()
+        .filter(|suppression| suppression.effective_status(now) == EffectiveStatus::Accepted)
+        .collect();
+    if active.is_empty() {
+        return false;
+    }
+    let ids = note_suppression_ids(&entry.note);
+    let cell = crate::engagement::CoverageKey::new(
+        &entry.target,
+        Some(&entry.endpoint),
+        Some(&entry.parameter),
+        &entry.vuln_class,
+    );
+    for suppression in active {
+        if ids.iter().any(|id| id.eq_ignore_ascii_case(&suppression.id)) {
+            return true;
+        }
+        match &suppression.scope {
+            crate::suppression::Scope::Finding { id } => {
+                let Some(finding) =
+                    data.findings.iter().find(|finding| finding.id.eq_ignore_ascii_case(id))
+                else {
+                    continue;
+                };
+                let key = crate::engagement::CoverageKey::new(
+                    &finding.target,
+                    Some(&finding.endpoint),
+                    Some(&finding.parameter),
+                    &finding.vuln_class,
+                );
+                if key == cell {
+                    return true;
+                }
+            }
+            crate::suppression::Scope::Rule { rule, path, target, .. } => {
+                if !target.trim().is_empty()
+                    && normalize_cover_text(target) != normalize_cover_text(&entry.target)
+                {
+                    continue;
+                }
+                let rule_class =
+                    crate::engagement::CoverageKey::new("x", None, None, rule).vuln_class;
+                let rule_matches = rule.eq_ignore_ascii_case(entry.parameter.trim())
+                    || rule_class == cell.vuln_class;
+                if !rule_matches {
+                    continue;
+                }
+                if !path.trim().is_empty() {
+                    let path = normalize_cover_text(path);
+                    let endpoint = normalize_cover_text(&entry.endpoint);
+                    if endpoint != path
+                        && !endpoint.starts_with(&format!("{path}:"))
+                        && !endpoint.starts_with(&format!("{path}::"))
+                    {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Coverage cells an agent marked suppressed that are backed by an active,
+/// unexpired operator-accepted suppression. Unbacked claims stay untested
+/// gaps with their raw status.
+fn suppressed_coverage(data: &ReportData, now: u64) -> Vec<&CoverageEntry> {
     data.coverage
         .iter()
-        .filter(|entry| entry.status != "tested" && !is_suppressed_coverage(entry))
+        .filter(|entry| claims_suppressed(entry) && coverage_backed_by_accepted(data, entry, now))
+        .collect()
+}
+
+/// Coverage ledger cells that are neither `tested` nor backed suppressed
+/// (accepted risk), in ledger order.
+fn not_covered(data: &ReportData, now: u64) -> Vec<&CoverageEntry> {
+    data.coverage
+        .iter()
+        .filter(|entry| {
+            entry.status != "tested"
+                && !(claims_suppressed(entry) && coverage_backed_by_accepted(data, entry, now))
+        })
         .collect()
 }
 
@@ -1117,8 +1213,8 @@ pub fn markdown(data: &ReportData) -> String {
 
     // Not covered
     out.push_str("## Not covered\n\n");
-    let gaps = not_covered(data);
-    let suppressed_cells = suppressed_coverage(data);
+    let gaps = not_covered(data, now);
+    let suppressed_cells = suppressed_coverage(data, now);
     let suppressed_findings: Vec<(&Finding, &Suppression)> = data
         .findings
         .iter()
@@ -1597,7 +1693,7 @@ pub fn sarif(data: &ReportData) -> Value {
         .collect();
 
     let counts = counts(data);
-    let gaps: Vec<Value> = not_covered(data)
+    let gaps: Vec<Value> = not_covered(data, now)
         .iter()
         .map(|entry| {
             json!({
@@ -2281,7 +2377,10 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        registry.accept(&expired.id, "operator", None).unwrap();
+        assert_eq!(
+            expired.effective_status(crate::engagement::unix_now()),
+            crate::suppression::EffectiveStatus::Expired
+        );
         let (rejected, _) = registry
             .propose(crate::suppression::SuppressionRequest {
                 finding: Some("F-003".into()),
@@ -2396,6 +2495,56 @@ mod tests {
         assert_eq!(validated["properties"]["suppressions"][0]["id"], "S-001");
         assert_eq!(validated["suppressions"][0]["status"], "accepted");
         assert!(format!("{document:#}").contains("risk accepted by owner"));
+    }
+
+
+    #[test]
+    fn coverage_marked_suppressed_without_an_accepted_risk_stays_not_tested() {
+        let project_dir = fixture_dir("unbacked-suppressed");
+        let store = Store::open(&project_dir).unwrap();
+        let mark = |endpoint: &str, class: &str, status: &str, note: &str| {
+            store
+                .mark_coverage(CoverageMark {
+                    target: "https://app.acme.test".into(),
+                    endpoint: Some(endpoint.into()),
+                    parameter: None,
+                    vuln_class: class.into(),
+                    status: Some(status.into()),
+                    note: Some(note.into()),
+                })
+                .unwrap();
+        };
+        // An agent-only claim, with no matching active accepted suppression.
+        mark("/admin", "idor", "suppressed", "agent says accepted risk S-999");
+        let data = ReportData::load(store.dir(), None).unwrap();
+        assert_eq!(counts(&data).suppressed_coverage, 0);
+        assert_eq!(counts(&data).not_covered, 1);
+        let text = markdown(&data);
+        let not_covered = text
+            .split("## Not covered")
+            .nth(1)
+            .unwrap()
+            .split("## Limitations")
+            .next()
+            .unwrap();
+        let untested = not_covered.split("### Not tested").nth(1).unwrap();
+        assert!(
+            untested.contains("| https://app.acme.test | /admin | - | idor | suppressed | agent says accepted risk S-999 |"),
+            "{not_covered}"
+        );
+        let suppressed = not_covered
+            .split("### Suppressed (accepted risk)")
+            .nth(1)
+            .unwrap()
+            .split("### Not tested")
+            .next()
+            .unwrap();
+        assert!(suppressed.contains("None."), "{suppressed}");
+        let document = sarif(&data);
+        let properties = &document["runs"][0]["properties"];
+        assert_eq!(properties["coverage"]["notCovered"], 1);
+        assert_eq!(properties["notCovered"].as_array().unwrap().len(), 1);
+        assert_eq!(properties["notCovered"][0]["endpoint"], "/admin");
     }
 
     #[test]

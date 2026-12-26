@@ -4204,10 +4204,11 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(&state, project.join("state-link")).unwrap();
+        let engagement_id = crate::scope::project_engagement_id(&project);
         let relative_trusted = format!(
-            "state-link/engagements/{}/engagement.toml",
-            crate::scope::project_engagement_id(&project)
+            "state-link/engagements/{engagement_id}/engagement.toml"
         );
+        let registry = format!(".dani/cyber/{engagement_id}/suppressions.jsonl");
 
         for (profile, path) in [
             ("cyber", ".dani/cyber/engagement.toml".to_string()),
@@ -4216,6 +4217,9 @@ mod tests {
             ("cyber", trusted.display().to_string()),
             ("cyber", relative_trusted.clone()),
             ("cyber", ".dani/cyber/otherid/engagement.toml".to_string()),
+            ("cyber", ".dani/cyber/suppressions.jsonl".to_string()),
+            ("cyber", registry.clone()),
+            ("cyber-source", registry.clone()),
             ("coder", "alias.toml".to_string()),
             ("coder", trusted.display().to_string()),
         ] {
@@ -4241,6 +4245,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&trusted).unwrap(), trusted_before);
         assert_eq!(std::fs::read_to_string(&template).unwrap(), "mode = \"source\"\n");
         assert!(!project.join(".dani").join("cyber").join("otherid").exists());
+        assert!(!project.join(&registry).exists());
 
         // Working state under .dani/cyber is data, not control: writes run.
         let mut chat = cyber_chat(&project, None, "cyber");

@@ -89,6 +89,55 @@ impl AnnotationSyntax {
             ..Self::default()
         }
     }
+
+    /// Builds syntax from user config entries such as `"audit-ok=rule"` or
+    /// `"cyber-safe=line"`. An empty list keeps the default markers; invalid
+    /// entries are skipped with a notice.
+    pub fn from_config(entries: &[String]) -> (Self, Vec<String>) {
+        if entries.is_empty() {
+            return (Self::default(), Vec::new());
+        }
+        let mut syntax = Self { markers: Vec::new(), ..Self::default() };
+        let mut notices = Vec::new();
+        for raw in entries {
+            let entry = raw.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (name, kind) = match entry.split_once('=') {
+                Some((name, kind)) => (name.trim(), Some(kind.trim())),
+                None => (entry, None),
+            };
+            let requires_rule = match kind {
+                None | Some("rule") => true,
+                Some("line") | Some("any") => false,
+                Some(other) => {
+                    notices.push(format!(
+                        "Ignoring annotation marker {entry:?}: use name=rule or name=line, not {other:?}."
+                    ));
+                    continue;
+                }
+            };
+            let valid = !name.is_empty()
+                && name.chars().count() <= 40
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+            if !valid {
+                notices.push(format!("Ignoring invalid annotation marker {name:?}."));
+                continue;
+            }
+            if syntax.markers.iter().any(|marker| marker.name.eq_ignore_ascii_case(name)) {
+                notices.push(format!("Ignoring duplicate annotation marker {name:?}."));
+                continue;
+            }
+            syntax.markers.push(Marker { name: name.to_string(), requires_rule });
+        }
+        if syntax.markers.is_empty() {
+            syntax = Self::default();
+        }
+        (syntax, notices)
+    }
 }
 
 /// One parsed inline annotation. `line` is the finding line it applies to;
@@ -173,7 +222,17 @@ fn open_comment<'a>(line: &'a str, syntax: &AnnotationSyntax) -> Option<Comment<
             }
             continue;
         }
-        if matches!(ch, '"' | '\'' | '`') {
+        if ch == '\'' {
+            // Rust lifetimes such as `&'static str` are an odd apostrophe,
+            // not an opening string quote. Only treat `'` as a quote when a
+            // closing apostrophe follows on the same line (char/string
+            // literal), so trailing comment markers after lifetimes are seen.
+            if line[at + 1..].contains('\'') {
+                in_quote = Some('\'');
+            }
+            continue;
+        }
+        if matches!(ch, '"' | '`') {
             in_quote = Some(ch);
             continue;
         }
@@ -642,7 +701,7 @@ impl Registry {
     /// until the operator accepts it. Returns `(record, created)`; an active
     /// proposal or accepted risk with the same scope is returned unchanged.
     pub fn propose(&self, request: SuppressionRequest) -> Result<(Suppression, bool), String> {
-        self.insert(request, SuppressionStatus::Proposed, None)
+        self.insert(request, SuppressionStatus::Proposed, None, false)
     }
 
     /// Operator-confirmed acceptance of a proposed id.
@@ -670,6 +729,13 @@ impl Registry {
         }
         if current == EffectiveStatus::Accepted && expires.is_none() {
             return Ok(entries[index].clone());
+        }
+        if let Some(expiry) = expires.as_deref() {
+            require_future_expiry(expiry, now)?;
+        } else if current == EffectiveStatus::Expired {
+            return Err(format!(
+                "{wanted} is expired; pass a new future expires_at to accept it again"
+            ));
         }
         let stamp = now_text();
         let entry = &mut entries[index];
@@ -753,13 +819,9 @@ impl Registry {
         by: &str,
     ) -> Result<(Suppression, bool), String> {
         let by = clean_author(by);
-        let (record, created) = self.insert(request, SuppressionStatus::Accepted, Some(&by))?;
-        if !created && record.status == SuppressionStatus::Proposed {
-            return self
-                .accept(&record.id, &by, record.expires_at.as_deref())
-                .map(|accepted| (accepted, false));
-        }
-        Ok((record, created))
+        // If a pending proposal for the same scope exists, the operator's add
+        // replaces its wording/author/expiry before accepting it.
+        self.insert(request, SuppressionStatus::Accepted, Some(&by), true)
     }
 
     fn insert(
@@ -767,6 +829,7 @@ impl Registry {
         request: SuppressionRequest,
         status: SuppressionStatus,
         decided_by: Option<&str>,
+        refresh_proposal: bool,
     ) -> Result<(Suppression, bool), String> {
         let reason = clean_text(&crate::secrets::redact(&request.reason), MAX_REASON_CHARS);
         if reason.is_empty() {
@@ -780,13 +843,36 @@ impl Registry {
         let scope = self.validate_scope(&request)?;
         let mut entries = self.read_locked()?;
         let now = unix_now();
-        if let Some(existing) = entries.iter().find(|entry| {
+        if status == SuppressionStatus::Accepted
+            && let Some(expiry) = expires_at.as_deref()
+        {
+            require_future_expiry(expiry, now)?;
+        }
+        if let Some(index) = entries.iter().position(|entry| {
             entry.scope.key() == scope.key()
                 && matches!(
                     entry.effective_status(now),
                     EffectiveStatus::Proposed | EffectiveStatus::Accepted
                 )
         }) {
+            let existing = &entries[index];
+            if refresh_proposal
+                && status == SuppressionStatus::Accepted
+                && existing.status == SuppressionStatus::Proposed
+            {
+                let stamp = now_text();
+                let entry = &mut entries[index];
+                entry.status = SuppressionStatus::Accepted;
+                entry.author = author;
+                entry.reason = reason;
+                entry.expires_at = expires_at;
+                entry.decided_by = decided_by.map(str::to_string);
+                entry.decided_at = Some(stamp.clone());
+                entry.updated_at = stamp;
+                let saved = entry.clone();
+                self.write_locked(&entries)?;
+                return Ok((saved, false));
+            }
             return Ok((existing.clone(), false));
         }
         let next = next_suppression_number(&entries);
@@ -937,6 +1023,14 @@ fn validate_expiry(raw: Option<&str>) -> Result<Option<String>, String> {
         ));
     }
     Ok(Some(raw.to_string()))
+}
+
+fn require_future_expiry(expiry: &str, now: u64) -> Result<(), String> {
+    match timestamp_unix(expiry) {
+        Some(at) if at > now => Ok(()),
+        Some(_) => Err(format!("expires_at {expiry:?} must be in the future")),
+        None => Err(format!("invalid expiry {expiry:?}")),
+    }
 }
 
 fn next_suppression_number(entries: &[Suppression]) -> u32 {
@@ -1183,6 +1277,31 @@ let t = html();
         assert!(parse_annotations("a.rs", source, &AnnotationSyntax::default()).is_empty());
     }
 
+
+    #[test]
+    fn annotation_syntax_is_configurable_from_config_entries() {
+        let (syntax, notices) = AnnotationSyntax::from_config(&[
+            "audit-ok=line".into(),
+            "dani-ignore=rule".into(),
+            "bad=kind".into(),
+            "no spaces allowed".into(),
+        ]);
+        assert_eq!(syntax.markers.len(), 2, "{syntax:?}");
+        assert!(!syntax.markers[0].requires_rule);
+        assert!(syntax.markers[1].requires_rule);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        let found = parse_annotations(
+            "a.rs",
+            "let x = 1; // audit-ok: reviewed by security\n",
+            &syntax,
+        );
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].justification, "reviewed by security");
+        let ignored = parse_annotations("a.rs", "let x = 1; // dani-ignore: r why\n", &syntax);
+        assert_eq!(ignored.len(), 1);
+        assert_eq!(ignored[0].rule.as_deref(), Some("r"));
+    }
+
     #[test]
     fn registry_round_trips_dedupes_and_is_lock_safe() {
         let project = project("roundtrip");
@@ -1293,13 +1412,18 @@ let t = html();
                 ..request("temporary false positive")
             })
             .unwrap();
-        let accepted = registry.accept(&entry.id, "operator", None).unwrap();
-        assert_eq!(accepted.status, SuppressionStatus::Accepted);
         let now = unix_now();
-        assert_eq!(accepted.effective_status(now), EffectiveStatus::Expired);
+        assert_eq!(entry.effective_status(now), EffectiveStatus::Expired);
         let states = finding_states(&registry.list().unwrap(), &finding, now);
         assert_eq!(states[0].status, EffectiveStatus::Expired);
         assert!(states[0].label().contains("finding surfaces again"));
+
+        // Re-accepting an expired entry needs a new future expiry; otherwise
+        // it would report success while staying expired.
+        assert!(registry.accept(&entry.id, "operator", None).is_err());
+        assert!(registry
+            .accept(&entry.id, "operator", Some("2000-01-01T00:00:00+00:00"))
+            .is_err());
 
         // An expired entry does not dedupe a fresh proposal.
         let (fresh, created) = registry.propose(request("now with longer expiry")).unwrap();
@@ -1314,7 +1438,9 @@ let t = html();
         assert_eq!(state.status, EffectiveStatus::Rejected);
 
         // Rejecting an already accepted risk suggests revoking instead.
-        let (third, _) = registry.propose(request("another")).unwrap();
+        let (third, created) = registry.propose(request("another")).unwrap();
+        assert!(created);
+        assert_eq!(third.id, "S-003");
         registry.accept(&third.id, "operator", None).unwrap();
         assert!(registry.reject(&third.id, "operator").is_err());
 
@@ -1330,6 +1456,13 @@ let t = html();
             EffectiveStatus::Revoked
         );
 
+        // An expired entry can be re-accepted with a new future expiry.
+        let accepted = registry
+            .accept(&entry.id, "operator", Some("2999-01-01T00:00:00+00:00"))
+            .unwrap();
+        assert_eq!(accepted.status, SuppressionStatus::Accepted);
+        assert_eq!(accepted.effective_status(now), EffectiveStatus::Accepted);
+
         // Invalid expiry and unknown ids are rejected.
         assert!(registry
             .propose(SuppressionRequest {
@@ -1339,6 +1472,100 @@ let t = html();
             .is_err());
         assert!(registry.accept("S-999", "operator", None).is_err());
         assert!(registry.revoke("nope", "operator").is_err());
+    }
+
+    #[test]
+    fn operator_add_over_an_active_proposal_uses_the_operators_reason_and_expiry() {
+        let project = project("add-over-proposal");
+        save_finding(&project);
+        let registry = Registry::open(&project).unwrap();
+        let (proposal, _) = registry
+            .propose(SuppressionRequest {
+                reason: "agent wording".into(),
+                expires_at: Some("2999-01-01T00:00:00+00:00".into()),
+                author: "cyber".into(),
+                ..request("ignored")
+            })
+            .unwrap();
+        assert_eq!(proposal.status, SuppressionStatus::Proposed);
+        let (accepted, created) = registry
+            .add_accepted(
+                SuppressionRequest {
+                    reason: "operator wording".into(),
+                    author: "operator".into(),
+                    expires_at: Some("2998-01-01T00:00:00+00:00".into()),
+                    ..request("ignored")
+                },
+                "operator",
+            )
+            .unwrap();
+        assert!(!created);
+        assert_eq!(accepted.id, proposal.id);
+        assert_eq!(accepted.status, SuppressionStatus::Accepted);
+        assert_eq!(accepted.reason, "operator wording");
+        assert_eq!(accepted.author, "operator");
+        assert_eq!(accepted.expires_at.as_deref(), Some("2998-01-01T00:00:00+00:00"));
+        assert_eq!(accepted.decided_by.as_deref(), Some("operator"));
+        let now = unix_now();
+        assert_eq!(accepted.effective_status(now), EffectiveStatus::Accepted);
+        // Operator add without an expiry clears the proposal's expiry.
+        let (second, _) = registry
+            .propose(SuppressionRequest {
+                rule: Some("crypto.weak-hash".into()),
+                path: Some("src/a.rs".into()),
+                reason: "agent".into(),
+                expires_at: Some("2999-01-01T00:00:00+00:00".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (cleared, _) = registry
+            .add_accepted(
+                SuppressionRequest {
+                    rule: Some("crypto.weak-hash".into()),
+                    path: Some("src/a.rs".into()),
+                    reason: "operator permanent".into(),
+                    ..Default::default()
+                },
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(cleared.id, second.id);
+        assert_eq!(cleared.status, SuppressionStatus::Accepted);
+        assert_eq!(cleared.expires_at, None);
+        assert_eq!(cleared.reason, "operator permanent");
+        // A new accepted add with a past expiry is refused.
+        assert!(registry
+            .add_accepted(
+                SuppressionRequest {
+                    rule: Some("crypto.weak-hash".into()),
+                    path: Some("src/b.rs".into()),
+                    reason: "past".into(),
+                    expires_at: Some("2000-01-01T00:00:00+00:00".into()),
+                    ..Default::default()
+                },
+                "operator",
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn rust_lifetimes_do_not_hide_trailing_annotations() {
+        let found = parse_annotations(
+            "src/lib.rs",
+            "let s: &'static str = \"x\"; // dani-ignore: crypto.weak-hash legacy constant\n",
+            &AnnotationSyntax::default(),
+        );
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].rule.as_deref(), Some("crypto.weak-hash"));
+        assert_eq!(found[0].line, 1);
+        // Char and quoted string literals still hide comment-looking text.
+        let hidden = parse_annotations(
+            "src/lib.rs",
+            "let a = \"'// dani-ignore: fake.rule not a comment'\";\nlet c = 'x'; // dani-ignore: crypto.weak-hash real\n",
+            &AnnotationSyntax::default(),
+        );
+        assert_eq!(hidden.len(), 1, "{hidden:#?}");
+        assert_eq!(hidden[0].line, 2);
     }
 
     #[test]
