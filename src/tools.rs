@@ -941,6 +941,7 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
             &crate::toolchain::DetectEnv::resolve(),
             scenario.as_deref(),
             tools,
+            false,
         ),
         _ => format!("{} is not available here.", call.name()),
     }

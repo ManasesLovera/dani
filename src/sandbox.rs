@@ -41,6 +41,8 @@ const DEFAULT_PIDS: u32 = 256;
 const DEFAULT_MEMORY_MB: u64 = 2048;
 const DEFAULT_CPUS: &str = "2.0";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound for the read-only `image exists` / `image inspect` check.
+const IMAGE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTAINERFILE_BUILD_HINT: &str = "assets/cyber/Containerfile";
 
 /// A container program found on `PATH`.
@@ -562,14 +564,23 @@ impl Sandbox {
             }
         }
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let status = command.status().map_err(|err| {
+        let cancel = AtomicBool::new(false);
+        let output = process::output(&mut command, IMAGE_CHECK_TIMEOUT, &cancel).map_err(|err| {
             format!(
                 "failed to check for image {} with {}: {err}",
                 self.image,
                 self.runtime.name()
             )
         })?;
-        Ok(status.success())
+        if output.code == Some(124) {
+            return Err(format!(
+                "timed out after {}s checking for image {} with {}",
+                IMAGE_CHECK_TIMEOUT.as_secs(),
+                self.image,
+                self.runtime.name()
+            ));
+        }
+        Ok(output.code == Some(0))
     }
 
     /// Build steps the user can run when the image is missing.

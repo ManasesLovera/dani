@@ -398,24 +398,40 @@ pub fn check(
     env: &DetectEnv,
     filter: &Filter,
 ) -> Result<(Report, String), String> {
-    let catalog = load_catalog()?;
-    filter.validate(&catalog)?;
-    let report = detect(env, &catalog);
-    let mut text = format_report(&catalog, &report, filter);
-    if let Err(err) = record_state(cwd, &report) {
-        text.push_str(&format!(
+    let (report, mut text) = inspect(env, filter)?;
+    match record_state(cwd, &report) {
+        Ok(path) => text.push_str(&format!(
+            "\nAvailability recorded in the engagement state ({}).",
+            relative_state_path(cwd, &path)
+        )),
+        Err(err) => text.push_str(&format!(
             "\nWarning: could not record tool availability in the engagement state: {err}"
-        ));
+        )),
     }
     Ok((report, text))
 }
 
+/// Detects tools and formats the report without writing engagement state.
+pub fn inspect(
+    env: &DetectEnv,
+    filter: &Filter,
+) -> Result<(Report, String), String> {
+    let catalog = load_catalog()?;
+    filter.validate(&catalog)?;
+    let report = detect(env, &catalog);
+    let text = format_report(&catalog, &report, filter);
+    Ok((report, text))
+}
+
 /// Executes `check_tools` from a tool call, turning errors into tool text.
+/// `record` is true only for cyber profiles: other agents get a read-only
+/// report and never create the engagement state file.
 pub fn execute_check_tools(
     cwd: &Path,
     env: &DetectEnv,
     scenario: Option<&str>,
     tools: &[String],
+    record: bool,
 ) -> String {
     let filter = Filter {
         scenario: scenario
@@ -429,10 +445,20 @@ pub fn execute_check_tools(
             .map(str::to_string)
             .collect(),
     };
-    match check(cwd, env, &filter) {
+    let result = if record {
+        check(cwd, env, &filter)
+    } else {
+        inspect(env, &filter)
+    };
+    match result {
         Ok((_, text)) => text,
         Err(err) => format!("Error: {err}"),
     }
+}
+
+fn relative_state_path(cwd: &Path, path: &Path) -> String {
+    let root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    path.strip_prefix(&root).unwrap_or(path).display().to_string()
 }
 
 /// Startup check for a new cyber chat/task: detects host and sandbox tools,
@@ -640,17 +666,6 @@ pub fn probe_sandbox(env: &DetectEnv, catalog: &Catalog) -> SandboxProbe {
     let runtime_name = runtime.name().to_string();
     let image = env.image.clone();
     let sandbox = sandbox::Sandbox::new(runtime.clone(), image.clone());
-    match sandbox.image_available() {
-        Ok(true) => {}
-        Ok(false) => return SandboxProbe::ImageMissing { runtime: runtime_name, image },
-        Err(error) => {
-            return SandboxProbe::Failed {
-                runtime: runtime_name,
-                image,
-                error,
-            };
-        }
-    }
     let binaries = catalog_binaries(catalog);
     let command = probe_command(&binaries);
     let cancel = AtomicBool::new(false);
@@ -691,6 +706,9 @@ pub fn probe_sandbox(env: &DetectEnv, catalog: &Catalog) -> SandboxProbe {
                 image,
                 found,
             }
+        }
+        Err(error) if error == sandbox.missing_image_guidance() => {
+            SandboxProbe::ImageMissing { runtime: runtime_name, image }
         }
         Err(error) => SandboxProbe::Failed {
             runtime: runtime_name,
@@ -736,8 +754,9 @@ fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
     fs::create_dir_all(parent)
         .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
     let temp = parent.join(format!(
-        ".{}-{}.tmp",
+        ".{}-{}-{}.tmp",
         STATE_FILE,
+        std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     fs::write(&temp, text).map_err(|err| format!("cannot write {}: {err}", temp.display()))?;
@@ -843,9 +862,6 @@ pub fn format_report(catalog: &Catalog, report: &Report, filter: &Filter) -> Str
         }
     }
     lines.push(INSTALL_POLICY.to_string());
-    lines.push(
-        "Availability is recorded in the engagement state (toolchain.json).".to_string(),
-    );
     lines.join("\n")
 }
 
@@ -1192,12 +1208,10 @@ mod tests {
         assert!(!found.contains_key("nmap"));
 
         let recorded = calls(&log);
-        // `Sandbox::run` re-checks the image before running, so the runtime
-        // sees two read-only image checks and one run.
-        assert_eq!(recorded.len(), 3, "{recorded:?}");
+        // `Sandbox::run` performs the single read-only image check itself.
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
         assert_eq!(recorded[0], ["image", "exists", "fake-cyber:test"]);
-        assert_eq!(recorded[1], ["image", "exists", "fake-cyber:test"]);
-        let run = &recorded[2];
+        let run = &recorded[1];
         assert_eq!(&run[0..2], ["run", "--rm"]);
         assert!(run.contains(&"--network=none".to_string()), "{run:?}");
         assert!(run.contains(&"--read-only".to_string()), "{run:?}");
@@ -1297,8 +1311,23 @@ mod tests {
         assert!(text.contains("sudo pacman -S semgrep"), "{text}");
         assert!(text.contains("Intrusive: yes"), "{text}");
         assert!(text.contains(INSTALL_POLICY), "{text}");
+        assert!(
+            text.contains("Availability recorded in the engagement state (.dani/cyber/"),
+            "{text}"
+        );
         assert!(text.contains("Available on host: curl, nmap"), "{text}");
         assert!(!text.contains("Missing: semgrep, trivy"), "nmap is on host: {text}");
+
+        // A read-only inspection never creates or mentions the state file.
+        let fresh = root.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        let readonly = execute_check_tools(&fresh, &env, None, &[], false);
+        assert!(readonly.contains("Cyber tool inventory"), "{readonly}");
+        assert!(!readonly.contains("Availability recorded"), "{readonly}");
+        assert!(
+            !fresh.join(".dani").exists(),
+            "a read-only check must not create engagement state"
+        );
 
         // Filtering by scenario only reports that scenario's tools.
         let filter = Filter {

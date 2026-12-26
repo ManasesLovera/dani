@@ -177,6 +177,9 @@ pub struct Conversation {
     /// Pinned startup tool-check summary for a cyber chat, computed once on
     /// the first turn and stable across requests for prompt caching.
     cyber_tools: Option<String>,
+    /// Background startup tool check; `send_request` waits for it so the
+    /// prompt gets a stable summary without blocking the event loop.
+    startup_rx: Option<Receiver<String>>,
     /// Tests point sandbox detection at a fake PATH; None uses the real one.
     #[cfg(test)]
     pub sandbox_path: Option<std::ffi::OsString>,
@@ -236,6 +239,7 @@ impl Conversation {
             cyber_guard: None,
             cyber_rules: None,
             cyber_tools: None,
+            startup_rx: None,
             #[cfg(test)]
             sandbox_path: None,
             pending_model: None,
@@ -254,6 +258,7 @@ impl Conversation {
         self.streaming = false;
         self.compacting = None;
         self.tool_rx = None;
+        self.startup_rx = None;
         self.running_tool = None;
         self.pending_tool = None;
         self.question = None;
@@ -281,6 +286,7 @@ impl Conversation {
         self.cyber_guard = None;
         self.cyber_rules = None;
         self.cyber_tools = None;
+        self.startup_rx = None;
         self.claude_session = None;
         self.opencode_session = new_opencode_session();
         self.messages.clear();
@@ -369,16 +375,53 @@ impl Conversation {
         self.turn_started = Some(Instant::now());
         self.turn_tokens = 0;
         // Pin the trusted scope and approval rules when a cyber chat starts
-        // its first turn, and run the read-only tool inventory once.
+        // its first turn, and run the read-only tool inventory once in the
+        // background: the request waits for its summary so the prompt stays
+        // stable, but the event loop is never blocked on a container probe.
         if self.is_cyber_profile() {
             let _ = self.cyber_guard();
             let _ = self.cyber_rules();
             if self.cyber_tools.is_none() {
-                let env = self.toolchain_env();
-                self.cyber_tools =
-                    Some(crate::toolchain::startup_summary(&self.cwd, &env));
+                self.start_startup_check();
+                return;
             }
         }
+        self.send_request();
+    }
+
+    /// Kicks the first-turn tool inventory into a background thread. Its
+    /// result is picked up by `poll_llm`, which then sends the queued request.
+    fn start_startup_check(&mut self) {
+        if self.startup_rx.is_some() {
+            return;
+        }
+        let env = self.toolchain_env();
+        let cwd = self.cwd.clone();
+        let (tx, rx) = channel();
+        self.startup_rx = Some(rx);
+        thread::spawn(move || {
+            let summary = crate::toolchain::startup_summary(&cwd, &env);
+            let _ = tx.send(summary);
+            llm::wake();
+        });
+    }
+
+    /// Picks up a finished startup tool check and sends the request that was
+    /// waiting for its summary.
+    fn poll_startup(&mut self) {
+        let Some(rx) = &self.startup_rx else {
+            return;
+        };
+        let summary = match rx.try_recv() {
+            Ok(summary) => summary,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                "Cyber tool check unavailable: the startup check stopped unexpectedly."
+                    .to_string()
+            }
+        };
+        self.startup_rx = None;
+        self.cyber_tools = Some(summary);
         self.send_request();
     }
 
@@ -522,12 +565,14 @@ impl Conversation {
         self.claude_inflight = false;
     }
 
-    /// True while a response is streaming or a tool or `!` command is running.
+    /// True while a response is streaming or a tool, startup check or `!`
+    /// command is running.
     pub fn busy(&self) -> bool {
         self.streaming
             || self.running_tool.is_some()
             || self.shell.is_some()
             || self.compacting.is_some()
+            || self.startup_rx.is_some()
     }
 
     /// Whether there is anything a summary could stand for. The opening
@@ -1023,12 +1068,14 @@ impl Conversation {
             let cwd = self.cwd.clone();
             let scenario = scenario.clone();
             let wanted = tools.clone();
+            let record = self.is_cyber_profile();
             self.run_job(call, move |_cancel| {
                 crate::toolchain::execute_check_tools(
                     &cwd,
                     &env,
                     scenario.as_deref(),
                     &wanted,
+                    record,
                 )
             });
             return;
@@ -1324,6 +1371,7 @@ impl Conversation {
     }
 
     pub fn poll_llm(&mut self) {
+        self.poll_startup();
         let Some(rx) = self.stream_rx.take() else {
             return;
         };
@@ -2043,7 +2091,7 @@ mod tests {
     fn settle_chat(chat: &mut Conversation) {
         for _ in 0..2000 {
             chat.poll_llm();
-            if !chat.streaming {
+            if !chat.streaming && chat.startup_rx.is_none() {
                 return;
             }
             thread::sleep(std::time::Duration::from_millis(1));
@@ -3296,12 +3344,90 @@ mod tests {
         assert!(result.text.contains(crate::toolchain::INSTALL_POLICY), "{}", result.text);
         assert!(result.untrusted_nonce.is_none(), "check_tools is dani-generated");
 
-        // Non-cyber chats never run the startup check or pin a summary.
-        let mut coder = cyber_chat(&project, Some(bin.as_os_str()), "coder");
+        // Non-cyber chats never run the startup check or pin a summary, and
+        // their check_tools is read-only: it creates no engagement state.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut coder = cyber_chat(&plain, Some(bin.as_os_str()), "coder");
         coder.send_prompt("work".into(), Vec::new(), "t2".into());
         settle_chat(&mut coder);
         assert!(coder.cyber_tools.is_none());
         assert!(!coder.system_prompt().contains("Cyber tool check"));
+        coder.run_tool(ToolCall::CheckTools {
+            scenario: None,
+            tools: Vec::new(),
+        });
+        wait_tool(&mut coder);
+        let result = last_tool_message(&coder);
+        assert!(result.text.contains("Cyber tool inventory"), "{}", result.text);
+        assert!(!result.text.contains("Availability recorded"), "{}", result.text);
+        assert!(
+            !plain.join(".dani").exists(),
+            "non-cyber check_tools must not create engagement state"
+        );
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyber_startup_check_runs_off_the_event_thread() {
+        let root = crate::sandbox::test_support::temp_dir("conv-toolchain-async");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            r#"#!/bin/sh
+if [ "$1" = image ]; then sleep 1; exit 0; fi
+if [ "$1" = run ]; then printf 'DANI_TOOL:curl\n'; exit 0; fi
+exit 0
+"#,
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        let started = Instant::now();
+        chat.send_prompt("audit".into(), Vec::new(), "t0".into());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "startup check blocked the caller for {:?}",
+            started.elapsed()
+        );
+        assert!(chat.busy(), "pending startup check keeps the chat busy");
+        assert!(chat.cyber_tools.is_none());
+
+        // The event loop polls until the background check finishes; only then
+        // is the request sent with the pinned summary.
+        let wait_started = Instant::now();
+        loop {
+            chat.poll_llm();
+            if chat.cyber_tools.is_some() && chat.startup_rx.is_none() && !chat.streaming {
+                break;
+            }
+            assert!(
+                wait_started.elapsed() < std::time::Duration::from_secs(10),
+                "startup check never finished"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let summary = chat.cyber_tools.clone().expect("startup summary");
+        assert!(
+            summary.starts_with("Cyber tool check (sandbox podman image fake-cyber:test)"),
+            "{summary}"
+        );
+        assert!(summary.contains("semgrep"), "{summary}");
+        let stored: crate::toolchain::Report = serde_json::from_str(
+            &std::fs::read_to_string(crate::toolchain::state_path(&project)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.environment, crate::toolchain::Environment::Sandbox);
+        assert!(stored
+            .tools
+            .iter()
+            .any(|tool| tool.name == "curl" && tool.sandbox.as_deref() == Some("curl")));
+        assert!(chat.system_prompt().contains(&summary));
+        assert!(!chat.busy());
         clear_test_config();
         let _ = std::fs::remove_dir_all(&root);
     }
