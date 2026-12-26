@@ -11,15 +11,15 @@ const TOOLS: [&str; 9] = [
     "ask_user",
 ];
 /// Tools granted to cyber profiles: the common set plus persistent engagement
-/// state tools (T5). Runtime gating in `conversation.rs` refuses these six to
+/// state tools (T5). Runtime gating in `conversation.rs` refuses these seven to
 /// every non-cyber chat or agent.
-const CYBER_TOOLS: [&str; 15] = [
+const CYBER_TOOLS: [&str; 16] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
     "ask_user", "finding_save", "finding_list", "coverage_mark", "coverage_list",
-    "engagement_note", "budget_status",
+    "engagement_note", "budget_status", "validate_finding",
 ];
 /// Every tool name a custom agent may list in its `tools:` header.
-const KNOWN_TOOLS: [&str; 15] = CYBER_TOOLS;
+const KNOWN_TOOLS: [&str; 16] = CYBER_TOOLS;
 const READ_ONLY: [&str; 7] =
     ["bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user"];
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];

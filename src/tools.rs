@@ -95,7 +95,11 @@ pub enum ToolCall {
         description: String,
         evidence: Option<String>,
         poc: Option<String>,
+        #[serde(default)]
+        details: Box<crate::finding::FindingDetails>,
     },
+    /// Cyber-only: replay a finding's PoC and negative control (T6).
+    ValidateFinding { id: String },
     FindingList {
         status: Option<String>,
         vuln_class: Option<String>,
@@ -124,13 +128,14 @@ pub enum ToolCall {
 
 /// Tools that read or change persistent engagement state. They are only
 /// granted to cyber profiles.
-pub const ENGAGEMENT_TOOLS: [&str; 6] = [
+pub const ENGAGEMENT_TOOLS: [&str; 7] = [
     "finding_save",
     "finding_list",
     "coverage_mark",
     "coverage_list",
     "engagement_note",
     "budget_status",
+    "validate_finding",
 ];
 
 /// A task as the main agent asks for it.
@@ -171,6 +176,7 @@ impl ToolCall {
             ToolCall::CoverageList { .. } => "coverage_list",
             ToolCall::EngagementNote { .. } => "engagement_note",
             ToolCall::BudgetStatus => "budget_status",
+            ToolCall::ValidateFinding { .. } => "validate_finding",
         }
     }
 
@@ -184,6 +190,7 @@ impl ToolCall {
                 | ToolCall::CoverageList { .. }
                 | ToolCall::EngagementNote { .. }
                 | ToolCall::BudgetStatus
+                | ToolCall::ValidateFinding { .. }
         )
     }
 
@@ -332,6 +339,7 @@ impl ToolCall {
             }
             ToolCall::EngagementNote { note } => format!("engagement_note: {}", brief(note)),
             ToolCall::BudgetStatus => "budget_status".to_string(),
+            ToolCall::ValidateFinding { id } => format!("validate_finding: {id}"),
         }
     }
 }
@@ -346,14 +354,21 @@ pub enum ToolDecision {
 pub fn decision(mode: &str, call: &ToolCall) -> ToolDecision {
     let writes = matches!(
         call,
-        ToolCall::Bash { .. } | ToolCall::WriteFile { .. } | ToolCall::EditFile { .. }
+        ToolCall::Bash { .. }
+            | ToolCall::WriteFile { .. }
+            | ToolCall::EditFile { .. }
+            | ToolCall::ValidateFinding { .. }
     );
 
     match mode {
         "plan" if writes => ToolDecision::Block,
         // "ask" is the same mode under OpenCode Go's and Antigravity's name.
         "manual" | "ask" if writes => ToolDecision::Confirm,
-        "acceptEdits" if matches!(call, ToolCall::Bash { .. }) => ToolDecision::Confirm,
+        "acceptEdits"
+            if matches!(call, ToolCall::Bash { .. } | ToolCall::ValidateFinding { .. }) =>
+        {
+            ToolDecision::Confirm
+        }
         _ => ToolDecision::Allow,
     }
 }
@@ -770,9 +785,16 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
                 .map(str::trim)
                 .filter(|description| !description.is_empty())?
                 .to_string(),
-            evidence: opt_str(args, "evidence"),
+            evidence: match args.get("evidence") {
+                Some(Value::Array(list)) => Some(
+                    list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
+                ),
+                _ => opt_str(args, "evidence"),
+            },
             poc: opt_str(args, "poc"),
+            details: Box::new(finding_details(args)),
         },
+        "validate_finding" => ToolCall::ValidateFinding { id: line(args, "id")? },
         "finding_list" => ToolCall::FindingList {
             status: opt_str(args, "status"),
             vuln_class: opt_str(args, "vuln_class"),
@@ -1046,12 +1068,32 @@ fn all_schemas() -> Value {
                 "endpoint": {"type": "string", "description": "Path or location, such as `/login`."},
                 "parameter": {"type": "string", "description": "Affected parameter, when one applies."},
                 "severity": {"type": "string", "description": "Severity token, such as `low`, `medium`, `high` or `critical`."},
-                "status": {"type": "string", "description": "Lifecycle status, such as `suspected` (default), `confirmed`, `validated` or `false-positive`."},
-                "description": {"type": "string", "description": "What the issue is, how it is triggered and its realistic impact."},
-                "evidence": {"type": "string", "description": "Reference to an evidence file under `evidence/`, relative to the engagement directory."},
-                "poc": {"type": "string", "description": "Reference to a PoC file under `pocs/` or the command that reproduces it."},
+                "status": {"type": "string", "description": "`suspected` (default), `confirmed` or `false-positive`; only validate_finding sets `validated`."},
+                "description": {"type": "string", "description": "What the issue is and how it is triggered."},
+                "evidence": {"type": "string", "description": "Files under `evidence/` with the exact requests, responses or command output, one per line, relative to the engagement directory."},
+                "poc": {"type": "string", "description": "PoC shell script under `pocs/`, such as `pocs/sqli.sh`."},
+                "expected_result": {"type": "string", "description": "Exact text the PoC prints on stdout only when the issue is present."},
+                "control": {"type": "string", "description": "Negative-control shell script under `pocs/`: a baseline or inert request."},
+                "control_description": {"type": "string", "description": "What the control sends and why it must not trigger the issue."},
+                "control_expected": {"type": "string", "description": "Text the control prints on stdout, proving it reached the target."},
+                "cvss_vector": {"type": "string"},
+                "cvss_score": {"type": "number", "description": "0 to 10."},
+                "confidence": {"type": "string", "description": "`low`, `medium` or `high`."},
+                "impact": {"type": "string"},
+                "assumptions": {"type": "string"},
+                "counterevidence": {"type": "string"},
+                "reproduction_steps": {"type": "string"},
+                "fix": {"type": "string"},
+                "references": {"type": "string", "description": "One per line."},
             }),
             &["title", "vuln_class", "target", "description"]),
+        tool("validate_finding",
+            "Replay a finding's PoC and negative control, each in a fresh read-only sandbox \
+             through the engagement scope gate. It needs evidence, `poc`, `expected_result`, \
+             `control`, `control_description` and `control_expected`, and every command in both \
+             scripts needs an approval allow rule. A pass sets the status to `validated`.",
+            json!({"id": {"type": "string", "description": "Finding id, such as `F-001`."}}),
+            &["id"]),
         tool("finding_list",
             "List saved findings from the engagement ledger, newest last, optionally filtered. \
              Use it before saving to avoid duplicates and to recover ids after context loss.",
@@ -1145,6 +1187,7 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
             description,
             evidence,
             poc,
+            details,
         } => {
             let draft = crate::engagement::FindingDraft {
                 title: title.clone(),
@@ -1157,6 +1200,7 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
                 description: description.clone(),
                 evidence: evidence.clone(),
                 poc: poc.clone(),
+                details: (**details).clone(),
             };
             match store.save_finding(id.as_deref(), draft) {
                 Ok((finding, created)) => format!(
@@ -1346,6 +1390,30 @@ pub fn execute_guarded(
             run_search_guarded(query, *num_results, guard)
         }
         _ => execute(call, cwd, cancel),
+    }
+}
+
+fn finding_details(args: &Value) -> crate::finding::FindingDetails {
+    let text = |key| opt_str(args, key);
+    crate::finding::FindingDetails {
+        cvss_vector: text("cvss_vector"),
+        // Models send the score as a number or a string.
+        cvss_score: args
+            .get("cvss_score")
+            .filter(|value| value.is_number())
+            .map(Value::to_string)
+            .or_else(|| text("cvss_score")),
+        confidence: text("confidence"),
+        impact: text("impact"),
+        assumptions: text("assumptions"),
+        counterevidence: text("counterevidence"),
+        reproduction_steps: text("reproduction_steps"),
+        expected_result: text("expected_result"),
+        control_description: text("control_description"),
+        control: text("control"),
+        control_expected: text("control_expected"),
+        fix: text("fix"),
+        references: text("references"),
     }
 }
 
@@ -2923,6 +2991,7 @@ mod tests {
             description: "Union-based injection in the login query.".into(),
             evidence: Some("evidence/F-001/request.txt".into()),
             poc: None,
+            details: Default::default(),
         };
         let out = execute(&save, &project, &cancel);
         assert_eq!(out, "Saved finding F-001: Login SQL injection");
@@ -2938,6 +3007,7 @@ mod tests {
             description: "Confirmed with UNION SELECT.".into(),
             evidence: None,
             poc: Some("pocs/f001.sh".into()),
+            details: Default::default(),
         };
         let out = execute(&update, &project, &cancel);
         assert_eq!(out, "Updated finding F-001: Login SQL injection");
@@ -3020,16 +3090,16 @@ mod tests {
         let mut progress = update.clone();
         if let ToolCall::FindingSave { id, status, .. } = &mut progress {
             *id = Some("F-001".into());
-            *status = Some("In Progress".into());
+            *status = Some("False Positive".into());
         }
         assert_eq!(execute(&progress, &project, &cancel), "Updated finding F-001: Login SQL injection");
         let out = execute(&ToolCall::FindingList {
-            status: Some("in_progress".into()),
+            status: Some("false_positive".into()),
             vuln_class: None,
             target: None,
             limit: None,
         }, &project, &cancel);
-        assert!(out.starts_with("F-001 [in-progress]"), "{out}");
+        assert!(out.starts_with("F-001 [false-positive]"), "{out}");
         let out = execute(&ToolCall::CoverageMark {
             target: "example.com".into(),
             endpoint: Some("/login".into()),

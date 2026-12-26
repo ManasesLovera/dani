@@ -132,6 +132,7 @@ pub fn is_untrusted_tool(call: &ToolCall) -> bool {
     matches!(
         call,
         ToolCall::Bash { .. }
+            | ToolCall::ValidateFinding { .. }
             | ToolCall::ReadFile { .. }
             | ToolCall::FetchWeb { .. }
             | ToolCall::SearchWeb { .. }

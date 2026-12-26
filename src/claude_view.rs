@@ -572,6 +572,7 @@ fn detail(call: &ToolCall) -> String {
             format!("{target} · {vuln_class}")
         }
         ToolCall::EngagementNote { .. } => call.summary(),
+        ToolCall::ValidateFinding { id } => id.clone(),
     }
 }
 
@@ -630,6 +631,9 @@ fn failed(call: &ToolCall, text: &str) -> bool {
             | ToolCall::CoverageList { .. }
             | ToolCall::EngagementNote { .. }
             | ToolCall::BudgetStatus => starts(&["Engagement state error", "Error: "]),
+            ToolCall::ValidateFinding { .. } => {
+                !text.starts_with("Validation V-") || !text.contains(": passed; status ")
+            }
             _ => starts(&["Error: "]),
         }
 }
