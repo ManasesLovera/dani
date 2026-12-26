@@ -418,6 +418,53 @@ fn normalize_token(raw: &str, what: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
+/// The ledger key every coverage writer uses: redacted, normalized and
+/// validated, so a claim and a later mark name the same cell.
+fn coverage_key(
+    target: &str,
+    endpoint: Option<&str>,
+    parameter: Option<&str>,
+    vuln_class: &str,
+) -> Result<CoverageKey, String> {
+    let redact = crate::secrets::redact;
+    let key = CoverageKey::new(
+        &redact(target),
+        endpoint.map(redact).as_deref(),
+        parameter.map(redact).as_deref(),
+        &redact(vuln_class),
+    );
+    if key.target.is_empty() {
+        return Err("coverage target must not be empty".to_string());
+    }
+    if key.vuln_class.is_empty() {
+        return Err("coverage vuln_class must not be empty".to_string());
+    }
+    if key.vuln_class.chars().count() > 64 {
+        return Err("coverage vuln_class is longer than 64 characters".to_string());
+    }
+    Ok(key)
+}
+
+/// The entry for `key`. A hash collision would give an existing id a
+/// different key; refuse rather than corrupt the ledger.
+fn find_cell(entries: &[CoverageEntry], key: &CoverageKey) -> Result<Option<usize>, String> {
+    let key_of = |entry: &CoverageEntry| {
+        CoverageKey::new(
+            &entry.target,
+            Some(&entry.endpoint),
+            Some(&entry.parameter),
+            &entry.vuln_class,
+        )
+    };
+    let id = key.id();
+    if entries.iter().any(|entry| entry.id == id && key_of(entry) != *key) {
+        return Err(format!(
+            "coverage id {id} collides with a different coverage key; refusing to overwrite it"
+        ));
+    }
+    Ok(entries.iter().position(|entry| key_of(entry) == *key))
+}
+
 /// Handle to one engagement working directory. Cheap to clone; every method
 /// re-opens the lock file so separate handles and processes serialize.
 #[derive(Debug, Clone)]
@@ -668,21 +715,12 @@ impl Store {
     /// existing `id` and `created_at`; no duplicate line is written.
     pub fn mark_coverage(&self, mark: CoverageMark) -> Result<(CoverageEntry, bool), String> {
         let redact = crate::secrets::redact;
-        let key = CoverageKey::new(
-            &redact(&mark.target),
-            mark.endpoint.as_deref().map(redact).as_deref(),
-            mark.parameter.as_deref().map(redact).as_deref(),
-            &redact(&mark.vuln_class),
-        );
-        if key.target.is_empty() {
-            return Err("coverage target must not be empty".to_string());
-        }
-        if key.vuln_class.is_empty() {
-            return Err("coverage vuln_class must not be empty".to_string());
-        }
-        if key.vuln_class.chars().count() > 64 {
-            return Err("coverage vuln_class is longer than 64 characters".to_string());
-        }
+        let key = coverage_key(
+            &mark.target,
+            mark.endpoint.as_deref(),
+            mark.parameter.as_deref(),
+            &mark.vuln_class,
+        )?;
         let status = match mark.status.as_deref() {
             Some(raw) => normalize_token(raw, "coverage status")?,
             None => "tested".to_string(),
@@ -702,31 +740,7 @@ impl Store {
         let mut entries = self.read_coverage()?;
         let now = now_text();
 
-        // A hash collision would give an existing id a different key; refuse
-        // to touch it rather than corrupt the ledger.
-        if let Some(existing) = entries.iter().find(|entry| entry.id == id) {
-            let existing_key = CoverageKey::new(
-                &existing.target,
-                Some(&existing.endpoint),
-                Some(&existing.parameter),
-                &existing.vuln_class,
-            );
-            if existing_key != key {
-                return Err(format!(
-                    "coverage id {id} collides with a different coverage key; refusing to \
-                     overwrite it"
-                ));
-            }
-        }
-
-        if let Some(index) = entries.iter().position(|entry| {
-            CoverageKey::new(
-                &entry.target,
-                Some(&entry.endpoint),
-                Some(&entry.parameter),
-                &entry.vuln_class,
-            ) == key
-        }) {
+        if let Some(index) = find_cell(&entries, &key)? {
             let entry = &mut entries[index];
             entry.status = status;
             if note_given {
@@ -762,29 +776,20 @@ impl Store {
     /// unexpired claim.
     pub fn claim_coverage(
         &self,
-        key: CoverageKey,
+        target: &str,
+        endpoint: Option<&str>,
+        parameter: Option<&str>,
+        vuln_class: &str,
         owner: &str,
         ttl_secs: u64,
     ) -> Result<CoverageEntry, String> {
-        if key.target.is_empty() || key.vuln_class.is_empty() {
-            return Err("coverage target and vuln_class must not be empty".to_string());
-        }
-        if key.vuln_class.chars().count() > 64 {
-            return Err("coverage vuln_class is longer than 64 characters".to_string());
-        }
+        let key = coverage_key(target, endpoint, parameter, vuln_class)?;
         let id = key.id();
         let _lock = lock_exclusive(&self.dir)?;
         let mut entries = self.read_coverage()?;
         let (now, stamp) = (unix_now(), now_text());
         let expires = now.saturating_add(ttl_secs);
-        let found = entries.iter().position(|entry| {
-            CoverageKey::new(
-                &entry.target,
-                Some(&entry.endpoint),
-                Some(&entry.parameter),
-                &entry.vuln_class,
-            ) == key
-        });
+        let found = find_cell(&entries, &key)?;
         let index = match found {
             Some(index) => {
                 let entry = &mut entries[index];
@@ -1786,14 +1791,16 @@ mod tests {
     fn only_one_concurrent_agent_wins_a_coverage_claim() {
         let root = temp_root("claims");
         let store = Store::open(&root).unwrap();
-        let key = || CoverageKey::new("a.test", Some("/login"), None, "xss");
+        let claim = |store: &Store, path: &str, owner: &str, ttl| {
+            store.claim_coverage("a.test", Some(path), None, "xss", owner, ttl)
+        };
         let winners: Vec<String> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|n| {
                     let store = store.clone();
                     scope.spawn(move || {
                         let owner = format!("cyber-worker#{n}");
-                        store.claim_coverage(key(), &owner, 60).map(|_| owner)
+                        claim(&store, "/login", &owner, 60).map(|_| owner)
                     })
                 })
                 .collect();
@@ -1803,15 +1810,33 @@ mod tests {
         assert_eq!(store.load_coverage().unwrap().len(), 1);
 
         // The owner may renew; a tested cell is closed to others.
-        store.claim_coverage(key(), &winners[0], 60).unwrap();
+        claim(&store, "/login", &winners[0], 60).unwrap();
         store.mark_coverage(mark("a.test", Some("/login"), None, "xss")).unwrap();
-        let err = store.claim_coverage(key(), "late", 60).unwrap_err();
+        let err = claim(&store, "/login", "late", 60).unwrap_err();
         assert!(err.contains("already tested"), "{err}");
 
         // A claim left behind by a dead agent expires.
-        let other = || CoverageKey::new("a.test", Some("/search"), None, "xss");
-        store.claim_coverage(other(), "dead", 0).unwrap();
-        assert_eq!(store.claim_coverage(other(), "next", 60).unwrap().owner, "next");
+        claim(&store, "/search", "dead", 0).unwrap();
+        assert_eq!(claim(&store, "/search", "next", 60).unwrap().owner, "next");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_claim_redacts_secrets_and_names_the_same_cell_as_a_mark() {
+        let root = temp_root("claim-redact");
+        let store = Store::open(&root).unwrap();
+        // Assembled here so the repository holds no token-shaped literal.
+        let token = format!("ghp_{}", "a1B2c3D4e".repeat(4));
+        let endpoint = format!("/cb/{token}");
+        let claimed = store
+            .claim_coverage("a.test", Some(&endpoint), None, "xss", "cyber-worker#2", 60)
+            .unwrap();
+        let (marked, created) =
+            store.mark_coverage(mark("a.test", Some(&endpoint), None, "xss")).unwrap();
+        assert!(!created);
+        assert_eq!(marked.id, claimed.id);
+        let ledger = std::fs::read_to_string(store.dir().join(COVERAGE_FILE)).unwrap();
+        assert!(!ledger.contains(&token), "{ledger}");
         let _ = std::fs::remove_dir_all(root);
     }
 

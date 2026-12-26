@@ -1533,14 +1533,15 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
             }
         }
         ToolCall::CoverageClaim { target, endpoint, parameter, vuln_class, owner } => {
-            let key = crate::engagement::CoverageKey::new(
+            // Longer than any worker may run, so only a dead claim expires.
+            match store.claim_coverage(
                 target,
                 endpoint.as_deref(),
                 parameter.as_deref(),
                 vuln_class,
-            );
-            // Longer than any worker may run, so only a dead claim expires.
-            match store.claim_coverage(key, owner, crate::engagement::CLAIM_TTL_SECS) {
+                owner,
+                crate::engagement::CLAIM_TTL_SECS,
+            ) {
                 Ok(entry) => format!("Claimed coverage: {}", coverage_line(&entry)),
                 Err(err) => format!("Engagement state error: {err}"),
             }

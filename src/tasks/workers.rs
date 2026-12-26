@@ -168,8 +168,11 @@ impl Board {
         // and only the cyber lead may manage workers.
         let lead = task.worker.is_none()
             && task.step().chat.as_ref().is_some_and(|chat| {
+                // Any cyber profile that is not a worker or a validator leads.
                 let profile = chat.agent.as_ref().and_then(|agent| agent.profile.as_deref());
-                matches!(profile, Some("cyber" | "cyber-source"))
+                chat.is_cyber_profile()
+                    && profile
+                        .is_some_and(|name| !name.contains("worker") && !name.contains("validator"))
             });
         let done = match call {
             _ if !lead => Err("only a cyber lead may manage workers".to_string()),

@@ -1707,7 +1707,10 @@ impl Board {
             let id = task.id;
             task.stop();
             task.note = format!("Stopped by the cyber kill switch: {reason}");
-            notices.push(format!("Task {id} stopped by the cyber kill switch: {reason}"));
+            // A worker's end reaches the user through its lead's notice.
+            if task.worker.is_none() {
+                notices.push(format!("Task {id} stopped by the cyber kill switch: {reason}"));
+            }
             stopped += 1;
         }
         self.notices.extend(notices);
@@ -1719,8 +1722,10 @@ impl Board {
         let id = task.id;
         task.stop();
         task.note = format!("Stopped by the operational governor: {reason}");
-        self.notices
-            .push(format!("Task {id} stopped by the operational governor: {reason}"));
+        if task.worker.is_none() {
+            self.notices
+                .push(format!("Task {id} stopped by the operational governor: {reason}"));
+        }
     }
 
     /// Like `poll`, with `watched` false when no interface is connected: the
@@ -7143,6 +7148,47 @@ pub mod tests {
         run_until(&mut app, settled);
         assert_eq!(app.board.tasks[1].note, "worker request budget exhausted");
         assert!(position(&asked, "cyber", "3/3 requests used") > 0);
+    }
+
+    #[test]
+    fn a_custom_cyber_lead_profile_may_start_workers() {
+        let shards = [shard("xss", "/a")];
+        let (mut app, _, _) = cyber_app("custom-lead", 1, move |who, last| {
+            match who.starts_with("cyber-worker") {
+                true => "ok".to_string(),
+                false => lead_script(last, &shards),
+            }
+        });
+        let mut lead = app.board.defs.iter().find(|def| def.name == "cyber").unwrap().clone();
+        lead.name = "recon".to_string();
+        lead.profile = Some("cyber-recon".to_string());
+        app.board.defs.push(lead);
+        create(&mut app, &[("audit", &["recon"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 2 && settled(app));
+        assert_eq!(app.board.tasks[0].step().report.as_deref(), Some("final report"));
+    }
+
+    #[test]
+    fn stopped_workers_send_no_notice_of_their_own() {
+        let shards = [shard("xss", "/a"), shard("xss", "/b")];
+        let (mut app, _, _) = cyber_app("notices", 1, move |who, last| {
+            if who.starts_with("cyber-worker") {
+                thread::sleep(Duration::from_secs(20));
+            }
+            lead_script(last, &shards)
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 3 && app.board.tasks[0].awaiting_workers);
+
+        app.board.stop_governed(1, "budget".to_string());
+        assert!(app.board.notices.is_empty(), "{:?}", app.board.notices);
+
+        let flag = crate::governor::global_stop_path(&app.cyber_state_root);
+        std::fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        std::fs::write(&flag, "").unwrap();
+        assert_eq!(app.board.stop_cyber_for_kill_switch(&app.chat), 2);
+        assert_eq!(app.board.notices.len(), 1, "{:?}", app.board.notices);
+        assert!(app.board.notices[0].starts_with("Task 1 stopped"));
     }
 
     #[test]
