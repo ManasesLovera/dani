@@ -1894,19 +1894,37 @@ fn run_search_guarded(
     }
 }
 
+/// A search HTTP client together with the governor's request admission.
+/// The admission is held until this value drops, so the concurrency lease
+/// covers the actual request and response-body read.
+struct SearchClient {
+    client: Client,
+    _admission: Option<crate::governor::RequestAdmission>,
+}
+
 fn search_client(
     url: &str,
     guard: Option<&crate::netguard::NetGuard>,
-) -> Result<Client, String> {
+) -> Result<SearchClient, String> {
     match guard {
         Some(guard) => guard
             .client_for(url, "POST")
-            .map(|(client, _)| client)
+            .map(|(client, _, admission)| SearchClient { client, _admission: admission })
             .map_err(|err| format!("Blocked by engagement scope: {err}")),
         None => Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
+            .map(|client| SearchClient { client, _admission: None })
             .map_err(|err| format!("Error building HTTP client: {err}")),
+    }
+}
+
+/// The Exa endpoint `search_web` uses with the current environment; the
+/// conversation pre-checks it against the engagement scope when stopped.
+pub fn search_url() -> &'static str {
+    match std::env::var("EXA_API_KEY") {
+        Ok(key) if !key.trim().is_empty() => "https://api.exa.ai/search",
+        _ => "https://mcp.exa.ai/mcp",
     }
 }
 
@@ -1917,8 +1935,8 @@ fn run_search_api(
     key: &str,
     guard: Option<&crate::netguard::NetGuard>,
 ) -> String {
-    let url = "https://api.exa.ai/search";
-    let client = match search_client(url, guard) {
+    let url = search_url();
+    let search = match search_client(url, guard) {
         Ok(client) => client,
         Err(err) => return err,
     };
@@ -1930,7 +1948,8 @@ fn run_search_api(
         "contents": { "text": { "maxCharacters": 1200 } }
     });
 
-    let response = match client
+    let response = match search
+        .client
         .post(url)
         .header("x-api-key", key)
         .header("content-type", "application/json")
@@ -1983,8 +2002,8 @@ fn run_search_anonymous(
     num_results: usize,
     guard: Option<&crate::netguard::NetGuard>,
 ) -> String {
-    let url = "https://mcp.exa.ai/mcp";
-    let client = match search_client(url, guard) {
+    let url = search_url();
+    let search = match search_client(url, guard) {
         Ok(client) => client,
         Err(err) => return err,
     };
@@ -2002,7 +2021,8 @@ fn run_search_anonymous(
         }
     });
 
-    let response = match client
+    let response = match search
+        .client
         .post(url)
         .header("accept", "application/json, text/event-stream")
         .header("content-type", "application/json")

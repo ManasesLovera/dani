@@ -1608,9 +1608,85 @@ impl Board {
         self.poll_checked(main, true);
     }
 
+    fn task_is_cyber(task: &Task) -> bool {
+        task.steps.iter().any(|step| {
+            step.def
+                .profile
+                .as_deref()
+                .is_some_and(|profile| profile == "cyber" || profile.starts_with("cyber-"))
+                || step.chat.as_ref().is_some_and(|chat| chat.is_cyber_profile())
+        })
+    }
+
+    fn task_kill_switch_reason(task: &Task, main: &Conversation) -> Option<String> {
+        let global_reason = |state_root: &Path| {
+            let flag = crate::governor::global_stop_path(state_root);
+            flag.is_file().then(|| format!("kill switch flag {}", flag.display()))
+        };
+        if let Some(reason) = global_reason(&main.cyber_state_root) {
+            return Some(reason);
+        }
+        for step in &task.steps {
+            let Some(chat) = &step.chat else { continue };
+            if let Some(reason) = global_reason(&chat.cyber_state_root) {
+                return Some(reason);
+            }
+            let flag = crate::governor::engagement_stop_path(&chat.cyber_state_root, &chat.cwd);
+            if flag.is_file() {
+                return Some(format!("kill switch flag {}", flag.display()));
+            }
+        }
+        if let Some(space) = &task.workspace {
+            let flag = crate::governor::engagement_stop_path(&main.cyber_state_root, &space.cwd);
+            if flag.is_file() {
+                return Some(format!("kill switch flag {}", flag.display()));
+            }
+        }
+        let flag = crate::governor::engagement_stop_path(&main.cyber_state_root, &main.cwd);
+        flag.is_file().then(|| format!("kill switch flag {}", flag.display()))
+    }
+
+    /// Stops every queued, running or waiting task that uses a cyber profile
+    /// when a global or per-engagement kill switch flag is active. Non-cyber
+    /// tasks are left alone. Returns how many tasks were stopped.
+    pub fn stop_cyber_for_kill_switch(&mut self, main: &Conversation) -> usize {
+        let mut notices = Vec::new();
+        let mut stopped = 0;
+        for task in &mut self.tasks {
+            if matches!(task.state, State::Done | State::Failed | State::Stopped) {
+                continue;
+            }
+            if !Self::task_is_cyber(task) {
+                continue;
+            }
+            let Some(reason) = Self::task_kill_switch_reason(task, main) else {
+                continue;
+            };
+            let id = task.id;
+            task.stop();
+            task.note = format!("Stopped by the cyber kill switch: {reason}");
+            notices.push(format!("Task {id} stopped by the cyber kill switch: {reason}"));
+            stopped += 1;
+        }
+        self.notices.extend(notices);
+        stopped
+    }
+
+    fn stop_governed(&mut self, index: usize, reason: String) {
+        let task = &mut self.tasks[index];
+        let id = task.id;
+        task.stop();
+        task.note = format!("Stopped by the operational governor: {reason}");
+        self.notices
+            .push(format!("Task {id} stopped by the operational governor: {reason}"));
+    }
+
     /// Like `poll`, with `watched` false when no interface is connected: the
     /// periodic PR checks then wait for the next connection.
     pub fn poll_checked(&mut self, main: &Conversation, watched: bool) {
+        // Kill switch flags are consulted in the board loop so the detached
+        // supervisor stops cyber workers even when no TUI is connected.
+        self.stop_cyber_for_kill_switch(main);
         for index in 0..self.tasks.len() {
             if self.tasks[index].state == State::Running {
                 self.poll_task(index, main);
@@ -2017,7 +2093,7 @@ impl Board {
                     }
                     return;
                 }
-                let (failed, created) = {
+                let (failed, created, governed_stop) = {
                     let Some(chat) = step.chat.as_mut() else { return };
                     chat.mode_override = Some(main.mode());
                     chat.poll_llm();
@@ -2034,16 +2110,24 @@ impl Board {
                     let failed = chat.failure.clone().map(|err| {
                         (err.clone(), chat.failure_kind.unwrap_or_else(|| crate::llm::classify_error(&err)))
                     });
+                    let governed_stop = chat
+                        .failure
+                        .as_ref()
+                        .and_then(|_| chat.governor())
+                        .and_then(|governor| governor.check_ready().err());
                     let succeeded = chat.failure.is_none() && !chat.streaming;
                     if succeeded {
                         step.retries = 0;
                     }
-                    (failed, created)
+                    (failed, created, governed_stop)
                 };
                 if task.pr.is_none()
                     && let Some(found) = created
                 {
                     task.pr = Some(found);
+                }
+                if let Some(reason) = governed_stop {
+                    return self.stop_governed(index, reason);
                 }
                 if let Some((err, kind)) = failed {
                     return self.handle_failure(index, kind, err);
@@ -2105,6 +2189,15 @@ impl Board {
     /// Retries or switches a task step whose model failed, or ends the task
     /// with every model that was tried.
     fn handle_failure(&mut self, index: usize, kind: crate::llm::ErrorKind, err: String) {
+        let stopped = self.tasks[index]
+            .steps
+            .get(self.tasks[index].current)
+            .and_then(|step| step.chat.as_ref())
+            .and_then(|chat| chat.governor())
+            .and_then(|governor| governor.check_ready().err());
+        if let Some(reason) = stopped {
+            return self.stop_governed(index, reason);
+        }
         if !kind.can_fallback() {
             return self.finish(index, State::Failed, err);
         }
@@ -6649,5 +6742,49 @@ pub mod tests {
         let id = app.board.tasks[0].id;
         app.board.tasks[0].after = Some(id);
         assert!(!app.board.working());
+    }
+
+    #[test]
+    fn kill_switch_flags_stop_running_cyber_workers() {
+        let root = std::env::temp_dir().join(format!("dani-tasks-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let state = root.join("state");
+
+        let (mut app1, _asked, gate) = gated_app();
+        app1.cwd = project.clone();
+        app1.chat.cwd = project.clone();
+        app1.chat.cyber_state_root = state.clone();
+        app1.board.home = root.join("trees");
+        create(&mut app1, &[("scan", &["cyber"], None)]);
+        run_until(&mut app1, |app| running_step(app, "cyber"));
+        crate::governor::set_global_stop(&state).unwrap();
+        run_until(&mut app1, |app| app.board.tasks[0].state == State::Stopped);
+        assert!(
+            app1.board.tasks[0].note.contains("kill switch"),
+            "{:?}",
+            app1.board.tasks[0].note
+        );
+        gate.lock().unwrap().push("cyber".into());
+        crate::governor::clear_global_stop(&state).unwrap();
+
+        // A per-engagement flag stops a queued cyber task before it starts.
+        let (mut app, _asked) = app(|_, _| Ok("ok".into()));
+        app.cwd = project.clone();
+        app.chat.cwd = project.clone();
+        app.chat.cyber_state_root = state.clone();
+        app.board.home = root.join("trees");
+        crate::governor::set_engagement_stop(&state, &project).unwrap();
+        create(&mut app, &[("queued", &["cyber"], None)]);
+        turn(&mut app);
+        assert_eq!(app.board.tasks[0].state, State::Stopped);
+        assert!(
+            app.board.tasks[0].note.contains("kill switch"),
+            "{:?}",
+            app.board.tasks[0].note
+        );
+        crate::governor::clear_engagement_stop(&state, &project).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

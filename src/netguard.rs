@@ -182,6 +182,9 @@ pub struct NetGuard {
     state: GuardState,
     resolver: Arc<dyn Resolver>,
     approval: crate::approval::Rules,
+    /// Pinned operational governor (budgets, rate limits, kill switch,
+    /// audit). Set when the guard is loaded from a trusted engagement.
+    governor: Option<crate::governor::Governor>,
 }
 
 impl NetGuard {
@@ -191,6 +194,7 @@ impl NetGuard {
             state: GuardState::Closed,
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            governor: None,
         }
     }
 
@@ -200,6 +204,7 @@ impl NetGuard {
             state: GuardState::Source,
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            governor: None,
         }
     }
 
@@ -209,6 +214,7 @@ impl NetGuard {
             state: GuardState::Targeted(Arc::new(scope)),
             resolver: Arc::new(SystemResolver),
             approval: crate::approval::Rules::default(),
+            governor: None,
         }
     }
 
@@ -233,8 +239,54 @@ impl NetGuard {
     pub fn for_cyber_in(cwd: &Path, state_root: &Path) -> Result<NetGuard, String> {
         match Engagement::load_trusted_in(state_root, cwd)? {
             None => Ok(NetGuard::closed()),
-            Some(engagement) => Ok(NetGuard::from_engagement(&engagement)),
+            Some(engagement) => {
+                let governor = crate::governor::Governor::new(cwd, state_root, &engagement)?;
+                let mut guard = NetGuard::from_engagement(&engagement);
+                guard.governor = Some(governor);
+                Ok(guard)
+            }
         }
+    }
+
+    /// The pinned operational governor, when loaded from a trusted
+    /// engagement.
+    pub fn governor(&self) -> Option<&crate::governor::Governor> {
+        self.governor.as_ref()
+    }
+
+    fn note_scope_violation(&self, reason: &str) {
+        // Only policy denials (host/port/path/method/IP/exclusion/source
+        // mode or raw-tunnel scope) are scope violation attempts; malformed
+        // URLs, unsupported schemes and transient DNS failures are ordinary
+        // failed calls and must not halt the engagement.
+        if !crate::governor::is_scope_reason(reason) {
+            return;
+        }
+        if let Some(governor) = &self.governor {
+            governor.record_scope_violation(reason);
+        }
+    }
+
+    /// Asks the governor for a request slot (budget, rate, concurrency,
+    /// kill switch) and sleeps the configured jitter. Returns the held
+    /// admission; dropping it releases the concurrency slot.
+    fn admit_network(
+        &self,
+        host: &str,
+        method: &str,
+        target: &str,
+    ) -> Result<Option<crate::governor::RequestAdmission>, String> {
+        let Some(governor) = &self.governor else {
+            return Ok(None);
+        };
+        let admission = governor
+            .admit_request(host, method, target)
+            .map_err(|err| format!("Blocked by governor: {err}"))?;
+        let jitter = admission.jitter();
+        if !jitter.is_zero() {
+            std::thread::sleep(jitter);
+        }
+        Ok(Some(admission))
     }
 
     /// Replaces the resolver (tests use a fake to avoid real DNS).
@@ -387,11 +439,22 @@ impl NetGuard {
 
     /// Builds an HTTP client pinned to the validated addresses, with
     /// redirects disabled and environment proxies ignored.
-    pub fn client_for(&self, raw_url: &str, method: &str) -> Result<(Client, Url), String> {
-        let checked = self.check_url(raw_url, method)?;
+    /// Builds an HTTP client for one guarded request. The returned request
+    /// admission must be held until the response (and its body) has been
+    /// read so the governor's concurrency lease covers the whole request.
+    pub fn client_for(
+        &self,
+        raw_url: &str,
+        method: &str,
+    ) -> Result<(Client, Url, Option<crate::governor::RequestAdmission>), String> {
+        let checked = self.check_url(raw_url, method).map_err(|err| {
+            self.note_scope_violation(&err);
+            err
+        })?;
         let url = checked.url.clone().expect("check_url sets the URL");
+        let admission = self.admit_network(&checked.host_string, method, raw_url)?;
         let client = build_client(&checked, Duration::from_secs(30), None)?;
-        Ok((client, url))
+        Ok((client, url, admission))
     }
 
     /// Fetches a URL through the scope gate, following redirects manually and
@@ -400,12 +463,14 @@ impl NetGuard {
         let mut current = raw_url.to_string();
         for hop in 0..=MAX_REDIRECTS {
             let checked = self.check_url(&current, "GET").map_err(|err| {
+                self.note_scope_violation(&err);
                 if hop == 0 {
                     err
                 } else {
                     format!("redirect to {current} blocked: {err}")
                 }
             })?;
+            let _admission = self.admit_network(&checked.host_string, "GET", &current)?;
             let url = checked.url.clone().expect("check_url sets the URL");
             let client = build_client(&checked, Duration::from_secs(30), Some(user_agent))?;
             let response = client
@@ -757,6 +822,7 @@ fn handle_connect(mut client: UnixStream, target: &str, guard: &NetGuard) {
     let checked = match guard.check_host_port(host, port) {
         Ok(checked) => checked,
         Err(err) => {
+            guard.note_scope_violation(&err);
             let _ = send_error(&mut client, 403, &err);
             return;
         }
@@ -764,6 +830,7 @@ fn handle_connect(mut client: UnixStream, target: &str, guard: &NetGuard) {
     if let Some(scope) = guard.scope()
         && (scope.paths_restricted() || scope.methods_restricted())
     {
+        guard.note_scope_violation("CONNECT tunnels cannot enforce path or method scope");
         let _ = send_error(
             &mut client,
             403,
@@ -772,6 +839,14 @@ fn handle_connect(mut client: UnixStream, target: &str, guard: &NetGuard) {
         );
         return;
     }
+    let _admission = match guard.admit_network(&checked.host_string, "CONNECT", target) {
+        Ok(admission) => admission,
+        Err(err) => {
+            let status = if err.contains("rate limit") { 429 } else { 403 };
+            let _ = send_error(&mut client, status, &err);
+            return;
+        }
+    };
     let upstream = match connect_any(&checked.addrs) {
         Ok(stream) => stream,
         Err(err) => {
@@ -1005,6 +1080,7 @@ fn handle_forward(
     let checked = match guard.check_url(target, method) {
         Ok(checked) => checked,
         Err(err) => {
+            guard.note_scope_violation(&err);
             let _ = send_error(&mut client, 403, &err);
             return;
         }
@@ -1018,6 +1094,14 @@ fn handle_forward(
         Ok(framing) => framing,
         Err(err) => {
             let _ = send_error(&mut client, 400, &err);
+            return;
+        }
+    };
+    let _admission = match guard.admit_network(&checked.host_string, method, target) {
+        Ok(admission) => admission,
+        Err(err) => {
+            let status = if err.contains("rate limit") { 429 } else { 403 };
+            let _ = send_error(&mut client, status, &err);
             return;
         }
     };
@@ -2287,5 +2371,59 @@ ports = [{port}]
         assert!(dir.join(GATE_SOCKET_FILE).exists());
         drop(gate);
         assert!(!dir.exists(), "the sandbox gate must remove its directory on drop");
+    }
+
+    #[test]
+    fn governor_admission_and_scope_classification_in_the_network_gate() {
+        let root = std::env::temp_dir().join(format!("dani-netguard-governor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let state = root.join("state");
+        let cyber = project.join(".dani").join("cyber");
+        fs::create_dir_all(&cyber).unwrap();
+        let template = cyber.join("engagement.toml");
+        fs::write(
+            &template,
+            "id = \"acme\"\nmode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\", \"app.test\"]\nports = [1]\npaths = [\"/ok\"]\nmethods = [\"GET\"]\nmax_rate = 10\nmax_burst = 10\nmax_concurrency = 1\nmax_requests = 10\n",
+        )
+        .unwrap();
+        crate::scope::import_engagement_in(&state, &project, Some(&template)).unwrap();
+        let guard = NetGuard::for_cyber_in(&project, &state).unwrap();
+        let governor = guard.governor().unwrap().clone();
+
+        // Malformed URLs, unsupported schemes and DNS errors are ordinary
+        // failed calls, not scope violation attempts.
+        assert!(guard.fetch("not a url", "ua").is_err());
+        assert!(guard.fetch("ftp://127.0.0.1/ok", "ua").is_err());
+        let dns_guard = NetGuard::for_cyber_in(&project, &state)
+            .unwrap()
+            .with_resolver(FakeResolver::new(&[]));
+        let err = dns_guard.fetch("http://app.test:1/ok", "ua").unwrap_err();
+        assert!(err.contains("could not resolve host"), "{err}");
+        let status = governor.status();
+        assert_eq!(status.scope_violations, 0, "{status:?}");
+        assert!(status.stop_reason.is_none(), "{status:?}");
+
+        // client_for returns the admission, so holding it keeps the
+        // concurrency lease until the request/response completes.
+        let (_, _, first) = guard.client_for("http://127.0.0.1:1/ok", "GET").unwrap();
+        assert!(first.is_some());
+        let err = guard.client_for("http://127.0.0.1:1/ok", "GET").unwrap_err();
+        assert!(err.contains("concurrency limit reached for host 127.0.0.1"), "{err}");
+        drop(first);
+        let (_, _, again) = guard.client_for("http://127.0.0.1:1/ok", "GET").unwrap();
+        assert!(again.is_some());
+        drop(again);
+
+        // An actual policy denial records a scope violation and stops.
+        let err = guard.fetch("http://127.0.0.1:1/admin", "ua").unwrap_err();
+        assert!(err.contains("path"), "{err}");
+        let status = governor.status();
+        assert_eq!(status.scope_violations, 1);
+        assert!(
+            status.stop_reason.as_deref().unwrap().contains("scope violation attempt"),
+            "{status:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -487,9 +487,13 @@ fn more(frame: &mut Frame, area: Rect, text: String, theme: Theme) {
 
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line<'static> {
     let width = area.width as usize;
+    let counts_line = match ui::cyber_status(app) {
+        Some(cyber) => format!("{} · {cyber}", counts(app)),
+        None => counts(app),
+    };
     let head = vec![
         Line::from(Span::styled("Tasks", title_style(app, theme))),
-        Line::from(Span::styled(fit(&counts(app), width), fg(theme.muted))),
+        Line::from(Span::styled(fit(&counts_line, width), fg(theme.muted))),
     ];
     frame.render_widget(Paragraph::new(head), Rect { height: 2, ..area });
 
@@ -612,6 +616,11 @@ fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
     if let Some(model) = task.steps[shown].model() {
         let text = format!("{} · {}", model.name, model.provider.label());
         head.push(Line::from(Span::styled(fit(&text, width), muted)));
+    }
+    if let Some(budget) = task.steps[shown].chat.as_ref().and_then(|chat| chat.budget_status()) {
+        for row in wrap(&budget, width, width, 2) {
+            head.push(Line::from(Span::styled(row, fg(theme.warn))));
+        }
     }
     head.push(Line::default());
 
