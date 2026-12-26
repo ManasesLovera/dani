@@ -248,8 +248,18 @@ ends, the main agent is told and lets you know.
 | `coder` | writes code | all | yes |
 | `reviewer` | reviews the previous step | no `write_file` or `edit_file` | uses the coder's |
 | `cyber` | audits the security of the app, its dependencies, network and system | cyber tools | uses the coder's, if any |
-| `cyber-worker` | tests one assigned shard of a cyber engagement and records evidence | cyber tools without `validate_finding` | uses the coder's, if any |
+| `cyber-worker` | tests one assigned shard of a cyber engagement and records evidence | cyber tools without `validate_finding` and worker management | uses the coder's, if any |
 | `cyber-validator` | replays findings' PoCs and negative controls to validate them | no `bash`, `write_file` or `edit_file`; includes `validate_finding` | uses the coder's, if any |
+
+A `cyber` lead can split an engagement into up to eight parallel `cyber-worker`
+tasks, one per non-overlapping shard (vulnerability class and endpoint group).
+Workers count against the cyber limits above, run each command in their own
+sandbox container and share the engagement ledger, where they claim coverage
+cells before testing them. Each has a time budget (10 minutes by default, at most
+an hour) and a network request budget (100 by default). The lead frees its slot
+while it waits, is resumed with their reports, marks duplicate findings and
+validates the rest. Workers cannot start agents, and they stop when their lead
+ends.
 
 Any agent can run on any model of any provider, whichever the main chat uses.
 Name it when you ask, as in "have DeepSeek on OpenCode write it and Opus review

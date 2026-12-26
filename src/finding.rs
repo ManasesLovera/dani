@@ -132,6 +132,9 @@ pub struct Finding {
     pub id: String,
     pub title: String,
     pub vuln_class: String,
+    /// The primary finding this one repeats, set by the lead's dedupe.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub duplicate_of: String,
     pub status: FindingStatus,
     pub severity: String,
     pub cvss_vector: String,

@@ -24,6 +24,9 @@ use crate::question::Prompt;
 use crate::tools::{self, TaskSpec, ToolCall};
 use crate::workspace::{self, Changes, Workspace};
 
+mod workers;
+pub use workers::Worker;
+
 /// Times a review can send a task back before the user has to look.
 const MAX_ROUNDS: usize = 2;
 const MAX_REPORT: usize = 6_000;
@@ -122,6 +125,10 @@ pub struct Task {
     review_approved: bool,
     started: Option<Instant>,
     ended: Option<Instant>,
+    /// Set for a cyber worker: its lead, shard and budgets.
+    pub worker: Option<Worker>,
+    /// A cyber lead that waits for its workers without holding a slot.
+    pub(crate) awaiting_workers: bool,
 }
 
 /// Splits `coder@model#2` into the agent and the model.
@@ -311,6 +318,33 @@ fn exhausted_error(kind: crate::llm::ErrorKind, failed: &[FailedModel]) -> Strin
 }
 
 impl Task {
+    /// A queued task that has not started.
+    fn new(id: usize, title: String, prompt: String, steps: Vec<Step>) -> Task {
+        Task {
+            id,
+            title,
+            prompt,
+            steps,
+            current: 0,
+            state: State::Queued,
+            rounds: 0,
+            after: None,
+            workspace: None,
+            changes: Changes::default(),
+            pr: None,
+            note: String::new(),
+            phase: Phase::Idle,
+            urgent: false,
+            outbox: None,
+            asked_verdict: false,
+            review_approved: false,
+            started: None,
+            ended: None,
+            worker: None,
+            awaiting_workers: false,
+        }
+    }
+
     pub fn elapsed(&self) -> Option<Duration> {
         Some(self.ended.unwrap_or_else(Instant::now) - self.started?)
     }
@@ -440,7 +474,12 @@ impl Task {
         };
         let held = std::mem::take(&mut self.steps[self.current].inbox).join("\n\n");
         let text = format!("{}\n\n{held}", text.trim_end()).trim().to_string();
-        let cwd = self.workspace.as_ref().map(|space| space.cwd.clone());
+        let cwd = self
+            .workspace
+            .as_ref()
+            .map(|space| space.cwd.clone())
+            .or_else(|| self.worker.as_ref().map(|worker| worker.cwd.clone()));
+        let max_requests = self.worker.as_ref().map(|worker| worker.max_requests);
         let task_id = self.id;
         let step = &mut self.steps[self.current];
         step.chat.get_or_insert_with(|| {
@@ -451,6 +490,7 @@ impl Task {
             chat.path = cwd.as_ref().map_or_else(|| main.path.clone(), |cwd| crate::display_path(cwd));
             chat.cwd = cwd.unwrap_or_else(|| main.cwd.clone());
             chat.backend = main.backend.clone();
+            chat.cyber_state_root = main.cyber_state_root.clone();
             chat.agent = Some(AgentRole {
                 name: step.worker.clone(),
                 prompt: def.prompt.clone(),
@@ -498,6 +538,11 @@ impl Task {
         step.retry_at = None;
         step.retries = 0;
         let chat = step.chat.as_mut().expect("chat was created above");
+        if let Some(max) = max_requests
+            && chat.request_budget.is_none()
+        {
+            chat.request_budget = Some(Arc::new(crate::netguard::RequestBudget::new(max)));
+        }
         chat.mode_override = Some(main.mode());
         chat.send_prompt(text, Vec::new(), timestamp());
         self.phase = Phase::Working;
@@ -944,7 +989,10 @@ impl Board {
 
     /// Drops finished tasks that nothing depends on.
     pub fn forget_finished(&mut self) {
-        let needed: Vec<usize> = self.tasks.iter().filter_map(|task| task.after).collect();
+        let mut needed: Vec<usize> = self.tasks.iter().filter_map(|task| task.after).collect();
+        needed.extend(
+            self.tasks.iter().filter(|task| self.held_for_lead(task)).map(|task| task.id),
+        );
         self.tasks.retain(|task| {
             !matches!(task.state, State::Done | State::Failed | State::Stopped) || needed.contains(&task.id)
         });
@@ -1099,25 +1147,8 @@ impl Board {
                 ),
             };
             tasks.push(Task {
-                id: self.next_id + nth,
-                title: spec.title.clone(),
-                prompt: spec.prompt.clone(),
-                steps,
-                current: 0,
-                state: State::Queued,
-                rounds: 0,
                 after,
-                workspace: None,
-                changes: Changes::default(),
-                pr: None,
-                note: String::new(),
-                phase: Phase::Idle,
-                urgent: false,
-                outbox: None,
-                asked_verdict: false,
-                review_approved: false,
-                started: None,
-                ended: None,
+                ..Task::new(self.next_id + nth, spec.title.clone(), spec.prompt.clone(), steps)
             });
         }
 
@@ -1566,6 +1597,9 @@ impl Board {
         if !matches!(task.state, State::Done | State::Failed | State::Stopped) {
             return Err("it has not ended; stop it first".to_string());
         }
+        if self.held_for_lead(task) {
+            return Err("its cyber lead has not read its report yet".to_string());
+        }
         // Without this task, one that has yet to branch off it would start
         // from the last commit instead.
         let needs = |other: &&Task| {
@@ -1616,6 +1650,9 @@ impl Board {
         let mut lines = Vec::new();
         for task in &self.tasks {
             let state = match task.state {
+                State::Queued if task.awaiting_workers => {
+                    "waiting for its cyber workers".to_string()
+                }
                 State::Queued => match self.waits_for(task) {
                     Some(id) => format!("waiting for task {id}"),
                     None => format!("waiting for {} to be free", task.step().worker),
@@ -1704,7 +1741,10 @@ impl Board {
             let id = task.id;
             task.stop();
             task.note = format!("Stopped by the cyber kill switch: {reason}");
-            notices.push(format!("Task {id} stopped by the cyber kill switch: {reason}"));
+            // A worker's end reaches the user through its lead's notice.
+            if task.worker.is_none() {
+                notices.push(format!("Task {id} stopped by the cyber kill switch: {reason}"));
+            }
             stopped += 1;
         }
         self.notices.extend(notices);
@@ -1716,8 +1756,10 @@ impl Board {
         let id = task.id;
         task.stop();
         task.note = format!("Stopped by the operational governor: {reason}");
-        self.notices
-            .push(format!("Task {id} stopped by the operational governor: {reason}"));
+        if task.worker.is_none() {
+            self.notices
+                .push(format!("Task {id} stopped by the operational governor: {reason}"));
+        }
     }
 
     /// Like `poll`, with `watched` false when no interface is connected: the
@@ -1731,6 +1773,7 @@ impl Board {
                 self.poll_task(index, main);
             }
         }
+        self.supervise_workers();
         while let Some(index) = self.next_to_start(main) {
             self.start(index, main);
         }
@@ -2020,7 +2063,10 @@ impl Board {
         (0..self.tasks.len())
             .filter(|&index| {
                 let task = &self.tasks[index];
-                task.state == State::Queued && self.waits_for(task).is_none() && fits(task.step())
+                task.state == State::Queued
+                    && !task.awaiting_workers
+                    && self.waits_for(task).is_none()
+                    && fits(task.step())
             })
             .min_by_key(|&index| (!self.tasks[index].urgent, self.tasks[index].id))
     }
@@ -2234,6 +2280,15 @@ impl Board {
                 if let Some((err, kind)) = failed {
                     return self.handle_failure(index, kind, err, main);
                 }
+                // Agents only reach the board to manage cyber workers.
+                if let Some(call) = step.chat.as_mut().and_then(|chat| chat.board_call.take()) {
+                    let result = self.lead_call(index, &call, main);
+                    if let Some(chat) = self.tasks[index].chat_mut() {
+                        chat.push_tool_result(result);
+                        chat.advance_tools();
+                    }
+                    return;
+                }
                 let Some(chat) = step.chat.as_mut() else { return };
                 if chat.awaiting() {
                     return;
@@ -2258,6 +2313,12 @@ impl Board {
                 }
                 // The turn is over; keep the transcript but stop the idle CLI.
                 chat.forget_antigravity();
+                let id = task.id;
+                if self.owes_reports(id) {
+                    return self.park_lead(index);
+                }
+                let task = &mut self.tasks[index];
+                let step = &task.steps[task.current];
                 match &task.workspace {
                     Some(space) if step.def.worktree => {
                         let (tx, rx) = channel();
@@ -2474,6 +2535,10 @@ impl Board {
             }
         }
         let id = task.id;
+        // A worker's result goes to its lead, not to the main chat.
+        if task.worker.is_some() {
+            return;
+        }
         let pr = task.pr;
         let approved = task.review_approved;
         if state != State::Done {
@@ -2529,6 +2594,10 @@ pub struct TaskState {
     pub elapsed_ms: Option<u64>,
     #[serde(default)]
     pub ended: bool,
+    #[serde(default)]
+    pub worker: Option<Worker>,
+    #[serde(default)]
+    pub awaiting_workers: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2797,6 +2866,8 @@ impl Board {
                     review_approved: task.review_approved,
                     elapsed_ms: task.elapsed().map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64),
                     ended: task.ended.is_some(),
+                    worker: task.worker.clone(),
+                    awaiting_workers: task.awaiting_workers,
                 })
                 .collect(),
         }
@@ -2922,6 +2993,8 @@ impl Board {
                 review_approved: saved.review_approved,
                 started,
                 ended: ended_at,
+                worker: saved.worker,
+                awaiting_workers: saved.awaiting_workers,
             });
         }
         let highest = tasks.iter().map(|task| task.id).max().unwrap_or(0);
@@ -7139,5 +7212,285 @@ pub mod tests {
             let _ = std::fs::remove_file(path);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    fn tool_call(name: &str, arguments: serde_json::Value) -> String {
+        format!("<tool_call>\n{}\n</tool_call>", json!({"name": name, "arguments": arguments}))
+    }
+
+    /// A cyber app in its own folder, with no trusted engagement. Workers'
+    /// first requests are held until `together` of them are open at once; the
+    /// returned counter is the most that ever were.
+    fn cyber_app(
+        name: &str,
+        together: usize,
+        script: impl Fn(&str, &str) -> String + Send + Sync + 'static,
+    ) -> (App, Asked, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("dani-workers-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let (mut app, asked) = app(|_, _| Ok(String::new()));
+        app.provider = ProviderId::OpencodeGo;
+        app.model = catalog::default_model(ProviderId::OpencodeGo).id;
+        app.cwd = root.join("project");
+        app.cyber_state_root = root.join("state");
+        app.board = Board::new(crate::agents::load(&app.cwd, app.provider).0, root.clone());
+        app.board.ready = |_| true;
+        let log = asked.clone();
+        let open = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let peak = most.clone();
+        app.backend = Arc::new(move |request, tx, _| {
+            let who = request.system.split(['.', ',']).next().unwrap().replace("You are ", "");
+            let last = request.messages.last().unwrap().text.clone();
+            log.lock().unwrap().push((who.clone(), last.clone()));
+            if who.starts_with("cyber-worker") && last.contains("Shard:") {
+                most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                for _ in 0..3000 {
+                    if most.load(Ordering::SeqCst) >= together {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // Time for one more than the cap to show up, if it could.
+                thread::sleep(Duration::from_millis(30));
+                open.fetch_sub(1, Ordering::SeqCst);
+            }
+            let _ = tx.send(LlmEvent::Delta(script(&who, &last)));
+            let _ = tx.send(LlmEvent::Done);
+        });
+        (app, asked, peak)
+    }
+
+    fn shard(vuln_class: &str, endpoint: &str) -> serde_json::Value {
+        json!({"vuln_class": vuln_class, "target": "app.test", "endpoints": [endpoint]})
+    }
+
+    /// A lead that starts `shards` and reports once its workers have.
+    fn lead_script(last: &str, shards: &[serde_json::Value]) -> String {
+        if last.contains("Task: audit") {
+            tool_call("spawn_cyber_workers", json!({"workers": shards}))
+        } else if last.contains("All workers have ended") {
+            "final report".to_string()
+        } else {
+            "waiting".to_string()
+        }
+    }
+
+    fn texts(app: &App, at: usize) -> String {
+        let chat = app.board.tasks[at].step().chat.as_ref().unwrap();
+        chat.messages.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn parallel_cyber_workers_share_state_and_report_to_their_lead() {
+        let shards = [shard("sqli", "/login"), shard("sqli", "/search"), shard("xss", "/search")];
+        let (mut app, asked, peak) = cyber_app("share", 3, move |who, last| {
+            if !who.starts_with("cyber-worker") {
+                return lead_script(last, &shards);
+            }
+            if !last.contains("Shard:") {
+                return format!("report of {who}");
+            }
+            // Every worker goes for the same cell and finds the same thing.
+            let cell = json!({"target": "app.test", "endpoint": "/login", "vuln_class": "sqli"});
+            let finding = json!({"title": who, "vuln_class": "sqli", "target": "app.test",
+                                 "endpoint": "/login", "description": "d"});
+            tool_call("coverage_claim", cell) + &tool_call("finding_save", finding)
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 4 && settled(app));
+
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(app.board.tasks.iter().all(|task| task.state == State::Done), "{}", app.board.list());
+        assert_eq!(app.board.tasks[0].step().report.as_deref(), Some("final report"));
+        let lead = texts(&app, 0);
+        for worker in ["cyber-worker#2", "cyber-worker#3", "cyber-worker#4"] {
+            assert!(lead.contains(&format!("report of {worker}")), "{lead}");
+        }
+        assert!(lead.contains("F-002 duplicates F-001."), "{lead}");
+        assert!(lead.contains("F-003 duplicates F-001."), "{lead}");
+        let store = crate::engagement::Store::open(&app.cwd).unwrap();
+        assert_eq!(store.load_findings().unwrap().len(), 3);
+        let coverage = store.load_coverage().unwrap();
+        assert_eq!(coverage.len(), 1);
+        assert!(coverage[0].owner.starts_with("cyber-worker#"));
+        let refused = (1..4).filter(|&at| texts(&app, at).contains("is claimed by")).count();
+        assert_eq!(refused, 2);
+        // Only the lead's result reaches the main chat.
+        let asked = asked.lock().unwrap();
+        let main: String = asked
+            .iter()
+            .filter(|(who, _)| who.starts_with("dani"))
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert!(main.contains("Task 1 \"audit\" finished"), "{main}");
+        assert!(!main.contains("Task 2"), "{main}");
+    }
+
+    #[test]
+    fn cyber_workers_respect_the_role_cap_and_the_lead_frees_its_slot() {
+        let shards: Vec<_> = (0..8).map(|n| shard("xss", &format!("/{n}"))).collect();
+        let (mut app, _, peak) = cyber_app("cap", 5, move |who, last| {
+            match who.starts_with("cyber-worker") {
+                true => "ok".to_string(),
+                false => lead_script(last, &shards),
+            }
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 9 && settled(app));
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(app.board.tasks[0].state, State::Done);
+    }
+
+    #[test]
+    fn workers_are_bounded_and_cannot_manage_workers() {
+        let (mut app, _, _) = cyber_app("bounds", 1, |who, last| {
+            let spawn = |workers: Vec<serde_json::Value>| {
+                tool_call("spawn_cyber_workers", json!({"workers": workers}))
+            };
+            if who.starts_with("cyber-worker") {
+                return match last.contains("Shard:") {
+                    true => spawn(vec![shard("csrf", "/x")]),
+                    false => "done".to_string(),
+                };
+            }
+            if last.contains("Task: audit") {
+                // Overlapping shards, then too many, then one good one.
+                spawn(vec![shard("xss", "/a"), shard("XSS", "/a/")])
+                    + &spawn((0..9).map(|n| shard("xss", &format!("/{n}"))).collect())
+                    + &spawn(vec![shard("xss", "/a")])
+            } else {
+                "report".to_string()
+            }
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() > 1 && settled(app));
+        assert_eq!(app.board.tasks.len(), 2, "{}", app.board.list());
+        let lead = texts(&app, 0);
+        assert!(lead.contains("overlaps"), "{lead}");
+        assert!(lead.contains("1 to 8 workers in total"), "{lead}");
+        assert!(texts(&app, 1).contains("spawn_cyber_workers is not available to you"));
+        let tools = &app.board.tasks[1].step().def.tools;
+        assert!(!tools.contains(&"spawn_cyber_workers") && !tools.contains(&"validate_finding"));
+    }
+
+    #[test]
+    fn budgets_and_the_lead_stop_workers() {
+        let mut shards = vec![shard("xss", "/slow"), shard("xss", "/other")];
+        shards[0]["max_time_secs"] = json!(1);
+        let (mut app, asked, _) = cyber_app("budget", 1, move |who, last| {
+            if who.starts_with("cyber-worker") {
+                // Both workers hang until they are stopped.
+                thread::sleep(Duration::from_secs(20));
+                return String::new();
+            }
+            if last.contains("Still active: tasks 3") {
+                return tool_call("stop_cyber_workers", json!({}));
+            }
+            lead_script(last, &shards)
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 3 && app.board.tasks[0].awaiting_workers);
+
+        // Waiting survives a mirror of the board.
+        let state = app.board.to_state();
+        assert!(state.tasks[0].awaiting_workers);
+        assert_eq!(state.tasks[1].worker.as_ref().unwrap().max_time_secs, 1);
+
+        for _ in 0..300 {
+            if settled(&app) {
+                break;
+            }
+            turn(&mut app);
+            thread::sleep(Duration::from_millis(10));
+        }
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[1].note, "worker time budget exhausted");
+        assert_eq!(app.board.tasks[2].note, "stopped by the lead");
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.list());
+        assert!(position(&asked, "cyber", "worker time budget exhausted") > 0);
+    }
+
+    #[test]
+    fn a_worker_out_of_requests_is_stopped_and_its_lead_hears_of_it() {
+        let mut shards = [shard("xss", "/a")];
+        shards[0]["max_requests"] = json!(3);
+        let (mut app, asked, _) = cyber_app("requests", 1, move |who, last| {
+            if who.starts_with("cyber-worker") {
+                thread::sleep(Duration::from_secs(20));
+            }
+            lead_script(last, &shards)
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| {
+            app.board.tasks.len() == 2
+                && app.board.tasks[1].state == State::Running
+                && app.board.tasks[1].step().chat.is_some()
+        });
+        let chat = app.board.tasks[1].step().chat.as_ref().unwrap();
+        chat.request_budget.as_ref().unwrap().exhaust();
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[1].note, "worker request budget exhausted");
+        assert!(position(&asked, "cyber", "3/3 requests used") > 0);
+    }
+
+    #[test]
+    fn a_custom_cyber_lead_profile_may_start_workers() {
+        let shards = [shard("xss", "/a")];
+        let (mut app, _, _) = cyber_app("custom-lead", 1, move |who, last| {
+            match who.starts_with("cyber-worker") {
+                true => "ok".to_string(),
+                false => lead_script(last, &shards),
+            }
+        });
+        let mut lead = app.board.defs.iter().find(|def| def.name == "cyber").unwrap().clone();
+        lead.name = "recon".to_string();
+        lead.profile = Some("cyber-recon".to_string());
+        app.board.defs.push(lead);
+        create(&mut app, &[("audit", &["recon"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 2 && settled(app));
+        assert_eq!(app.board.tasks[0].step().report.as_deref(), Some("final report"));
+    }
+
+    #[test]
+    fn stopped_workers_send_no_notice_of_their_own() {
+        let shards = [shard("xss", "/a"), shard("xss", "/b")];
+        let (mut app, _, _) = cyber_app("notices", 1, move |who, last| {
+            if who.starts_with("cyber-worker") {
+                thread::sleep(Duration::from_secs(20));
+            }
+            lead_script(last, &shards)
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 3 && app.board.tasks[0].awaiting_workers);
+
+        app.board.stop_governed(1, "budget".to_string());
+        assert!(app.board.notices.is_empty(), "{:?}", app.board.notices);
+
+        let flag = crate::governor::global_stop_path(&app.cyber_state_root);
+        std::fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        std::fs::write(&flag, "").unwrap();
+        assert_eq!(app.board.stop_cyber_for_kill_switch(&app.chat), 2);
+        assert_eq!(app.board.notices.len(), 1, "{:?}", app.board.notices);
+        assert!(app.board.notices[0].starts_with("Task 1 stopped"));
+    }
+
+    #[test]
+    fn stopping_the_lead_stops_its_workers() {
+        let shards = [shard("xss", "/a")];
+        let (mut app, _, _) = cyber_app("orphans", 1, move |who, last| {
+            if who.starts_with("cyber-worker") {
+                thread::sleep(Duration::from_secs(20));
+            }
+            lead_script(last, &shards)
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 2 && app.board.tasks[0].awaiting_workers);
+        app.board.stop(1).unwrap();
+        run_until(&mut app, |app| app.board.active() == 0);
+        assert_eq!(app.board.tasks[1].note, "its lead ended");
     }
 }

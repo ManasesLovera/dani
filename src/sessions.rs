@@ -422,6 +422,8 @@ pub mod tests {
             review_approved: false,
             elapsed_ms: None,
             ended: false,
+            worker: None,
+            awaiting_workers: false,
         }
     }
 

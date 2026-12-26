@@ -23,7 +23,7 @@ use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 28] = [
+const TOOL_DOCS: [(&str, &str); 31] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -48,6 +48,9 @@ const TOOL_DOCS: [(&str, &str); 28] = [
     ("finding_save", "{\"title\": string, \"vuln_class\": string, \"target\": string, \"description\": string, \"id\": string?, \"endpoint\": string?, \"parameter\": string?, \"severity\": string?, \"status\": string?, \"evidence\": string?, \"poc\": string?, \"expected_result\": string?, \"control\": string?, \"control_description\": string?, \"control_expected\": string?, \"cvss_vector\": string?, \"cvss_score\": number?, \"confidence\": string?, \"impact\": string?, \"assumptions\": string?, \"counterevidence\": string?, \"reproduction_steps\": string?, \"fix\": string?, \"references\": string?} save a finding to the engagement findings ledger (cyber only); omit id to create the next F-NNN, pass id to update it in place; evidence lists files under evidence/ one per line, poc and control are shell scripts under pocs/, and only validate_finding sets validated"),
     ("validate_finding", "{\"id\": string} replay a finding's PoC and negative control in fresh read-only sandboxes through the scope gate (cyber only); needs evidence, poc, expected_result, control, control_description and control_expected, and an approval allow rule for every script command"),
     ("finding_list", "{\"status\": string?, \"vuln_class\": string?, \"target\": string?, \"limit\": number?} list saved findings from the engagement ledger (cyber only)"),
+    ("coverage_claim", "{\"target\": string, \"vuln_class\": string, \"endpoint\": string?, \"parameter\": string?} claim a coverage cell before testing it so parallel agents do not repeat work (cyber only)"),
+    ("spawn_cyber_workers", "{\"workers\": [{\"vuln_class\": string, \"target\": string, \"endpoints\": [string]?, \"instructions\": string?, \"model\": string?, \"max_time_secs\": number?, \"max_requests\": number?}]} (cyber lead only) start parallel workers, one per non-overlapping shard, at most 8 in total; then end your turn and you are resumed with their reports"),
+    ("stop_cyber_workers", "{\"task\": number?} (cyber lead only) stop one of your workers, or all when task is omitted"),
     ("coverage_mark", "{\"target\": string, \"vuln_class\": string, \"endpoint\": string?, \"parameter\": string?, \"status\": string?, \"note\": string?} mark a coverage ledger cell keyed by (target, endpoint, parameter, vuln_class) (cyber only); the same normalized key updates the existing entry"),
     ("coverage_list", "{\"target\": string?, \"endpoint\": string?, \"parameter\": string?, \"vuln_class\": string?, \"status\": string?, \"limit\": number?} list coverage ledger entries (cyber only)"),
     ("engagement_note", "{\"note\": string} append a timestamped note to the engagement notes.md (cyber only)"),
@@ -223,6 +226,8 @@ pub struct Conversation {
     /// every scope check uses this in-memory guard, never a file the sandbox
     /// can write. `Some(Err)` caches a fail-closed load error.
     cyber_guard: Option<Result<crate::netguard::NetGuard, String>>,
+    /// A cyber worker's request allowance, applied to its guard.
+    pub request_budget: Option<Arc<crate::netguard::RequestBudget>>,
     /// Pinned shell approval rules: trusted engagement rules united with the
     /// global `[approval]` config. `Some(Err)` caches a fail-closed error.
     cyber_rules: Option<Result<crate::approval::Rules, String>>,
@@ -300,6 +305,7 @@ impl Conversation {
             sandbox_consent: sandbox::Consent::Unasked,
             cyber_state_root: crate::scope::default_state_root(),
             cyber_guard: None,
+            request_budget: None,
             cyber_rules: None,
             cyber_tools: None,
             startup_rx: None,
@@ -989,7 +995,11 @@ impl Conversation {
         if let Some(cached) = &self.cyber_guard {
             return cached.clone();
         }
-        let loaded = crate::netguard::NetGuard::for_cyber_in(&self.cwd, &self.cyber_state_root);
+        let loaded = crate::netguard::NetGuard::for_cyber_in(&self.cwd, &self.cyber_state_root)
+            .map(|guard| match &self.request_budget {
+                Some(budget) => guard.with_budget(budget.clone()),
+                None => guard,
+            });
         self.cyber_guard = Some(loaded.clone());
         loaded
     }
@@ -1239,7 +1249,11 @@ impl Conversation {
         }
     }
 
-    pub fn run_tool(&mut self, call: ToolCall) {
+    pub fn run_tool(&mut self, mut call: ToolCall) {
+        // The claim's owner is who is asking, never what the model says.
+        if let ToolCall::CoverageClaim { owner, .. } = &mut call {
+            *owner = self.agent.as_ref().map(|agent| agent.name.clone()).unwrap_or_default();
+        }
         if self.is_cyber_profile() {
             // Best-effort budget accounting; state errors never block a tool.
             if let Ok(store) = crate::engagement::Store::open(&self.cwd) {
@@ -1897,6 +1911,16 @@ impl Conversation {
                 continue;
             }
             if call.for_board() {
+                // Counted and audited like any other cyber tool call.
+                match self.admit_cyber_tool(&call, false) {
+                    Ok(Some(admission)) => admission.finish("handed to the task board"),
+                    Ok(None) => {}
+                    Err(reason) => {
+                        self.push_tool_result(format!("Error: {reason}"));
+                        self.stop_cyber_loop(&reason);
+                        return;
+                    }
+                }
                 self.board_call = Some(call);
                 return;
             }

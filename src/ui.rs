@@ -914,6 +914,20 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
         }
         ToolCall::EngagementNote { note } => hash_preview(hash, note),
         ToolCall::BudgetStatus => {}
+        ToolCall::CoverageClaim { target, endpoint, parameter, vuln_class, owner } => {
+            hash_str(hash, target);
+            hash_opt_str(hash, endpoint.as_deref());
+            hash_opt_str(hash, parameter.as_deref());
+            hash_str(hash, vuln_class);
+            hash_str(hash, owner);
+        }
+        ToolCall::SpawnCyberWorkers { workers } => {
+            for worker in workers {
+                hash_str(hash, &worker.vuln_class);
+                hash_str(hash, &worker.target);
+            }
+        }
+        ToolCall::StopCyberWorkers { task } => hash_opt_usize(hash, *task),
         ToolCall::ValidateFinding { id } => hash_str(hash, id),
     }
 }

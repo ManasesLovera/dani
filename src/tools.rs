@@ -152,11 +152,25 @@ pub enum ToolCall {
     },
     EngagementNote { note: String },
     BudgetStatus,
+    /// Cyber-only: claim a coverage cell so no other agent repeats it.
+    CoverageClaim {
+        target: String,
+        endpoint: Option<String>,
+        parameter: Option<String>,
+        vuln_class: String,
+        /// Set by the harness to the calling agent.
+        #[serde(default)]
+        owner: String,
+    },
+    /// Cyber lead only: start parallel workers, one per shard.
+    SpawnCyberWorkers { workers: Vec<WorkerSpec> },
+    /// Cyber lead only: stop one of its workers, or all of them.
+    StopCyberWorkers { task: Option<usize> },
 }
 
 /// Tools that read or change persistent engagement state. They are only
 /// granted to cyber profiles.
-pub const ENGAGEMENT_TOOLS: [&str; 7] = [
+pub const ENGAGEMENT_TOOLS: [&str; 10] = [
     "finding_save",
     "finding_list",
     "coverage_mark",
@@ -164,7 +178,28 @@ pub const ENGAGEMENT_TOOLS: [&str; 7] = [
     "engagement_note",
     "budget_status",
     "validate_finding",
+    "coverage_claim",
+    "spawn_cyber_workers",
+    "stop_cyber_workers",
 ];
+
+/// One worker a cyber lead asks for: a shard (vulnerability class and
+/// endpoint group) and its own budgets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerSpec {
+    pub vuln_class: String,
+    pub target: String,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_time_secs: Option<u64>,
+    #[serde(default)]
+    pub max_requests: Option<u64>,
+}
 
 /// A task as the main agent asks for it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -208,6 +243,9 @@ impl ToolCall {
             ToolCall::CoverageList { .. } => "coverage_list",
             ToolCall::EngagementNote { .. } => "engagement_note",
             ToolCall::BudgetStatus => "budget_status",
+            ToolCall::CoverageClaim { .. } => "coverage_claim",
+            ToolCall::SpawnCyberWorkers { .. } => "spawn_cyber_workers",
+            ToolCall::StopCyberWorkers { .. } => "stop_cyber_workers",
             ToolCall::ValidateFinding { .. } => "validate_finding",
         }
     }
@@ -224,6 +262,9 @@ impl ToolCall {
                 | ToolCall::BudgetStatus
                 | ToolCall::SecretScan { record: true, .. }
                 | ToolCall::ValidateFinding { .. }
+                | ToolCall::CoverageClaim { .. }
+                | ToolCall::SpawnCyberWorkers { .. }
+                | ToolCall::StopCyberWorkers { .. }
         )
     }
 
@@ -239,6 +280,8 @@ impl ToolCall {
                 | ToolCall::ListTasks
                 | ToolCall::StopTask { .. }
                 | ToolCall::DeleteTask { .. }
+                | ToolCall::SpawnCyberWorkers { .. }
+                | ToolCall::StopCyberWorkers { .. }
         )
     }
 
@@ -399,6 +442,20 @@ impl ToolCall {
             }
             ToolCall::EngagementNote { note } => format!("engagement_note: {}", brief(note)),
             ToolCall::BudgetStatus => "budget_status".to_string(),
+            ToolCall::CoverageClaim { target, vuln_class, .. } => {
+                format!("coverage_claim: {target} {vuln_class}")
+            }
+            ToolCall::SpawnCyberWorkers { workers } => {
+                let shards: Vec<String> = workers
+                    .iter()
+                    .map(|worker| format!("{} on {}", worker.vuln_class, worker.target))
+                    .collect();
+                format!("spawn_cyber_workers: {}", shards.join(", "))
+            }
+            ToolCall::StopCyberWorkers { task } => match task {
+                Some(task) => format!("stop_cyber_workers: task {task}"),
+                None => "stop_cyber_workers: all".to_string(),
+            },
             ToolCall::ValidateFinding { id } => format!("validate_finding: {id}"),
         }
     }
@@ -922,6 +979,17 @@ fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
                 .to_string(),
         },
         "budget_status" => ToolCall::BudgetStatus,
+        "coverage_claim" => ToolCall::CoverageClaim {
+            target: line(args, "target")?,
+            endpoint: opt_str(args, "endpoint"),
+            parameter: opt_str(args, "parameter"),
+            vuln_class: line(args, "vuln_class")?,
+            owner: String::new(),
+        },
+        "spawn_cyber_workers" => ToolCall::SpawnCyberWorkers {
+            workers: serde_json::from_value(args.get("workers")?.clone()).ok()?,
+        },
+        "stop_cyber_workers" => ToolCall::StopCyberWorkers { task: opt_usize(args, "task") },
         _ => return None,
     };
     Some(call)
@@ -1279,6 +1347,35 @@ fn all_schemas() -> Value {
             "Show the engagement budget counters (time spent, requests, rate tokens and tool \
              calls) from `budget.json`.",
             json!({}), &[]),
+        tool("coverage_claim",
+            "Claim one coverage cell (target, endpoint, parameter, vuln_class) before testing it,              so parallel agents do not repeat work. Refused when the cell is already tested or              another agent holds it.",
+            json!({
+                "target": {"type": "string"},
+                "endpoint": {"type": "string"},
+                "parameter": {"type": "string"},
+                "vuln_class": {"type": "string"},
+            }),
+            &["target", "vuln_class"]),
+        tool("spawn_cyber_workers",
+            "Cyber lead only. Start parallel cyber workers, one per shard of the engagement, at              most 8 in total. Shards must not overlap. After this call end your turn: you are              resumed with the workers' reports when they end.",
+            json!({"workers": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
+                "type": "object",
+                "properties": {
+                    "vuln_class": {"type": "string", "description": "Vulnerability class, such as `sql-injection`."},
+                    "target": {"type": "string", "description": "In-scope host or component."},
+                    "endpoints": {"type": "array", "items": {"type": "string"}, "description": "Endpoint group; empty means all endpoints of the target."},
+                    "instructions": {"type": "string", "description": "Extra context in English; the worker cannot see your chat."},
+                    "model": {"type": "string"},
+                    "max_time_secs": {"type": "integer", "description": "1 to 3600; default 600."},
+                    "max_requests": {"type": "integer", "description": "Network requests; default 100."},
+                },
+                "required": ["vuln_class", "target"],
+            }}}),
+            &["workers"]),
+        tool("stop_cyber_workers",
+            "Cyber lead only. Stop one of your workers, or all of them when `task` is omitted.",
+            json!({"task": {"type": "integer", "description": "Worker task number."}}),
+            &[]),
     ])
 }
 
@@ -1305,7 +1402,8 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         | ToolCall::CoverageMark { .. }
         | ToolCall::CoverageList { .. }
         | ToolCall::EngagementNote { .. }
-        | ToolCall::BudgetStatus => run_engagement(call, cwd),
+        | ToolCall::BudgetStatus
+        | ToolCall::CoverageClaim { .. } => run_engagement(call, cwd),
         ToolCall::SecurityScan { path, min_severity } => {
             run_security_scan(cwd, path.as_deref(), min_severity.as_deref(), cancel)
         }
@@ -1434,6 +1532,20 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
                 Err(err) => format!("Engagement state error: {err}"),
             }
         }
+        ToolCall::CoverageClaim { target, endpoint, parameter, vuln_class, owner } => {
+            // Longer than any worker may run, so only a dead claim expires.
+            match store.claim_coverage(
+                target,
+                endpoint.as_deref(),
+                parameter.as_deref(),
+                vuln_class,
+                owner,
+                crate::engagement::CLAIM_TTL_SECS,
+            ) {
+                Ok(entry) => format!("Claimed coverage: {}", coverage_line(&entry)),
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
         ToolCall::CoverageList { target, endpoint, parameter, vuln_class, status, limit } => {
             let filter = crate::engagement::CoverageFilter {
                 target: target.clone(),
@@ -1503,6 +1615,9 @@ fn finding_line(finding: &crate::engagement::Finding) -> String {
     append_endpoint(&mut text, &finding.endpoint);
     if !finding.parameter.is_empty() {
         text.push_str(&format!(" param={}", finding.parameter));
+    }
+    if !finding.duplicate_of.is_empty() {
+        text.push_str(&format!(" duplicate-of={}", finding.duplicate_of));
     }
     if !finding.severity.is_empty() {
         text.push_str(&format!(" severity={}", finding.severity));
