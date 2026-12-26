@@ -20,4 +20,4 @@ Use for `scenario = "deployed-app"` (mode `blackbox` or `greybox`) with the `cyb
 8. Record with `finding_save` as suspected, then `validate_finding`. Only a passing positive check with a silent control makes it validated.
 9. Report validated, suspected and not-covered items separately, including skipped ports, databases and endpoints.
 
-See the `recall-first` skill for candidate generation; every candidate is triaged (`triage_save` or `triage_findings`) before replay.
+See the `recall-first` skill for candidate generation; candidates are refuted before replay by a `cyber-triager` or `cyber-validator`. Only use `triage_save` or `triage_findings` if you have them; otherwise save candidates as `suspected` and say in your report that they need triage.

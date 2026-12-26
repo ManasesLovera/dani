@@ -34,4 +34,4 @@ Severity:
 - Use CVSS plus practical context (exposure, auth, data sensitivity, blast radius). Do not inflate by version presence or theoretical chains; do not hide a validated critical because a scanner listed it low.
 - Separate `confirmed`/`validated` findings from `suspected` ones in the report; never present a guess as a fact.
 
-See the `recall-first` skill for candidate generation; every candidate is triaged (`triage_save` or `triage_findings`) before replay.
+See the `recall-first` skill for candidate generation; candidates are refuted before replay by a `cyber-triager` or `cyber-validator`. Only use `triage_save` or `triage_findings` if you have them; otherwise save candidates as `suspected` and say in your report that they need triage.

@@ -2,7 +2,7 @@
 //! it runs. The main chat and every agent each have their own.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -237,9 +237,11 @@ pub struct Conversation {
     pub request_budget: Option<Arc<crate::netguard::RequestBudget>>,
     /// The revision a triage run is limited to; anchoring marks the rest
     /// off-scope.
-    pub triage_diff_base: Option<String>,
+    triage_diff_base: Option<String>,
+    /// The files changed since it, snapshotted once: a triager changes none.
+    triage_changed: Option<BTreeSet<PathBuf>>,
     /// The triager's tool-call budget; None is `TRIAGE_TOOL_CALLS`.
-    pub triage_max_calls: Option<u32>,
+    triage_max_calls: Option<u32>,
     triage_calls: u32,
     /// Pinned shell approval rules: trusted engagement rules united with the
     /// global `[approval]` config. `Some(Err)` caches a fail-closed error.
@@ -320,6 +322,7 @@ impl Conversation {
             cyber_guard: None,
             request_budget: None,
             triage_diff_base: None,
+            triage_changed: None,
             triage_max_calls: None,
             triage_calls: 0,
             cyber_rules: None,
@@ -1815,12 +1818,13 @@ impl Conversation {
             }
         };
         let source = self.agent.as_ref().map(|agent| agent.name.clone()).unwrap_or_default();
-        let result = self.cyber_guard().and_then(|guard| {
+        let result = self.snapshot_triage_diff().and_then(|()| {
+            let guard = self.cyber_guard()?;
             crate::triage::save(
                 &self.cwd,
                 input,
                 guard.scope(),
-                self.triage_diff_base.as_deref(),
+                self.triage_changed.as_ref(),
                 &source,
             )
         });
@@ -1830,6 +1834,22 @@ impl Conversation {
         }
         self.push_tool_result(result);
         self.advance_tools();
+    }
+
+    /// Sets what a lead asked of this triager.
+    pub fn limit_triage(&mut self, diff_base: Option<String>, max_calls: Option<u32>) {
+        self.triage_diff_base = diff_base;
+        self.triage_changed = None;
+        self.triage_max_calls = max_calls;
+    }
+
+    fn snapshot_triage_diff(&mut self) -> Result<(), String> {
+        if self.triage_changed.is_none()
+            && let Some(base) = &self.triage_diff_base
+        {
+            self.triage_changed = Some(crate::triage::changed_files(&self.cwd, base)?);
+        }
+        Ok(())
     }
 
     /// The triager is read-only, offline and bounded, whatever a replaced
@@ -4037,6 +4057,47 @@ mod tests {
         chat.sandbox_path = Some(root.join("nothing").into_os_string());
         let result = run(&mut chat, ToolCall::ValidateFinding { id: "F-001".into() });
         assert!(!result.contains("passed"), "{result}");
+    }
+
+    #[test]
+    fn a_triage_run_snapshots_its_diff_once() {
+        let project = crate::sandbox::test_support::temp_dir("conv-triage-diff");
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .current_dir(&project)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-qm", "base", "--allow-empty"]);
+        import_root_scope(&project, "mode = \"source\"\n");
+        let store = crate::engagement::Store::open(&project).unwrap();
+        for title in ["one", "two"] {
+            let draft = crate::engagement::FindingDraft {
+                title: title.into(),
+                vuln_class: "xss".into(),
+                target: "repository".into(),
+                description: "d".into(),
+                ..Default::default()
+            };
+            store.save_finding(None, draft).unwrap();
+        }
+        let mut chat = cyber_chat(&project, None, "cyber-validator");
+        chat.limit_triage(Some("HEAD".into()), None);
+        for id in ["F-001", "F-002"] {
+            let verdict = serde_json::json!({
+                "id": id, "verdict": "needs-validation", "reason": "r", "attacker": "a",
+                "victim": "v", "trust_boundary": "b", "preconditions": "none",
+                "attacker_influenced": "yes"});
+            let call = crate::tools::Block::native("triage_save", &verdict.to_string(), false);
+            chat.run_tool(call.call.unwrap());
+            assert!(last_tool(&chat).contains("Triaged"), "{}", last_tool(&chat));
+            // Without the cached set, the next save would need git again.
+            let _ = std::fs::remove_dir_all(project.join(".git"));
+        }
     }
 
     #[test]

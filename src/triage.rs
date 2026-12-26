@@ -178,7 +178,7 @@ impl TriageInput {
         finding: &Finding,
         all: &[Finding],
         anchoring: Anchoring,
-        new_only: bool,
+        unchanged: bool,
         source: &str,
     ) -> Result<TriageRecord, String> {
         let verdict = TriageVerdict::parse(&self.verdict)?;
@@ -201,11 +201,9 @@ impl TriageInput {
                 ));
             }
             let category = category.ok_or("a refutation needs a category")?;
-            if category == RefuteCategory::PreExisting
-                && (!new_only || anchoring == Anchoring::InDiff)
-            {
-                return Err("pre-existing refutes only code outside a reviewed diff, when the \
-                            review is limited to new issues"
+            if category == RefuteCategory::PreExisting && !unchanged {
+                return Err("pre-existing refutes only a file left unchanged by the reviewed \
+                            diff, when the review is limited to new issues"
                     .to_string());
             }
             if category == RefuteCategory::Duplicate {
@@ -240,16 +238,15 @@ impl TriageInput {
 }
 
 /// Records the verdict of `triage_save` and returns the tool result. `scope`
-/// is the pinned network scope (None for a source audit) and `diff_base` the
-/// revision the review is limited to, if any.
+/// is the pinned network scope (None for a source audit) and `changed` the
+/// `changed_files` of a review limited to a diff.
 pub fn save(
     cwd: &Path,
     input: &TriageInput,
     scope: Option<&Scope>,
-    diff_base: Option<&str>,
+    changed: Option<&BTreeSet<PathBuf>>,
     source: &str,
 ) -> Result<String, String> {
-    let changed = diff_base.map(|base| changed_files(cwd, base)).transpose()?;
     let finding = Store::open(cwd)?.update_triage(&input.id, |finding, all| {
         if finding.triage.as_ref().is_some_and(|t| t.operator_override.is_some()) {
             return Err(format!(
@@ -257,8 +254,11 @@ pub fn save(
                 finding.id
             ));
         }
-        let anchoring = anchor(finding, cwd, scope, changed.as_ref());
-        input.record(finding, all, anchoring, diff_base.is_some(), source)
+        let anchoring = anchor(finding, cwd, scope, changed);
+        let unchanged = changed.is_some_and(|changed| {
+            local_file(finding, cwd).is_some_and(|file| file.is_file() && !changed.contains(&file))
+        });
+        input.record(finding, all, anchoring, unchanged, source)
     })?;
     let record = finding.triage.as_ref().ok_or("triage was not stored")?;
     Ok(format!(
@@ -328,7 +328,7 @@ pub fn validation_gate(finding: &Finding) -> Result<(), String> {
 }
 
 /// Absolute paths of the files that differ between `base` and the working tree.
-fn changed_files(cwd: &Path, base: &str) -> Result<BTreeSet<PathBuf>, String> {
+pub fn changed_files(cwd: &Path, base: &str) -> Result<BTreeSet<PathBuf>, String> {
     let repo = crate::baseline::Repo::open(cwd)?.ok_or("diff_base needs a git repository")?;
     let base = repo.commit(base)?;
     let now = repo.snapshot()?;
@@ -348,6 +348,17 @@ fn endpoint_file(endpoint: &str) -> Option<&str> {
     Path::new(file).extension().map(|_| file)
 }
 
+/// The absolute path of the project file the endpoint names, if it is one that
+/// stays inside `cwd`. It need not exist: the diff may have deleted it.
+fn local_file(finding: &Finding, cwd: &Path) -> Option<PathBuf> {
+    let relative = Path::new(endpoint_file(&finding.endpoint)?);
+    let inside = relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    let root = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    inside.then(|| root.join(relative.components().collect::<PathBuf>()))
+}
+
 /// Anchors a candidate without any network access. What cannot be told apart
 /// stays in scope, so nothing is deprioritized by guesswork.
 pub fn anchor(
@@ -356,28 +367,26 @@ pub fn anchor(
     scope: Option<&Scope>,
     changed: Option<&BTreeSet<PathBuf>>,
 ) -> Anchoring {
+    let file = local_file(finding, cwd);
     if let Some(scope) = scope {
-        return if on_target(scope, &finding.target) {
-            Anchoring::OnTarget
-        } else {
-            Anchoring::OffScope
+        if !on_target(scope, &finding.target) {
+            return Anchoring::OffScope;
+        }
+        // A URL path such as `api/users.json` is no file of this project.
+        return match (changed, file) {
+            (Some(changed), Some(file)) if changed.contains(&file) => Anchoring::InDiff,
+            (Some(_), Some(file)) if file.is_file() => Anchoring::OffScope,
+            _ => Anchoring::OnTarget,
         };
     }
-    let Some(file) = endpoint_file(&finding.endpoint) else {
+    if endpoint_file(&finding.endpoint).is_none() {
         return Anchoring::InScope;
-    };
-    let relative = Path::new(file);
-    if relative.components().any(|part| !matches!(part, Component::Normal(_) | Component::CurDir)) {
-        return Anchoring::OffScope;
     }
-    let Some(changed) = changed else {
-        return Anchoring::InScope;
-    };
-    let root = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    if changed.contains(&root.join(relative.components().collect::<PathBuf>())) {
-        Anchoring::InDiff
-    } else {
-        Anchoring::OffScope
+    match (file, changed) {
+        (None, _) => Anchoring::OffScope,
+        (Some(_), None) => Anchoring::InScope,
+        (Some(file), Some(changed)) if changed.contains(&file) => Anchoring::InDiff,
+        (Some(_), Some(_)) => Anchoring::OffScope,
     }
 }
 
@@ -527,8 +536,9 @@ mod tests {
         save_candidate(&cwd, "old", "old.rs:1");
         save_candidate(&cwd, "new", "new.rs:1");
 
+        let changed = changed_files(&cwd, "HEAD").unwrap();
         for id in ["F-001", "F-002"] {
-            save(&cwd, &input(id, "needs-validation", None), None, Some("HEAD"), "t").unwrap();
+            save(&cwd, &input(id, "needs-validation", None), None, Some(&changed), "t").unwrap();
         }
         let store = Store::open(&cwd).unwrap();
         let old = store.finding("F-001").unwrap();
@@ -538,5 +548,35 @@ mod tests {
         assert_eq!(new.triage.as_ref().unwrap().anchoring, Anchoring::InDiff);
         assert!(validation_gate(&new).is_ok());
         assert!(validation_gate(&requeue(&cwd, "F-001", "in scope after all").unwrap()).is_ok());
+
+        // A targeted engagement honours the diff too.
+        let scope = crate::scope::parse_engagement(
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"app.test\"]\n",
+        )
+        .unwrap()
+        .scope;
+        let at = |target: &str, endpoint: &str| {
+            let finding = Finding {
+                target: target.into(),
+                endpoint: endpoint.into(),
+                ..Default::default()
+            };
+            anchor(&finding, &cwd, Some(&scope), Some(&changed))
+        };
+        assert_eq!(at("app.test", "new.rs:1"), Anchoring::InDiff);
+        assert_eq!(at("app.test", "old.rs:1"), Anchoring::OffScope);
+        assert_eq!(at("app.test", "/login"), Anchoring::OnTarget);
+        assert_eq!(at("app.test", "api/users.json"), Anchoring::OnTarget);
+        assert_eq!(at("other.test", "new.rs:1"), Anchoring::OffScope);
+
+        // Only a file proven unchanged is pre-existing.
+        save_candidate(&cwd, "changed", "new.rs:2");
+        save_candidate(&cwd, "no file", "");
+        save_candidate(&cwd, "unchanged", "old.rs:2");
+        for (id, accepted) in [("F-003", false), ("F-004", false), ("F-005", true)] {
+            let refuted = input(id, "refuted", Some("pre-existing"));
+            let saved = save(&cwd, &refuted, Some(&scope), Some(&changed), "t");
+            assert_eq!(saved.is_ok(), accepted, "{id}: {saved:?}");
+        }
     }
 }

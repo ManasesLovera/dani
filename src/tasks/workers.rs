@@ -16,6 +16,8 @@ use crate::tools::{ToolCall, TriageSpec, WorkerSpec};
 
 /// Workers one lead may start over its whole life.
 const MAX_WORKERS_PER_LEAD: usize = 8;
+/// Triagers have their own allowance, so a full fan-out can still be triaged.
+const MAX_TRIAGERS_PER_LEAD: usize = 8;
 const DEFAULT_MAX_TIME_SECS: u64 = 600;
 const DEFAULT_MAX_REQUESTS: u64 = 100;
 const MAX_ENDPOINTS: usize = 32;
@@ -222,7 +224,7 @@ impl Board {
         main: &Conversation,
     ) -> Result<String, String> {
         let lead = self.tasks[index].id;
-        let started = self.workers_of(lead).count();
+        let started = self.workers_of(lead).filter(|(_, worker)| worker.triage.is_none()).count();
         if specs.is_empty() || started + specs.len() > MAX_WORKERS_PER_LEAD {
             return Err(format!(
                 "a lead starts 1 to {MAX_WORKERS_PER_LEAD} workers in total; {started} started"
@@ -395,8 +397,9 @@ impl Board {
         main: &Conversation,
     ) -> Result<String, String> {
         let lead = self.tasks[index].id;
-        if self.workers_of(lead).count() >= MAX_WORKERS_PER_LEAD {
-            return Err(format!("a lead starts at most {MAX_WORKERS_PER_LEAD} workers in total"));
+        let triagers = self.workers_of(lead).filter(|(_, worker)| worker.triage.is_some()).count();
+        if triagers >= MAX_TRIAGERS_PER_LEAD {
+            return Err(format!("a lead starts at most {MAX_TRIAGERS_PER_LEAD} triagers in total"));
         }
         let cwd = match &self.tasks[index].step().chat {
             Some(chat) => chat.cwd.clone(),

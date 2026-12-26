@@ -545,8 +545,7 @@ impl Task {
             chat.request_budget = Some(Arc::new(crate::netguard::RequestBudget::new(max)));
         }
         if let Some(triage) = triage {
-            chat.triage_diff_base = triage.diff_base;
-            chat.triage_max_calls = triage.max_tool_calls;
+            chat.limit_triage(triage.diff_base, triage.max_tool_calls);
         }
         chat.mode_override = Some(main.mode());
         chat.send_prompt(text, Vec::new(), timestamp());
@@ -7432,6 +7431,35 @@ pub mod tests {
         let finding = store.finding("F-001").unwrap();
         let triage = finding.triage.expect("triage stored");
         assert_eq!(triage.verdict, crate::triage::TriageVerdict::Refuted);
+        assert_eq!(app.board.tasks[0].step().report.as_deref(), Some("final report"));
+    }
+
+    #[test]
+    fn a_full_worker_fan_out_can_still_be_triaged() {
+        let shards: Vec<_> = (0..8).map(|n| shard("xss", &format!("/{n}"))).collect();
+        let (mut app, _, _) = cyber_app("triage-full", 1, move |who, last| {
+            if who.starts_with("cyber-worker") {
+                let finding = json!({"title": who, "vuln_class": "xss", "target": "app.test",
+                                     "endpoint": "/a", "description": "d"});
+                return match last.contains("Shard:") {
+                    true => tool_call("finding_save", finding),
+                    false => "done".to_string(),
+                };
+            }
+            if who.starts_with("cyber-triager") {
+                return "triaged".to_string();
+            }
+            // The triager's digest also says that all workers have ended.
+            if last.contains("[triage of ") {
+                "final report".to_string()
+            } else if last.contains("All workers have ended") {
+                tool_call("triage_findings", json!({}))
+            } else {
+                lead_script(last, &shards)
+            }
+        });
+        create(&mut app, &[("audit", &["cyber"], None)]);
+        run_until(&mut app, |app| app.board.tasks.len() == 10 && settled(app));
         assert_eq!(app.board.tasks[0].step().report.as_deref(), Some("final report"));
     }
 

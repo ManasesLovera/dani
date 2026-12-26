@@ -22,4 +22,4 @@ Use for the `source-audit` scenario (`scenario = "source-audit"` in the engageme
 
 Exit criteria: every in-scope entry point has an authz review and a class coverage entry; every reported finding has evidence and a proof or a clear suspected label.
 
-See the `recall-first` skill for candidate generation; every candidate is triaged (`triage_save` or `triage_findings`) before replay.
+See the `recall-first` skill for candidate generation; candidates are refuted before replay by a `cyber-triager` or `cyber-validator`. Only use `triage_save` or `triage_findings` if you have them; otherwise save candidates as `suspected` and say in your report that they need triage.
