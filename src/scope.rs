@@ -61,7 +61,7 @@ pub struct Engagement {
 }
 
 /// A host entry in `allowed_hosts` or `excluded_hosts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HostRule {
     /// Exact hostname (normalized: lowercase, no trailing dot).
     Exact(String),
@@ -91,6 +91,16 @@ impl HostRule {
             HostRule::Ip(rule) => *rule == ip,
             HostRule::Cidr { network, prefix } => cidr_contains(*network, *prefix, ip),
             HostRule::Exact(_) | HostRule::Wildcard(_) => false,
+        }
+    }
+
+    /// Human-readable form for prompt scope summaries.
+    pub fn display(&self) -> String {
+        match self {
+            HostRule::Exact(host) => host.clone(),
+            HostRule::Wildcard(suffix) => format!("*.{suffix}"),
+            HostRule::Ip(ip) => ip.to_string(),
+            HostRule::Cidr { network, prefix } => format!("{network}/{prefix}"),
         }
     }
 }
@@ -273,6 +283,87 @@ impl Scope {
         let path = self.check_path(path)?;
         self.check_method(method)?;
         Ok((normalized, path))
+    }
+
+    /// A short, bounded, deterministic description of the authorized scope,
+    /// injected into cyber prompts so the model states it before testing.
+    pub fn summary_text(&self) -> String {
+        fn list(items: Vec<String>) -> String {
+            let total = items.len();
+            let mut shown: Vec<String> = items.into_iter().take(16).collect();
+            if total > shown.len() {
+                shown.push(format!("+{} more", total - shown.len()));
+            }
+            shown.join(", ")
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !self.allowed_hosts.is_empty() {
+            parts.push(format!(
+                "allowed_hosts = [{}]",
+                list(self.allowed_hosts.iter().map(HostRule::display).collect())
+            ));
+        }
+        if !self.allowed_domains.is_empty() {
+            parts.push(format!(
+                "allowed_domains = [{}]",
+                list(self.allowed_domains.clone())
+            ));
+        }
+        if !self.excluded_hosts.is_empty() {
+            parts.push(format!(
+                "excluded_hosts = [{}]",
+                list(self.excluded_hosts.iter().map(HostRule::display).collect())
+            ));
+        }
+        if !self.ports.is_empty() {
+            let ports: Vec<String> = self
+                .ports
+                .iter()
+                .map(|(start, end)| {
+                    if start == end {
+                        start.to_string()
+                    } else {
+                        format!("{start}-{end}")
+                    }
+                })
+                .collect();
+            parts.push(format!("ports = [{}]", list(ports)));
+        }
+        if !self.paths.is_empty() {
+            parts.push(format!("paths = [{}]", list(self.paths.clone())));
+        }
+        if !self.methods.is_empty() {
+            parts.push(format!("methods = [{}]", list(self.methods.clone())));
+        }
+        if let Some(rate) = self.max_rate {
+            parts.push(format!("max_rate = {rate}/s"));
+        }
+        if let Some(concurrency) = self.max_concurrency {
+            parts.push(format!("max_concurrency = {concurrency}"));
+        }
+        if let Some(time) = self.max_time {
+            parts.push(format!("max_time = {}s", time.as_secs()));
+        }
+        if let Some(requests) = self.max_requests {
+            parts.push(format!("max_requests = {requests}"));
+        }
+        if let Some(calls) = self.max_tool_calls {
+            parts.push(format!("max_tool_calls = {calls}"));
+        }
+        if let Some(tokens) = self.max_tokens {
+            parts.push(format!("max_tokens = {tokens}"));
+        }
+        if let Some(burst) = self.max_burst {
+            parts.push(format!("max_burst = {burst}"));
+        }
+        if let Some(jitter) = self.jitter_ms {
+            parts.push(format!("jitter_ms = {jitter}"));
+        }
+        if parts.is_empty() {
+            "no scope restrictions".to_string()
+        } else {
+            parts.join("; ")
+        }
     }
 }
 
@@ -2085,5 +2176,50 @@ methods = ["POST"]"#,
         )
         .unwrap_err();
         assert!(unknown.contains("extra"), "{unknown}");
+    }
+
+    #[test]
+    fn summary_text_is_deterministic_and_bounded() {
+        let mut scope = Scope::default();
+        for index in 0..20 {
+            scope.allowed_hosts.push(HostRule::Exact(format!("host{index}.example")));
+        }
+        scope.allowed_domains = vec!["example.com".into()];
+        scope.excluded_hosts = vec![HostRule::Wildcard("internal.example".into())];
+        scope.ports = vec![(80, 80), (443, 443), (8000, 8100)];
+        scope.paths = vec!["/api/*".into()];
+        scope.methods = vec!["GET".into(), "POST".into()];
+        scope.max_rate = Some(5.0);
+        scope.max_concurrency = Some(4);
+        scope.max_time = Some(Duration::from_secs(5400));
+        scope.max_requests = Some(100);
+        scope.max_tool_calls = Some(20);
+        scope.max_tokens = Some(5000);
+        let text = scope.summary_text();
+        assert_eq!(text, scope.summary_text());
+        for needle in [
+            "allowed_hosts = [host0.example, host1.example",
+            "+4 more]",
+            "allowed_domains = [example.com]",
+            "excluded_hosts = [*.internal.example]",
+            "ports = [80, 443, 8000-8100]",
+            "paths = [/api/*]",
+            "methods = [GET, POST]",
+            "max_rate = 5/s",
+            "max_concurrency = 4",
+            "max_time = 5400s",
+            "max_requests = 100",
+            "max_tool_calls = 20",
+            "max_tokens = 5000",
+        ] {
+            assert!(text.contains(needle), "summary lacks {needle:?}: {text}");
+        }
+        assert!(text.len() < 1000, "{}", text.len());
+        assert_eq!(Scope::default().summary_text(), "no scope restrictions");
+        assert_eq!(HostRule::Ip("203.0.113.10".parse().unwrap()).display(), "203.0.113.10");
+        assert_eq!(
+            HostRule::Cidr { network: "2001:db8::".parse().unwrap(), prefix: 32 }.display(),
+            "2001:db8::/32"
+        );
     }
 }

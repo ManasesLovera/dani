@@ -73,9 +73,10 @@ enum Phase {
 
 pub struct Step {
     /// Who does it. The built-in roles (`coder`, `reviewer`, `general`,
-    /// `planner`, `cyber`) share per-provider caps; other agents run one at a
-    /// time per worker key. `coder#2` is a second worker that follows the
-    /// `coder` definition, `coder@glm-5.4` one on that model.
+    /// `planner`, `cyber`, `cyber-worker`, `cyber-validator`) share
+    /// per-provider caps; other agents run one at a time per worker key.
+    /// `coder#2` is a second worker that follows the `coder` definition,
+    /// `coder@glm-5.4` one on that model.
     pub worker: String,
     def: AgentDef,
     pub chat: Option<Conversation>,
@@ -170,7 +171,7 @@ fn slot_role(worker: &str) -> Option<SlotRole> {
         "reviewer" => Some(SlotRole::Review),
         "general" => Some(SlotRole::General),
         "planner" => Some(SlotRole::Planner),
-        "cyber" => Some(SlotRole::Cyber),
+        "cyber" | "cyber-worker" | "cyber-validator" => Some(SlotRole::Cyber),
         _ => None,
     }
 }
@@ -434,6 +435,8 @@ impl Task {
                 prompt: def.prompt.clone(),
                 tools: def.tools.clone(),
                 profile: def.profile.clone(),
+                sandbox: def.sandbox,
+                permission: def.permission,
             });
             chat
         });
@@ -640,6 +643,8 @@ fn reuse_step(mut old: Step, fresh: Step, explicit: bool) -> Step {
             prompt: old.def.prompt.clone(),
             tools: old.def.tools.clone(),
             profile: old.def.profile.clone(),
+            sandbox: old.def.sandbox,
+            permission: old.def.permission,
         });
     }
     old
@@ -2604,6 +2609,8 @@ impl ChatState {
             prompt: def.prompt.clone(),
             tools: def.tools.clone(),
             profile: def.profile.clone(),
+            sandbox: def.sandbox,
+            permission: def.permission,
         });
         chat
     }
@@ -2709,6 +2716,8 @@ impl Board {
                         worktree: false,
                         review: false,
                         profile: None,
+                        sandbox: None,
+                        permission: None,
                     });
                 if def.model.is_none()
                     && let Some(id) = &step.model_id
@@ -6639,6 +6648,8 @@ pub mod tests {
             prompt: def.prompt.clone(),
             tools: def.tools.clone(),
             profile: def.profile.clone(),
+            sandbox: def.sandbox,
+            permission: def.permission,
         });
         chat.sandbox_prompt = Some(crate::tools::ToolCall::Bash { command: "echo hi".into() });
         chat.sandbox_consent = crate::sandbox::Consent::Stopped;
@@ -6787,4 +6798,60 @@ pub mod tests {
         crate::governor::clear_engagement_stop(&state, &project).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn agent_profile_sandbox_permission_and_tools_reach_task_step_conversation() {
+        let dir = std::env::temp_dir().join(format!("dani-tasks-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            sandbox: crate::config::SandboxSettings {
+                runtime: Some("host".into()),
+                image: None,
+            },
+            ..crate::config::Config::default()
+        };
+        crate::config::save(&config).unwrap();
+
+        let (mut app, _asked) = app(|who, _| Ok(format!("{who} done")));
+        app.provider = ProviderId::Claude;
+        app.model = catalog::default_model(ProviderId::Claude).id;
+        app.cwd = dir.clone();
+        app.chat.cwd = dir.clone();
+        app.board.home = dir.join("trees");
+        let worker = app
+            .board
+            .defs
+            .iter_mut()
+            .find(|def| def.name == "cyber-worker")
+            .expect("cyber-worker agent");
+        worker.sandbox = Some(crate::sandbox::RuntimeChoice::Docker);
+        worker.permission = Some(crate::agents::PermissionMode::Manual);
+        let expected_tools = worker.tools.clone();
+        assert!(!expected_tools.contains(&"validate_finding"));
+
+        assert!(
+            create(&mut app, &[("audit", &["cyber-worker"], None)]).starts_with("Started"),
+            "task must be created"
+        );
+        run_until(&mut app, settled);
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Done, "{}", task.note);
+        let chat = task.steps[0].chat.as_ref().expect("step conversation");
+        let agent = chat.agent.as_ref().expect("agent role");
+        assert_eq!(agent.name, "cyber-worker");
+        assert_eq!(agent.profile.as_deref(), Some("cyber-worker"));
+        assert!(agent.is_cyber_profile());
+        assert_eq!(agent.sandbox, Some(crate::sandbox::RuntimeChoice::Docker));
+        assert_eq!(agent.permission, Some(crate::agents::PermissionMode::Manual));
+        assert_eq!(agent.tools, expected_tools);
+        assert_eq!(chat.mode(), "manual", "the agent permission overrides the main chat mode");
+        assert!(chat.system_prompt().contains("Read and declare scope"));
+        assert!(app.chat.mode() == "auto", "the main chat keeps its own mode");
+
+        if let Some(path) = crate::config::config_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

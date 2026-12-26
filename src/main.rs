@@ -1,50 +1,3 @@
-mod agents;
-mod app;
-mod approval;
-mod auth;
-mod baseline;
-mod catalog;
-mod claude_view;
-mod compact;
-mod config;
-mod conversation;
-mod engagement;
-mod governor;
-mod guard;
-mod herdr;
-mod images;
-mod input;
-mod input_box;
-mod llm;
-mod logo;
-mod markdown;
-mod netguard;
-mod process;
-mod question;
-mod question_view;
-mod ratelimit;
-mod rules;
-mod secrets;
-mod runner;
-mod sandbox;
-mod scope;
-mod selection;
-mod skills;
-mod session_picker;
-mod shellparse;
-mod sessions;
-mod sidebar;
-mod tasks;
-mod theme;
-mod toolchain;
-mod tools;
-mod ui;
-mod untrusted;
-mod usage;
-mod viewer;
-mod voice;
-mod workspace;
-
 use std::io::{self, Write, stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -60,8 +13,12 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 
-use app::App;
-use input::{InputEvent, MouseInput, MouseKind};
+use dani::app::App;
+use dani::input::{InputEvent, MouseInput, MouseKind};
+use dani::{
+    auth, catalog, config, display_path, governor, herdr, input, llm, process, rules, runner,
+    scope, secrets, ui, viewer,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "dani", version, about = "Rust coding-agent harness")]
@@ -455,20 +412,6 @@ fn run_cyber_command(action: CyberAction) -> Result<(), String> {
             }
         }
     }
-}
-
-/// Shortens the home directory prefix to `~` for display.
-pub fn display_path(abs: &std::path::Path) -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        if let Ok(rest) = abs.strip_prefix(&home) {
-            return if rest.as_os_str().is_empty() {
-                "~/".to_string()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
-    }
-    abs.display().to_string()
 }
 
 /// What the event loop waits for.
