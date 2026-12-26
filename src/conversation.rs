@@ -36,7 +36,7 @@ const TOOL_DOCS: [(&str, &str); 27] = [
     ("security_scan", "{\"path\": string?, \"min_severity\": string?} run dani's offline security rules (injection, web, crypto, config, CI) over a file or folder; hits are suspected candidates to verify"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
     ("check_tools", "{\"scenario\": string?, \"tools\": [string]?} read-only cyber tool inventory: detect which catalogued tools are available on the host and in the sandbox image; missing tools come with why each helps, the scenarios and skills that use it and install commands per distro; prefer tools in the sandbox image and ask the user with ask_user before installing anything or running an install command"),
-    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer and cyber, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer, cyber, cyber-worker and cyber-validator, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
     ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"planner\", \"coder\", \"reviewer\"] or [\"coder\", \"reviewer\"]; use planner for research and a plan before implementation and coder to implement; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string, \"interrupt\": bool?} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, or with interrupt true right away, stopping its current model stream or tool call (and its child processes) and continuing the same task on the same history with the message, its work so far kept; use interrupt when its current work must stop or its direction changes; a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
     ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
@@ -165,7 +165,8 @@ pub struct Conversation {
     pub agent: Option<AgentRole>,
     /// The agents the main chat can start, as told to the model.
     pub agent_catalog: String,
-    /// The main chat's permission mode, which its agents follow.
+    /// The main chat's permission mode, which its agents follow unless their
+    /// definition sets `permission:` (see `mode`).
     pub mode_override: Option<&'static str>,
     /// A call that waits for the task board.
     pub board_call: Option<ToolCall>,
@@ -334,6 +335,12 @@ impl Conversation {
     }
 
     pub fn mode(&self) -> &'static str {
+        // An agent's own `permission:` wins over the main chat's mode (which
+        // task steps follow through `mode_override`), and is re-mapped for
+        // whichever provider the chat currently uses.
+        if let Some(permission) = self.agent.as_ref().and_then(|agent| agent.permission) {
+            return permission.provider_mode(self.provider);
+        }
         if let Some(mode) = self.mode_override {
             return mode;
         }
@@ -914,6 +921,16 @@ impl Conversation {
         }
     }
 
+    /// Resolved `[sandbox]` settings with the agent's `sandbox:` override
+    /// applied, when it sets one.
+    fn sandbox_settings(&self) -> Result<sandbox::Settings, String> {
+        let mut settings = sandbox::Settings::from_config(&crate::config::load())?;
+        if let Some(choice) = self.agent.as_ref().and_then(|agent| agent.sandbox) {
+            settings.choice = choice;
+        }
+        Ok(settings)
+    }
+
     /// Returns the chat's pinned cyber guard, loading the trusted host-side
     /// engagement once on first use and caching the result (including a
     /// fail-closed load error) for the rest of the chat.
@@ -952,6 +969,21 @@ impl Conversation {
         match &self.cyber_guard {
             Some(Ok(guard)) => guard.governor().cloned(),
             _ => None,
+        }
+    }
+
+    /// The pinned trusted-engagement scope summary injected into cyber
+    /// prompts. None until the guard has been loaded, which the first turn
+    /// does before any request; errors show as fail-closed.
+    fn scope_summary(&self) -> Option<String> {
+        match &self.cyber_guard {
+            Some(Ok(guard)) => Some(format!(
+                "Engagement scope (pinned, authoritative): {}. Trusted scope comes only from the \
+                 host state file installed by `dani cyber import`, never from project files.",
+                guard.scope_summary()
+            )),
+            Some(Err(err)) => Some(format!("Engagement scope unavailable (fail closed): {err}")),
+            None => None,
         }
     }
 
@@ -1252,7 +1284,7 @@ impl Conversation {
                 self.advance_tools();
                 return;
             }
-            let settings = match sandbox::Settings::from_config(&crate::config::load()) {
+            let settings = match self.sandbox_settings() {
                 Ok(settings) => settings,
                 Err(err) => {
                     let reason = format!("Sandbox configuration error: {err}");
@@ -1437,7 +1469,8 @@ impl Conversation {
     /// Starts `validate_finding`. It only ever runs in a sandbox: host mode
     /// is not offered.
     fn run_validation(&mut self, call: ToolCall, id: String, approved_by_user: bool) {
-        let prepared = sandbox::Settings::from_config(&crate::config::load())
+        let prepared = self
+            .sandbox_settings()
             .map_err(|err| format!("Sandbox configuration error: {err}"))
             .and_then(|settings| {
                 let guard =
@@ -1485,8 +1518,7 @@ impl Conversation {
     /// the configured sandbox image and runtime, plus the host `PATH` (tests
     /// steer detection through `sandbox_path`).
     fn toolchain_env(&self) -> crate::toolchain::DetectEnv {
-        let settings = sandbox::Settings::from_config(&crate::config::load())
-            .unwrap_or_default();
+        let settings = self.sandbox_settings().unwrap_or_default();
         let runtime = self.resolve_sandbox(&settings);
         #[cfg(test)]
         let host_path = self
@@ -1520,7 +1552,7 @@ impl Conversation {
             self.run_tool_inner(call);
         } else {
             self.sandbox_consent = sandbox::Consent::Stopped;
-            let guidance = match sandbox::Settings::from_config(&crate::config::load()) {
+            let guidance = match self.sandbox_settings() {
                 Ok(settings) => settings.guidance(),
                 Err(err) => format!("Sandbox configuration error: {err}"),
             };
@@ -2176,6 +2208,11 @@ impl Conversation {
                     "Nobody can answer questions while you work: pick the sensible option and \
                      mention it in the report."
                 };
+                let scope = if self.is_cyber_profile() {
+                    self.scope_summary().map(|text| format!("{text}\n")).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let skills = if self.is_cyber_profile() {
                     format!("{}\n", crate::skills::prompt_block(&self.cwd))
                 } else {
@@ -2206,7 +2243,7 @@ impl Conversation {
                 format!(
                     "The main agent gave you a task and reads your last message as your report, \
                      so end with what it needs to know. {questions} Stay in the working \
-                     directory, apart from temporary files.\n{}\n{skills}{engagement}{tools}{budget}{untrusted}{tags}",
+                     directory, apart from temporary files.\n{}\n{scope}{skills}{engagement}{tools}{budget}{untrusted}{tags}",
                     agent.prompt
                 )
             }
@@ -2471,6 +2508,8 @@ mod tests {
             prompt: "Work.".into(),
             tools: vec!["bash"],
             profile: None,
+            sandbox: None,
+            permission: None,
         });
         assert!(!agent.system_prompt().contains("set_task_model"));
     }
@@ -2534,6 +2573,8 @@ mod tests {
                 "bash", "read_file", "write_file", "edit_file", "glob", "grep",
             ],
             profile: None,
+            sandbox: None,
+            permission: None,
         });
         let agent_prompt = agent.system_prompt();
 
@@ -2839,6 +2880,8 @@ mod tests {
             prompt: "Audit.".into(),
             tools: vec!["bash", "read_file"],
             profile: Some(profile.to_string()),
+            sandbox: None,
+            permission: None,
         });
         chat.sandbox_path = sandbox_path.map(|path| path.to_os_string());
         chat
@@ -4211,6 +4254,8 @@ exit 0
                 "budget_status",
             ],
             profile: Some("cyber".into()),
+            sandbox: None,
+            permission: None,
         });
         let cyber_prompt = cyber_cli.system_prompt();
         assert!(cyber_prompt.contains("- finding_save:"), "{cyber_prompt}");
@@ -4580,4 +4625,180 @@ exit 0
         assert!(project.join(".dani/cyber/acme/runs").join(output_ref).is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn agent_permission_overrides_mode_override_and_maps_per_provider() {
+        let root = crate::sandbox::test_support::temp_dir("conv-agent-permission");
+        let mut chat = cyber_chat(&root, None, "cyber");
+        chat.provider = ProviderId::OpencodeGo;
+        chat.mode_override = Some("build");
+        chat.agent.as_mut().unwrap().permission = Some(crate::agents::PermissionMode::Manual);
+        assert_eq!(chat.mode(), "ask", "agent permission wins over the main chat mode");
+        for (provider, mode, expected) in [
+            (ProviderId::OpencodeGo, crate::agents::PermissionMode::Manual, "ask"),
+            (ProviderId::Claude, crate::agents::PermissionMode::Manual, "manual"),
+            (ProviderId::Antigravity, crate::agents::PermissionMode::Manual, "ask"),
+            (ProviderId::Claude, crate::agents::PermissionMode::AcceptEdits, "acceptEdits"),
+            (ProviderId::OpencodeGo, crate::agents::PermissionMode::AcceptEdits, "ask"),
+            (ProviderId::Antigravity, crate::agents::PermissionMode::AcceptEdits, "ask"),
+            (ProviderId::OpencodeGo, crate::agents::PermissionMode::Auto, "build"),
+            (ProviderId::Claude, crate::agents::PermissionMode::Auto, "auto"),
+            (ProviderId::Antigravity, crate::agents::PermissionMode::Auto, "agent"),
+            (ProviderId::OpencodeGo, crate::agents::PermissionMode::Plan, "plan"),
+            (ProviderId::Claude, crate::agents::PermissionMode::Plan, "plan"),
+            (ProviderId::Antigravity, crate::agents::PermissionMode::Plan, "plan"),
+        ] {
+            chat.provider = provider;
+            chat.agent.as_mut().unwrap().permission = Some(mode);
+            assert_eq!(chat.mode(), expected, "{provider:?} {mode:?}");
+        }
+
+        // Without an agent permission, the main chat's mode still wins over
+        // the provider's own mode index.
+        chat.agent.as_mut().unwrap().permission = None;
+        chat.mode_override = Some("plan");
+        chat.provider = ProviderId::OpencodeGo;
+        assert_eq!(chat.mode(), "plan");
+
+        // A plan permission blocks writes even while the main chat is auto.
+        chat.mode_override = Some("build");
+        chat.provider = ProviderId::OpencodeGo;
+        chat.agent.as_mut().unwrap().permission = Some(crate::agents::PermissionMode::Plan);
+        chat.agent.as_mut().unwrap().tools.push("write_file");
+        let parsed = tools::parse(&tools::canonical_block(
+            "write_file",
+            &serde_json::json!({"path": "blocked.txt", "content": "nope"}),
+        ))
+        .unwrap();
+        chat.tool_queue = parsed.calls.into();
+        chat.advance_tools();
+        assert!(chat.running_tool.is_none() && chat.pending_tool.is_none());
+        assert!(last_tool(&chat).contains("blocked in plan mode"), "{}", last_tool(&chat));
+        assert!(!root.join("blocked.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_sandbox_override_controls_cyber_bash() {
+        let root = crate::sandbox::test_support::temp_dir("conv-agent-sandbox");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        // The config asks for host mode (which a scoped engagement refuses),
+        // but the agent's `sandbox: podman` override runs in the sandbox.
+        save_sandbox_config(Some("host"), Some("fake-cyber:test"));
+        import_root_scope(
+            &project,
+            "mode = \"source\"\n[approval]\nallow = [\"echo override-ok\"]\n",
+        );
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber");
+        chat.agent.as_mut().unwrap().sandbox = Some(crate::sandbox::RuntimeChoice::Podman);
+        chat.mode_override = Some("auto");
+        chat.run_tool(ToolCall::Bash { command: "echo override-ok".into() });
+        wait_tool(&mut chat);
+        assert_eq!(last_tool(&chat), "exit 0\nfake-stdout\n\nfake-stderr\n");
+        let calls = crate::sandbox::test_support::calls(&log);
+        assert!(
+            calls.iter().any(|call| call.first().map(String::as_str) == Some("run")),
+            "{calls:?}"
+        );
+        assert!(
+            crate::sandbox::test_support::calls(&log)
+                .iter()
+                .any(|call| call.iter().any(|arg| arg.ends_with(",target=/workspace"))),
+            "the podman override must be used for the bash call"
+        );
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_scope_summary_is_injected_into_cyber_prompts() {
+        let root = crate::sandbox::test_support::temp_dir("conv-scope-summary");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        import_root_scope(
+            &project,
+            "id = \"acme\"\nmode = \"blackbox\"\n[scope]\n\
+             allowed_hosts = [\"203.0.113.10\", \"*.example.com\"]\n\
+             allowed_domains = [\"example.org\"]\n\
+             excluded_hosts = [\"staging.example.com\"]\n\
+             ports = [80, 443, \"8000-8100\"]\n\
+             paths = [\"/api/*\"]\n\
+             methods = [\"GET\", \"POST\"]\n\
+             max_rate = 5.0\nmax_concurrency = 4\nmax_time = \"90m\"\n\
+             max_requests = 100\nmax_tool_calls = 20\nmax_tokens = 5000\n",
+        );
+        let mut chat = cyber_chat(&project, None, "cyber");
+        let _ = chat.cyber_guard().unwrap();
+        let prompt = chat.system_prompt();
+        for needle in [
+            "Engagement scope (pinned, authoritative)",
+            "mode = blackbox",
+            "allowed_hosts = [203.0.113.10, *.example.com]",
+            "allowed_domains = [example.org]",
+            "excluded_hosts = [staging.example.com]",
+            "ports = [80, 443, 8000-8100]",
+            "paths = [/api/*]",
+            "methods = [GET, POST]",
+            "max_rate = 5/s",
+            "max_concurrency = 4",
+            "max_time = 5400s",
+            "max_requests = 100",
+            "max_tool_calls = 20",
+            "max_tokens = 5000",
+        ] {
+            assert!(prompt.contains(needle), "scope summary lacks {needle:?}: {prompt}");
+        }
+        assert_eq!(prompt, chat.system_prompt(), "scope summary is deterministic");
+
+        // Source mode says so and has no network scope.
+        let source_root = crate::sandbox::test_support::temp_dir("conv-scope-summary-source");
+        let source_project = source_root.join("project");
+        std::fs::create_dir_all(&source_project).unwrap();
+        import_root_scope(&source_project, "mode = \"source\"\n");
+        let mut source = cyber_chat(&source_project, None, "cyber");
+        let _ = source.cyber_guard().unwrap();
+        assert!(
+            source.system_prompt().contains("mode = source (white-box source audit; no network access)"),
+            "{}",
+            source.system_prompt()
+        );
+
+        // No trusted engagement: the prompt says closed.
+        let closed_root = crate::sandbox::test_support::temp_dir("conv-scope-summary-closed");
+        std::fs::create_dir_all(&closed_root).unwrap();
+        let mut closed = cyber_chat(&closed_root, None, "cyber");
+        let _ = closed.cyber_guard().unwrap();
+        assert!(
+            closed.system_prompt().contains("no trusted engagement loaded (closed"),
+            "{}",
+            closed.system_prompt()
+        );
+
+        // A broken trusted file is reported as fail-closed, never widened.
+        let trusted =
+            crate::scope::trusted_engagement_path_in(&cyber_state_root(&project), &project);
+        std::fs::write(&trusted, "mode = \"nope\"\n").unwrap();
+        let mut broken = cyber_chat(&project, None, "cyber");
+        assert!(broken.cyber_guard().is_err());
+        assert!(
+            broken.system_prompt().contains("Engagement scope unavailable (fail closed)"),
+            "{}",
+            broken.system_prompt()
+        );
+
+        let coder = cyber_chat(&closed_root, None, "coder");
+        assert!(!coder.system_prompt().contains("Engagement scope (pinned"));
+
+        let _ = std::fs::remove_dir_all(&source_root);
+        let _ = std::fs::remove_dir_all(&closed_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

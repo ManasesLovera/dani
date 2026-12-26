@@ -4934,6 +4934,8 @@ mod governor_ui_tests {
             prompt: "Audit.".into(),
             tools: Vec::new(),
             profile: Some("cyber".into()),
+            sandbox: None,
+            permission: None,
         });
 
         app.run_command("/stop");
