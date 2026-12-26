@@ -50,6 +50,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/app.rs` | `App` state, `handle_key` key handling, commands, provider/mode switching |
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
 | `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`) and `.dani/agents/*.md` files |
+| `src/baseline.rs` | read-only git snapshots, diffs, commit ranges, reviewed-SHA ledger and file classification |
 | `src/sandbox.rs` | container runtime detection (Podman then Docker) and sandboxed commands for cyber profiles |
 | `src/scope.rs` | engagement scope parsing (`engagement.toml`) and host, CIDR, port, path and method matching |
 | `src/rules.rs` | deterministic security rules (`assets/cyber/rules/`), project additions in `.dani/cyber/rules.toml`, `security_scan` tool |

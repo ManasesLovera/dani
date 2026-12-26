@@ -2,6 +2,7 @@ mod agents;
 mod app;
 mod approval;
 mod auth;
+mod baseline;
 mod catalog;
 mod claude_view;
 mod compact;
