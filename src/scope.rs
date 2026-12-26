@@ -994,21 +994,22 @@ fn parse_scope(raw: RawScope) -> Result<Scope, String> {
     scope.target_urls = raw
         .target_urls
         .iter()
-        .map(|url| parse_target_url(&scope, url))
+        .enumerate()
+        .map(|(index, url)| parse_target_url(&scope, index, url))
         .collect::<Result<_, _>>()?;
     Ok(scope)
 }
 
-/// Validates a `target_urls` entry against the rest of the scope.
-fn parse_target_url(scope: &Scope, raw: &str) -> Result<String, String> {
-    let fail = |why: &str| format!("target_urls entry {raw:?}: {why}");
+/// Validates a `target_urls` entry against the rest of the scope. Errors name
+/// the entry by index: its text may hold a credential or token.
+fn parse_target_url(scope: &Scope, index: usize, raw: &str) -> Result<String, String> {
+    let fail = |why: &str| format!("target_urls[{index}]: {why}");
     let mut url = reqwest::Url::parse(raw.trim()).map_err(|err| fail(&err.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(fail("only http and https URLs are allowed"));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        // Not echoing the entry: it holds a credential.
-        return Err("target_urls entries must not embed credentials".to_string());
+        return Err(fail("embedded credentials are not allowed"));
     }
     url.set_fragment(None);
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
@@ -1651,6 +1652,9 @@ max_time = "1h30m"
             ("target_urls = [\"https://app.test:8443/\"]", "port 8443"),
             ("target_urls = [\"ftp://app.test/\"]", "only http and https"),
             ("target_urls = [\"https://u:hunter2@app.test/\"]", "credentials"),
+            ("target_urls = [\"https://u:hunter2@app.test:99999/\"]", "invalid port"),
+            ("target_urls = [\"ftp://u:hunter2@app.test/\"]", "only http and https"),
+            ("target_urls = [\"https://app.test:8443/?token=hunter2\"]", "port 8443"),
             ("max_host_time = \"soon\"", "max_host_time"),
         ] {
             let err = parse_engagement(&body("scenario = \"deployed-app\"\n", extra)).unwrap_err();
