@@ -181,17 +181,26 @@ enum GuardState {
 pub struct NetGuard {
     state: GuardState,
     resolver: Arc<dyn Resolver>,
+    approval: crate::approval::Rules,
 }
 
 impl NetGuard {
     /// No engagement configured: deny every network target.
     pub fn closed() -> NetGuard {
-        NetGuard { state: GuardState::Closed, resolver: Arc::new(SystemResolver) }
+        NetGuard {
+            state: GuardState::Closed,
+            resolver: Arc::new(SystemResolver),
+            approval: crate::approval::Rules::default(),
+        }
     }
 
     /// Source-audit mode: no network scope.
     pub fn source() -> NetGuard {
-        NetGuard { state: GuardState::Source, resolver: Arc::new(SystemResolver) }
+        NetGuard {
+            state: GuardState::Source,
+            resolver: Arc::new(SystemResolver),
+            approval: crate::approval::Rules::default(),
+        }
     }
 
     /// A guard for a targeted scope (blackbox/greybox).
@@ -199,16 +208,24 @@ impl NetGuard {
         NetGuard {
             state: GuardState::Targeted(Arc::new(scope)),
             resolver: Arc::new(SystemResolver),
+            approval: crate::approval::Rules::default(),
         }
     }
 
-    /// Builds a guard from a parsed engagement.
+    /// Builds a guard from a parsed engagement, pinning its approval rules.
     pub fn from_engagement(engagement: &Engagement) -> NetGuard {
-        if engagement.is_source() {
+        let mut guard = if engagement.is_source() {
             NetGuard::source()
         } else {
             NetGuard::targeted(engagement.scope.clone())
-        }
+        };
+        guard.approval = engagement.approval.clone();
+        guard
+    }
+
+    /// Shell approval rules pinned from the trusted engagement.
+    pub fn approval(&self) -> &crate::approval::Rules {
+        &self.approval
     }
 
     /// Loads the trusted engagement for `cwd` from an explicit host state
@@ -302,6 +319,34 @@ impl NetGuard {
         let normalized = scope.check_host_port(raw_host, port)?;
         let (host_string, addrs) = self.resolve_target(scope, &normalized, port)?;
         Ok(CheckedTarget { url: None, host: normalized, host_string, port, addrs })
+    }
+
+    /// Checks a host without restricting a port (for portless tools such as
+    /// ping): scope host rules, exclusions, DNS resolution and IP policy, but
+    /// no port check.
+    pub fn check_host(&self, raw_host: &str) -> Result<CheckedTarget, String> {
+        let scope = self.scope_or_denial()?;
+        let normalized = crate::scope::normalize_host(raw_host)?;
+        match &normalized {
+            NormalizedHost::Ip(ip) => {
+                if scope.ip_excluded(*ip) {
+                    return Err(format!("address {ip} is excluded by the engagement scope"));
+                }
+                if !scope.ip_allowed(*ip) {
+                    return Err(format!("address {ip} is not in the engagement scope"));
+                }
+            }
+            NormalizedHost::Name(name) => {
+                if scope.name_excluded(name) {
+                    return Err(format!("host {name:?} is excluded by the engagement scope"));
+                }
+                if !scope.name_allowed(name) {
+                    return Err(format!("host {name:?} is not in the engagement scope"));
+                }
+            }
+        }
+        let (host_string, addrs) = self.resolve_target(scope, &normalized, 0)?;
+        Ok(CheckedTarget { url: None, host: normalized, host_string, port: 0, addrs })
     }
 
     /// Resolves and validates every address; any bad address rejects the

@@ -21,6 +21,25 @@ pub struct Config {
     /// Container runtime and image for cyber commands.
     #[serde(skip_serializing_if = "SandboxSettings::is_empty")]
     pub sandbox: SandboxSettings,
+    /// Shell approval rules for cyber profiles: exact argv prefixes.
+    #[serde(skip_serializing_if = "ApprovalSettings::is_empty")]
+    pub approval: ApprovalSettings,
+}
+
+/// The `[approval]` table: `allow` and `confirm` lists of exact argv prefixes
+/// (for example `"nmap -sV"`). Rules are validated when a cyber command is
+/// evaluated; an invalid rule makes cyber commands fail closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalSettings {
+    pub allow: Vec<String>,
+    pub confirm: Vec<String>,
+}
+
+impl ApprovalSettings {
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty() && self.confirm.is_empty()
+    }
 }
 
 /// The `[sandbox]` table: `runtime` is `auto` (Podman then Docker), `podman`,
@@ -371,6 +390,7 @@ mod tests {
             worktrees: Some("~/trees".into()),
             tasks: tasks.clone(),
             sandbox: SandboxSettings::default(),
+            approval: ApprovalSettings::default(),
         };
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
@@ -486,5 +506,27 @@ mod tests {
         let err = save_tasks(&path, &tasks).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read_to_string(&path).unwrap(), "[broken");
+    }
+
+    #[test]
+    fn approval_settings_round_trip_and_old_configs_stay_empty() {
+        let config = Config {
+            approval: ApprovalSettings {
+                allow: vec!["nmap -sV".into(), "echo".into()],
+                confirm: vec!["cat".into()],
+            },
+            ..Config::default()
+        };
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("[approval]"), "{text}");
+        assert!(text.contains("allow = ["), "{text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.approval, config.approval);
+
+        let old: Config = toml::from_str("provider = \"claude\"\n").unwrap();
+        assert_eq!(old.approval, ApprovalSettings::default());
+        assert!(old.approval.is_empty());
+        let default = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!default.contains("[approval]"), "{default}");
     }
 }
