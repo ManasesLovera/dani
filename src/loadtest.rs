@@ -55,13 +55,20 @@ pub const LATENCY_STOP_MS: u64 = 5_000;
 pub const LOCKOUT_FAILURES: u32 = 5;
 /// Most response body bytes read per request.
 pub const MAX_BODY: usize = 64 * 1024;
+/// Per-request timeout in seconds for the host transport.
+const REQUEST_TIMEOUT_SECS: u64 = 10;
 /// Per-request timeout for the host transport.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(REQUEST_TIMEOUT_SECS);
 /// Minimum window in which a transient governor refusal is retried. The
 /// effective window is widened to cover the engagement's pacing interval and
 /// the per-request timeout, so a slow authorized rate or a long in-flight
-/// lease does not abort a valid run.
+/// lease does not abort a valid run, but capped at the hard duration ceiling
+/// plus one request timeout so a tiny configured rate cannot allocate a
+/// multi-minute wait.
 const RETRY_WINDOW: Duration = Duration::from_secs(5);
+/// Hard ceiling on a transient retry window.
+const MAX_RETRY_WINDOW: Duration =
+    Duration::from_secs(MAX_DURATION_SECS + REQUEST_TIMEOUT_SECS);
 
 /// One bounded reply from a transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,12 +90,15 @@ pub enum TransportError {
 /// Where one bounded request is sent. Implementations must keep scope,
 /// governor and per-host rate limits in force.
 pub trait Transport: Sync {
+    /// Sends one request. `deadline` is the end of the bounded run: retry
+    /// waits must not pass it.
     fn send(
         &self,
         method: &str,
         url: &Url,
         stop: &AtomicBool,
         cancel: &AtomicBool,
+        deadline: Instant,
     ) -> Result<Reply, TransportError>;
 }
 
@@ -614,8 +624,12 @@ fn acquire_slot(
         }
         match limiter.acquire(host) {
             Ok((permit, jitter)) => {
-                if !jitter.is_zero() && interrupted_wait(jitter, stop, cancel) {
-                    return None;
+                if !jitter.is_zero() {
+                    // Jitter never carries a request past the run deadline.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if jitter >= remaining || interrupted_wait(jitter, stop, cancel) {
+                        return None;
+                    }
                 }
                 if stop.load(Ordering::Relaxed)
                     || cancel.load(Ordering::Relaxed)
@@ -678,7 +692,7 @@ pub fn run<T: Transport + ?Sized>(
                     else {
                         break;
                     };
-                    let result = transport.send(method, url, &stop, cancel);
+                    let result = transport.send(method, url, &stop, cancel, deadline);
                     let mut stats = stats
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -778,7 +792,7 @@ fn guard_retry_window(guard: &NetGuard, timeout: Duration) -> Duration {
             .saturating_add(Duration::from_secs(1));
         window = window.max(interval);
     }
-    window
+    window.min(MAX_RETRY_WINDOW)
 }
 
 /// Host transport: every request re-enters the trusted scope gate and
@@ -797,6 +811,7 @@ impl Transport for GuardTransport<'_> {
         url: &Url,
         stop: &AtomicBool,
         cancel: &AtomicBool,
+        deadline: Instant,
     ) -> Result<Reply, TransportError> {
         let verb = Method::from_bytes(method.as_bytes())
             .map_err(|_| TransportError::Refused(format!("invalid HTTP method {method:?}")))?;
@@ -843,6 +858,12 @@ impl Transport for GuardTransport<'_> {
                     if let Some(wait) = transient(&err)
                         && retry_started.elapsed().saturating_add(wait) <= self.retry_window
                     {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if wait >= remaining {
+                            return Err(TransportError::Refused(format!(
+                                "run duration reached while waiting for the governor: {err}"
+                            )));
+                        }
                         if interrupted_wait(wait, stop, cancel) {
                             return Err(TransportError::Refused("stopped by user".to_string()));
                         }
@@ -1219,6 +1240,7 @@ mod tests {
             _url: &Url,
             stop: &AtomicBool,
             _cancel: &AtomicBool,
+            _deadline: Instant,
         ) -> Result<Reply, TransportError> {
             let index = self.calls.fetch_add(1, Ordering::Relaxed);
             let (status, retry_after, millis) =
@@ -1272,6 +1294,7 @@ mod tests {
             _url: &Url,
             _stop: &AtomicBool,
             _cancel: &AtomicBool,
+            _deadline: Instant,
         ) -> Result<Reply, TransportError> {
             let nth = self.calls.fetch_add(1, Ordering::Relaxed);
             if nth == 0 {
@@ -1326,6 +1349,7 @@ mod tests {
             _url: &Url,
             _stop: &AtomicBool,
             _cancel: &AtomicBool,
+            _deadline: Instant,
         ) -> Result<Reply, TransportError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.cancel.store(true, Ordering::Relaxed);
@@ -1375,6 +1399,7 @@ mod tests {
             _url: &Url,
             _stop: &AtomicBool,
             _cancel: &AtomicBool,
+            _deadline: Instant,
         ) -> Result<Reply, TransportError> {
             self.times.lock().unwrap().push(Instant::now());
             Ok(Reply { status: 200, retry_after: None, elapsed: Duration::from_millis(1) })
@@ -1449,6 +1474,80 @@ mod tests {
             guard_retry_window(&guard, Duration::from_secs(10)) >= Duration::from_secs(11)
         );
         assert!(guard_retry_window(&guard, Duration::from_secs(2)) >= RETRY_WINDOW);
+        // A tiny configured rate cannot allocate a multi-minute/year wait:
+        // the window is capped at the hard duration ceiling plus one timeout.
+        let tiny = parse_engagement(
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\n\
+             ports = [80]\nmax_rate = 0.001\n",
+        )
+        .unwrap()
+        .scope;
+        let guard = NetGuard::targeted(tiny);
+        assert_eq!(
+            guard_retry_window(&guard, Duration::from_secs(10)),
+            MAX_RETRY_WINDOW
+        );
+    }
+
+    /// Imports a trusted engagement with `max_rate`, consumes its single
+    /// governor burst token, and times a one-second run that must wait for
+    /// the next token.
+    fn depleted_governor_run(max_rate: &str) -> (Result<Report, String>, Duration) {
+        let name = format!("loadtest-retry-{}", max_rate.replace('.', "_"));
+        let root = crate::sandbox::test_support::temp_dir(&name);
+        let project = root.join("project");
+        let state = root.join("state");
+        std::fs::create_dir_all(&project).unwrap();
+        let template = root.join("engagement.toml");
+        std::fs::write(
+            &template,
+            format!(
+                "mode = \"blackbox\"\n[load_testing]\napproved = true\n[scope]\n\
+                 allowed_hosts = [\"127.0.0.1\"]\nports = [1]\nmax_rate = {max_rate}\n"
+            ),
+        )
+        .unwrap();
+        crate::scope::import_engagement_in(&state, &project, Some(&template)).unwrap();
+        let guard = NetGuard::for_cyber_in(&project, &state).unwrap();
+        let url = parse_url("http://127.0.0.1:1/ok").unwrap();
+        // First admission takes the single burst token; drop only its lease.
+        let (_, _, admission) = guard.client_for(url.as_str(), "GET").unwrap();
+        drop(admission);
+        let bounds = Bounds::resolve(
+            &BoundsRequest { duration_secs: Some(1), ..Default::default() },
+            guard.scope().and_then(|scope| scope.max_rate),
+            guard.scope().and_then(|scope| scope.max_concurrency),
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let outcome = run_guarded(&guard, &url, "GET", &bounds, &cancel);
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&root);
+        (outcome, elapsed)
+    }
+
+    #[test]
+    fn governor_retry_wait_past_the_run_deadline_stops_promptly() {
+        // ~10 s governor wait against an approved one-second run: the retry
+        // window alone would allow it, but the run deadline must not.
+        let (outcome, elapsed) = depleted_governor_run("0.1");
+        let err = outcome.expect_err("the run must stop instead of waiting 10 s");
+        assert!(err.contains("run duration reached while waiting for the governor"), "{err}");
+        assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
+    }
+
+    #[test]
+    fn tiny_governor_rate_does_not_allocate_a_minute_long_wait() {
+        // ~100 s governor wait with the retry window capped: refused promptly.
+        let (outcome, elapsed) = depleted_governor_run("0.01");
+        let err = outcome.expect_err("the run must stop instead of waiting 100 s");
+        assert!(
+            err.contains("run duration reached while waiting for the governor")
+                || err.contains("rate limit reached"),
+            "{err}"
+        );
+        assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
     }
 
     #[test]

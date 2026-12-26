@@ -9,6 +9,7 @@
 //! governor stay authoritative.
 
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use reqwest::Url;
 
@@ -58,8 +59,9 @@ impl Transport for HelperTransport<'_> {
         url: &Url,
         _stop: &AtomicBool,
         _cancel: &AtomicBool,
+        deadline: Instant,
     ) -> Result<loadtest::Reply, TransportError> {
-        match self.0.send(method, url, &[], None, loadtest::MAX_BODY) {
+        match self.0.send_until(method, url, &[], None, loadtest::MAX_BODY, deadline) {
             Ok(reply) => Ok(loadtest::Reply {
                 status: reply.status,
                 retry_after: reply.header("retry-after").map(str::to_string),
