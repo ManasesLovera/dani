@@ -317,6 +317,42 @@ impl Repo {
         read(self.git().args(args), Stdio::null()).map(line)
     }
 
+    /// Runs `git <args>` and hands its output to `read` as it arrives, so a
+    /// long history never has to fit in memory.
+    pub fn stream<T>(
+        &self,
+        args: &[&str],
+        read: impl FnOnce(&mut dyn std::io::Read) -> T,
+    ) -> Result<T, String> {
+        let mut command = self.git();
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child =
+            process::spawn(&mut command).map_err(|err| format!("could not run git: {err}"))?;
+        let mut output = child.stdout.take().ok_or("git has no output")?;
+        let value = read(&mut output);
+        // Output left unread means `read` stopped early, which is not a failure.
+        if matches!(output.read(&mut [0]), Ok(1..)) {
+            child.kill();
+            let _ = child.wait();
+            return Ok(value);
+        }
+        let status = child.wait().map_err(|err| format!("could not run git: {err}"))?;
+        if !status.success() {
+            return Err("git failed".to_string());
+        }
+        Ok(value)
+    }
+
+    /// Whether a remote-tracking branch already has `commit`.
+    pub fn published(&self, commit: &str) -> bool {
+        self.ask(&["for-each-ref", "--count=1", "--contains", commit, "refs/remotes"])
+            .is_ok_and(|found| !found.is_empty())
+    }
+
     /// The full id of the commit `rev` names.
     pub fn commit(&self, rev: &str) -> Result<String, String> {
         let spec = format!("{rev}^{{commit}}");
@@ -614,7 +650,9 @@ impl Repo {
                 text.push_str(&format!("[truncated: {} more files]\n", changes.len() - at));
                 break;
             }
-            text.push_str(&self.patch(old, new, change, left.min(self.limits.diff_file_bytes)));
+            let patch = self.patch(old, new, change, left.min(self.limits.diff_file_bytes));
+            // Diffs go to reviewing models, which never need secret values.
+            text.push_str(&crate::secrets::redact(&patch));
         }
         text
     }

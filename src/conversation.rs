@@ -23,7 +23,7 @@ use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 27] = [
+const TOOL_DOCS: [(&str, &str); 28] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -34,6 +34,7 @@ const TOOL_DOCS: [(&str, &str); 27] = [
     ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
     ("load_skill", "{\"name\": string?, \"query\": string?} load a cybersecurity skill playbook by name, or search the skill library by keywords or tags when unsure of the name; returns the skill or a list of matching names to load"),
     ("security_scan", "{\"path\": string?, \"min_severity\": string?} run dani's offline security rules (injection, web, crypto, config, CI) over a file or folder; hits are suspected candidates to verify"),
+    ("secret_scan", "{\"source\": \"tree\"|\"changes\"|\"push\"|\"history\"?, \"path\": string?, \"range\": string?, \"include_tests\": bool?, \"record\": bool?} scan locally for leaked credentials and private keys; reports file, line, kind, commit and count, never the value; record (cyber only) saves new hits as suspected findings"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
     ("check_tools", "{\"scenario\": string?, \"tools\": [string]?} read-only cyber tool inventory: detect which catalogued tools are available on the host and in the sandbox image; missing tools come with why each helps, the scenarios and skills that use it and install commands per distro; prefer tools in the sandbox image and ask the user with ask_user before installing anything or running an install command"),
     ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer, cyber, cyber-worker and cyber-validator, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
@@ -1571,8 +1572,17 @@ impl Conversation {
         self.tool_rx = Some(rx);
         self.scroll = 0;
 
+        // Cyber chats never show the model a secret value, and hear about
+        // ones their edits and commits expose.
+        let cyber = self.is_cyber_profile().then(|| (self.cwd.clone(), self.running_tool.clone()));
         thread::spawn(move || {
-            let result = job(&cancel);
+            let mut result = job(&cancel);
+            if let Some((cwd, Some(call))) = cyber {
+                result = crate::secrets::Scanner::for_project(&cwd).redact(&result);
+                if let Some(notes) = crate::secrets::feedback(&cwd, &call) {
+                    result = format!("{result}\n{notes}");
+                }
+            }
             let _ = tx.send(result);
             llm::wake();
         });
@@ -4163,6 +4173,14 @@ exit 0
             "{}",
             last_tool(&cyber)
         );
+
+        // Cyber tool output never carries a secret value to the model. Built
+        // at run time so that no token sits in this file.
+        let token = format!("ghp_{}", "a1B2c3".repeat(6));
+        let output = format!("exit 0\ntoken {token}");
+        cyber.run_job(ToolCall::BudgetStatus, move |_| output);
+        wait_tool(&mut cyber);
+        assert_eq!(last_tool(&cyber), "exit 0\ntoken [redacted:github-token]");
 
         // run_tool records each cyber tool call; budget_status includes itself.
         cyber.run_tool(ToolCall::BudgetStatus);

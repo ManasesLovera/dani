@@ -791,6 +791,12 @@ fn hash_tool_call(hash: &mut u64, call: &ToolCall) {
             hash_opt_str(hash, path.as_deref());
             hash_opt_str(hash, min_severity.as_deref());
         }
+        ToolCall::SecretScan { source, path, range, include_tests, record } => {
+            hash_opt_str(hash, source.as_deref());
+            hash_opt_str(hash, path.as_deref());
+            hash_opt_str(hash, range.as_deref());
+            hash_bytes(hash, &[u8::from(*include_tests), u8::from(*record)]);
+        }
         ToolCall::AskUser { questions } => {
             hash_bytes(hash, &(questions.len() as u64).to_le_bytes());
             for question in questions {

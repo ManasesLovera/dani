@@ -7,9 +7,9 @@ use crate::config;
 use crate::sandbox::RuntimeChoice;
 
 /// Tools an agent may be given. Agents never start other agents.
-const TOOLS: [&str; 11] = [
+const TOOLS: [&str; 12] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user", "load_skill", "security_scan",
+    "ask_user", "load_skill", "security_scan", "secret_scan",
 ];
 const READ_ONLY: [&str; 8] = [
     "bash", "read_file", "search_web", "fetch_web", "glob", "grep", "ask_user", "load_skill",
@@ -18,16 +18,17 @@ const READ_ONLY: [&str; 8] = [
 /// inventory (T9) and persistent engagement state tools (T5). Runtime gating
 /// in `conversation.rs` refuses the engagement tools to every non-cyber chat
 /// or agent.
-const CYBER_TOOLS: [&str; 19] = [
+const CYBER_TOOLS: [&str; 20] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user", "load_skill", "check_tools", "security_scan", "finding_save", "finding_list",
-    "coverage_mark", "coverage_list", "engagement_note", "budget_status", "validate_finding",
+    "ask_user", "load_skill", "check_tools", "security_scan", "secret_scan", "finding_save",
+    "finding_list", "coverage_mark", "coverage_list", "engagement_note", "budget_status",
+    "validate_finding",
 ];
 /// Workers test and record evidence but never validate findings themselves.
-const CYBER_WORKER_TOOLS: [&str; 18] = [
+const CYBER_WORKER_TOOLS: [&str; 19] = [
     "bash", "read_file", "write_file", "edit_file", "search_web", "fetch_web", "glob", "grep",
-    "ask_user", "load_skill", "check_tools", "security_scan", "finding_save", "finding_list",
-    "coverage_mark", "coverage_list", "engagement_note", "budget_status",
+    "ask_user", "load_skill", "check_tools", "security_scan", "secret_scan", "finding_save",
+    "finding_list", "coverage_mark", "coverage_list", "engagement_note", "budget_status",
 ];
 /// Validators only inspect evidence and run the deterministic replay.
 const CYBER_VALIDATOR_TOOLS: [&str; 12] = [
@@ -35,7 +36,7 @@ const CYBER_VALIDATOR_TOOLS: [&str; 12] = [
     "finding_list", "coverage_list", "engagement_note", "budget_status", "validate_finding",
 ];
 /// Every tool name a custom agent may list in its `tools:` header.
-const KNOWN_TOOLS: [&str; 19] = CYBER_TOOLS;
+const KNOWN_TOOLS: [&str; 20] = CYBER_TOOLS;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 const CODER: &str = "\
@@ -107,7 +108,7 @@ and track each cell with coverage_mark and coverage_list, marking tested, skippe
 scope items as you go.
 4. Test with evidence: use check_tools to see which tools are available in the sandbox image \
 or on the host, prefer the ones in the image and sandboxed bash; start source review with \
-security_scan and verify each candidate. Save exact request/response or command output and \
+security_scan and secret_scan (tree and history) and verify each candidate. Save exact request/response or command output and \
 PoC scripts under the engagement directory, and record every candidate early with \
 finding_save as suspected. Do not change project code unless the task asks.
 5. Validate: a finding is suspected until its PoC and negative control are replayed with \

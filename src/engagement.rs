@@ -442,6 +442,13 @@ impl Store {
         &self.dir
     }
 
+    /// Writes `evidence/<name>` and returns that reference.
+    pub fn write_evidence(&self, name: &str, text: &str) -> Result<String, String> {
+        let dir = self.dir.join("evidence");
+        atomic_write(&dir, name, crate::secrets::redact(text).as_bytes())?;
+        Ok(format!("evidence/{name}"))
+    }
+
     /// All valid findings in file order. Malformed lines are skipped.
     pub fn load_findings(&self) -> Result<Vec<Finding>, String> {
         let _lock = lock_shared(&self.dir)?;
@@ -471,19 +478,25 @@ impl Store {
         } = draft;
 
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = crate::secrets::redact(&title);
         if title.is_empty() {
             return Err("finding title must not be empty".to_string());
         }
         if title.chars().count() > 200 {
             return Err("finding title is longer than 200 characters".to_string());
         }
-        let description = description.trim().to_string();
+        let description = crate::secrets::redact(description.trim());
         if description.is_empty() {
             return Err("finding description must not be empty".to_string());
         }
         if description.chars().count() > 8000 {
             return Err("finding description is longer than 8000 characters".to_string());
         }
+        // Redacted before normalizing, which would change a token's shape.
+        let redact = crate::secrets::redact;
+        let (vuln_class, target) = (redact(&vuln_class), redact(&target));
+        let endpoint = endpoint.as_deref().map(redact);
+        let parameter = parameter.as_deref().map(redact);
         let vuln_class = normalize_vuln_class(&vuln_class);
         if vuln_class.is_empty() {
             return Err("finding vuln_class must not be empty".to_string());
@@ -502,12 +515,18 @@ impl Store {
             Some(raw) if !raw.trim().is_empty() => normalize_token(raw, "finding severity")?,
             _ => String::new(),
         };
-        let evidence_value = evidence.as_deref().map(split_list).unwrap_or_default();
+        let evidence_value: Vec<String> = evidence
+            .as_deref()
+            .map(split_list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| crate::secrets::redact(&item))
+            .collect();
         let status = status.as_deref().map(FindingStatus::parse).transpose()?;
         if status == Some(FindingStatus::Validated) {
             return Err("only validate_finding can set the validated status".to_string());
         }
-        let poc_value = poc.as_deref().map(str::trim).unwrap_or("").to_string();
+        let poc_value = crate::secrets::redact(poc.as_deref().map(str::trim).unwrap_or(""));
 
         let _lock = lock_exclusive(&self.dir)?;
         let mut findings = self.read_findings()?;
@@ -640,11 +659,12 @@ impl Store {
     /// key updates `status`, `note` (when given), `updated_at` and keeps the
     /// existing `id` and `created_at`; no duplicate line is written.
     pub fn mark_coverage(&self, mark: CoverageMark) -> Result<(CoverageEntry, bool), String> {
+        let redact = crate::secrets::redact;
         let key = CoverageKey::new(
-            &mark.target,
-            mark.endpoint.as_deref(),
-            mark.parameter.as_deref(),
-            &mark.vuln_class,
+            &redact(&mark.target),
+            mark.endpoint.as_deref().map(redact).as_deref(),
+            mark.parameter.as_deref().map(redact).as_deref(),
+            &redact(&mark.vuln_class),
         );
         if key.target.is_empty() {
             return Err("coverage target must not be empty".to_string());
@@ -662,7 +682,7 @@ impl Store {
         let note = mark
             .note
             .as_deref()
-            .map(|note| note.split_whitespace().collect::<Vec<_>>().join(" "))
+            .map(|note| redact(&note.split_whitespace().collect::<Vec<_>>().join(" ")))
             .unwrap_or_default();
         if note.chars().count() > 1000 {
             return Err("coverage note is longer than 1000 characters".to_string());
@@ -728,7 +748,7 @@ impl Store {
 
     /// Appends one timestamped entry to `notes.md`.
     pub fn append_note(&self, note: &str) -> Result<(), String> {
-        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let note = crate::secrets::redact(&note.split_whitespace().collect::<Vec<_>>().join(" "));
         if note.is_empty() {
             return Err("note must not be empty".to_string());
         }

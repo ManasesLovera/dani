@@ -31,6 +31,7 @@ pub mod rules;
 pub mod runner;
 pub mod sandbox;
 pub mod scope;
+pub mod secrets;
 pub mod selection;
 pub mod session_picker;
 pub mod sessions;
