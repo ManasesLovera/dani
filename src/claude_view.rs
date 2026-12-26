@@ -597,6 +597,9 @@ fn detail(call: &ToolCall) -> String {
         }
         ToolCall::EngagementNote { .. } => call.summary(),
         ToolCall::ValidateFinding { id } => id.clone(),
+        // The approval sheet renders `detail` as the subject, so show the
+        // full method and explicit bounds exactly as the other providers do.
+        ToolCall::LoadTest { .. } => call.summary(),
     }
 }
 
@@ -941,6 +944,44 @@ pub fn draw_tool_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_test_approval_sheet_shows_the_method_and_bounds() {
+        let call = ToolCall::LoadTest {
+            url: "http://127.0.0.1:8080/limited".into(),
+            method: Some("HEAD".into()),
+            rate_per_second: Some(20.0),
+            concurrency: Some(2),
+            duration_secs: Some(5),
+            jitter_ms: Some(25),
+        };
+        let text = detail(&call);
+        assert_eq!(text, call.summary());
+        for needle in [
+            "HEAD",
+            "http://127.0.0.1:8080/limited",
+            "20/s",
+            "concurrency 2",
+            "5s",
+            "jitter 25ms",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        // Omitted bounds still show the defaults the user approves.
+        let defaults = ToolCall::LoadTest {
+            url: "https://a.test/".into(),
+            method: None,
+            rate_per_second: None,
+            concurrency: None,
+            duration_secs: None,
+            jitter_ms: None,
+        };
+        let text = detail(&defaults);
+        assert_eq!(text, defaults.summary());
+        for needle in ["GET", "5/s", "concurrency 2", "10s", "jitter 0ms"] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+    }
 
     #[test]
     fn target_output_cannot_pass_off_a_failed_validation() {

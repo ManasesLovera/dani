@@ -409,6 +409,40 @@ mod tests {
     }
 
     #[test]
+    fn cloned_limiters_share_per_host_buckets_and_concurrency() {
+        let limiter = RateLimiter::new(Limits {
+            rate_per_sec: Some(1.0),
+            burst: Some(1),
+            jitter_ms: 0,
+            max_concurrency: Some(1),
+        });
+        let other = limiter.clone();
+        let now = Instant::now();
+        let (permit, _) = limiter.acquire_at("a.test", now).unwrap();
+        // The clone sees the same token bucket and concurrency slot.
+        assert_eq!(
+            other.acquire_at("a.test", now).unwrap_err(),
+            LimitError::Concurrency { host: "a.test".to_string() }
+        );
+        drop(permit);
+        let later = now + Duration::from_secs(1);
+        let (permit, _) = other.acquire_at("a.test", later).unwrap();
+        // The concurrency slot is shared too.
+        assert_eq!(
+            limiter.acquire_at("a.test", later).unwrap_err(),
+            LimitError::Concurrency { host: "a.test".to_string() }
+        );
+        drop(permit);
+        // The bucket consumed by the clone is empty for the original.
+        match limiter.acquire_at("a.test", later).unwrap_err() {
+            LimitError::Rate { retry_after } => {
+                assert!(retry_after > Duration::from_millis(990), "{retry_after:?}");
+            }
+            other => panic!("expected rate error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn rejects_zero_concurrency_in_limits() {
         let limiter = RateLimiter::new(Limits {
             max_concurrency: Some(0),

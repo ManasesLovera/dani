@@ -66,6 +66,7 @@ pub struct Net {
     rate: f64,
     timeout: Duration,
     max_concurrency: Option<u32>,
+    load_testing: bool,
 }
 
 /// A buffered HTTP response.
@@ -216,9 +217,11 @@ impl Net {
                         .to_string(),
                 ));
             };
-            let limits = GateLimits::from_scope(scope);
+            let mut limits = GateLimits::from_scope(scope);
+            limits.load_testing = guard.load_testing_approved();
             (Mode::Direct(Box::new(guard)), limits)
         };
+        let load_testing = limits.load_testing;
         let rate = effective_rate(args.rate, limits.max_rate, default_rate)?;
         if let (Some(wanted), Some(max)) = (concurrency, limits.max_concurrency)
             && wanted > max
@@ -241,6 +244,7 @@ impl Net {
             rate,
             timeout: Duration::from_secs(args.timeout),
             max_concurrency: limits.max_concurrency,
+            load_testing,
         })
     }
 
@@ -255,6 +259,18 @@ impl Net {
 
     pub fn max_concurrency(&self) -> Option<u32> {
         self.max_concurrency
+    }
+
+    /// The engagement's per-host `max_rate` limit, when configured.
+    pub fn scope_max_rate(&self) -> Option<f64> {
+        self.restrictions.max_rate
+    }
+
+    /// True when the trusted engagement approved load testing
+    /// (`[load_testing] approved = true`); gated helpers read the flag from
+    /// the host-written gate limits.
+    pub fn load_testing_approved(&self) -> bool {
+        self.load_testing
     }
 
     pub fn timeout(&self) -> Duration {
@@ -316,6 +332,43 @@ impl Net {
         body: Option<&str>,
         max_body: usize,
     ) -> Result<Reply, Failure> {
+        self.send_with_deadline(
+            method,
+            url,
+            headers,
+            body,
+            max_body,
+            Instant::now() + SLOT_WAIT,
+            false,
+        )
+    }
+
+    /// Like [`Net::send`], but retry waits end at `deadline`; used by the
+    /// bounded load tester so a slow governor retry never outlives the
+    /// approved run duration. A transient wait that does not fit returns a
+    /// clear refusal instead of sleeping past the deadline.
+    pub fn send_until(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: Option<&str>,
+        max_body: usize,
+        deadline: Instant,
+    ) -> Result<Reply, Failure> {
+        self.send_with_deadline(method, url, headers, body, max_body, deadline, true)
+    }
+
+    fn send_with_deadline(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: Option<&str>,
+        max_body: usize,
+        deadline: Instant,
+        bounded: bool,
+    ) -> Result<Reply, Failure> {
         let verb = Method::from_bytes(method.as_bytes())
             .map_err(|_| Failure::Refused(format!("invalid HTTP method {method:?}")))?;
         for (name, _) in headers {
@@ -334,18 +387,26 @@ impl Net {
         let host = url
             .host_str()
             .ok_or_else(|| Failure::Refused(format!("URL {url} has no host")))?;
-        let deadline = Instant::now() + SLOT_WAIT;
         loop {
             let _permit = self.pace(host)?;
             let (client, _admission) = match &self.mode {
                 Mode::Direct(guard) => match guard.client_for(url.as_str(), method) {
                     Ok((client, _, admission)) => (client, admission),
                     Err(err) => match transient(&err) {
-                        Some(wait) if Instant::now() + wait < deadline => {
-                            thread::sleep(wait);
-                            continue;
+                        Some(wait) => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if wait < remaining {
+                                thread::sleep(wait);
+                                continue;
+                            }
+                            if bounded {
+                                return Err(Failure::Refused(format!(
+                                    "run duration reached while waiting for the governor: {err}"
+                                )));
+                            }
+                            return Err(classify(err));
                         }
-                        _ => return Err(classify(err)),
+                        None => return Err(classify(err)),
                     },
                 },
                 Mode::Gated(proxy) => {
@@ -374,12 +435,24 @@ impl Net {
                 && let Some(message) = gate_refusal(&reply)
             {
                 match transient(&message) {
-                    Some(wait) if Instant::now() + wait < deadline => {
-                        thread::sleep(wait);
-                        continue;
+                    Some(wait) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if wait < remaining {
+                            thread::sleep(wait);
+                            continue;
+                        }
+                        if bounded {
+                            return Err(Failure::Refused(format!(
+                                "run duration reached while waiting for the gate: {message}"
+                            )));
+                        }
+                        if reply.status == 502 {
+                            return Err(Failure::Failed(message));
+                        }
+                        return Err(Failure::Refused(message));
                     }
-                    _ if reply.status == 502 => return Err(Failure::Failed(message)),
-                    _ => return Err(Failure::Refused(message)),
+                    None if reply.status == 502 => return Err(Failure::Failed(message)),
+                    None => return Err(Failure::Refused(message)),
                 }
             }
             return Ok(reply);

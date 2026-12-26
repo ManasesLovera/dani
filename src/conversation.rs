@@ -23,7 +23,7 @@ use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 31] = [
+const TOOL_DOCS: [(&str, &str); 32] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -47,6 +47,7 @@ const TOOL_DOCS: [(&str, &str); 31] = [
     ("delete_task", "{\"tasks\": [number]} delete tasks that have ended from the task list, all in one call; only when the user asks for tasks to be deleted; stop a queued or running task first; branches, commits and uncommitted changes are kept, clean worktrees are removed"),
     ("finding_save", "{\"title\": string, \"vuln_class\": string, \"target\": string, \"description\": string, \"id\": string?, \"endpoint\": string?, \"parameter\": string?, \"severity\": string?, \"status\": string?, \"evidence\": string?, \"poc\": string?, \"expected_result\": string?, \"control\": string?, \"control_description\": string?, \"control_expected\": string?, \"cvss_vector\": string?, \"cvss_score\": number?, \"confidence\": string?, \"impact\": string?, \"assumptions\": string?, \"counterevidence\": string?, \"reproduction_steps\": string?, \"fix\": string?, \"references\": string?} save a finding to the engagement findings ledger (cyber only); omit id to create the next F-NNN, pass id to update it in place; evidence lists files under evidence/ one per line, poc and control are shell scripts under pocs/, and only validate_finding sets validated"),
     ("validate_finding", "{\"id\": string} replay a finding's PoC and negative control in fresh read-only sandboxes through the scope gate (cyber only); needs evidence, poc, expected_result, control, control_description and control_expected, and an approval allow rule for every script command"),
+    ("load_test", "{\"url\": string, \"method\": \"GET\"|\"HEAD\"?, \"rate_per_second\": number?, \"concurrency\": number?, \"duration_secs\": number?, \"jitter_ms\": number?} (cyber only) bounded load and rate-limit check on one in-scope URL; ask the user with ask_user first, the trusted engagement needs [load_testing] approved = true and the user must confirm the call; hard caps 50 req/s, 10 concurrent, 60 seconds, 1000 ms jitter; sends only bodyless GET or HEAD; returns metrics and suspected findings (missing rate limiting, lockout weakness, DoS susceptibility) that are never confirmed without validation within agreed bounds"),
     ("finding_list", "{\"status\": string?, \"vuln_class\": string?, \"target\": string?, \"limit\": number?} list saved findings from the engagement ledger (cyber only)"),
     ("coverage_claim", "{\"target\": string, \"vuln_class\": string, \"endpoint\": string?, \"parameter\": string?} claim a coverage cell before testing it so parallel agents do not repeat work (cyber only)"),
     ("spawn_cyber_workers", "{\"workers\": [{\"vuln_class\": string, \"target\": string, \"endpoints\": [string]?, \"instructions\": string?, \"model\": string?, \"max_time_secs\": number?, \"max_requests\": number?}]} (cyber lead only) start parallel workers, one per non-overlapping shard, at most 8 in total; then end your turn and you are resumed with their reports"),
@@ -1207,6 +1208,14 @@ impl Conversation {
     /// with the shell approval policy, taking the most restrictive result.
     fn tool_decision(&mut self, call: &ToolCall) -> (tools::ToolDecision, Option<String>) {
         let mode_decision = tools::decision(self.mode(), call);
+        if matches!(call, ToolCall::LoadTest { .. }) {
+            if mode_decision == tools::ToolDecision::Block {
+                return (mode_decision, Some("load tests are never allowed in plan mode".to_string()));
+            }
+            // Load tests always need the user's explicit confirmation of the
+            // exact bounds, in every permission mode.
+            return (tools::ToolDecision::Confirm, None);
+        }
         if !self.is_cyber_profile() || !matches!(call, ToolCall::Bash { .. }) {
             return (mode_decision, None);
         }
@@ -1345,6 +1354,11 @@ impl Conversation {
         {
             let id = id.clone();
             return self.run_validation(call, id, approved_by_user);
+        }
+        if let ToolCall::LoadTest { .. } = &call
+            && self.is_cyber_profile()
+        {
+            return self.run_load_test(call, approved_by_user);
         }
         if let ToolCall::Bash { .. } = &call
             && self.is_cyber_profile()
@@ -1609,6 +1623,147 @@ impl Conversation {
         }
     }
 
+    /// Audits and refuses a `load_test` call before any request is sent.
+    fn refuse_load_test(&mut self, call: &ToolCall, approved_by_user: bool, reason: &str) {
+        let source = self.audit_approval_source(call, approved_by_user);
+        self.audit_cyber_refusal(call, "denied", source, reason, false);
+        self.push_tool_result(format!("Error: {reason}"));
+        self.advance_tools();
+    }
+
+    /// Runs `load_test`: needs the user's explicit approval of the call, a
+    /// targeted trusted scope and `[load_testing] approved = true`. Bounds
+    /// are refused above the hard ceilings or the engagement limits; the
+    /// engine sends only bodyless GET/HEAD through the scope gate and
+    /// governor and records suspected findings.
+    fn run_load_test(&mut self, call: ToolCall, approved_by_user: bool) {
+        let (url, method, rate_per_second, concurrency, duration_secs, jitter_ms) = match &call {
+            ToolCall::LoadTest {
+                url,
+                method,
+                rate_per_second,
+                concurrency,
+                duration_secs,
+                jitter_ms,
+            } => (
+                url.clone(),
+                method.clone(),
+                *rate_per_second,
+                *concurrency,
+                *duration_secs,
+                *jitter_ms,
+            ),
+            _ => return,
+        };
+        if !approved_by_user {
+            self.refuse_load_test(
+                &call,
+                approved_by_user,
+                "load tests need explicit user approval: ask the user with ask_user first and let \
+                 them confirm the exact bounds; the call is confirmed only after the user \
+                 approves it",
+            );
+            return;
+        }
+        let guard = match self.cyber_guard() {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.refuse_load_test(
+                    &call,
+                    approved_by_user,
+                    &format!("Engagement scope error: {err}"),
+                );
+                return;
+            }
+        };
+        let Some(scope) = guard.scope() else {
+            self.refuse_load_test(
+                &call,
+                approved_by_user,
+                "load tests need a targeted engagement scope (blackbox or greybox)",
+            );
+            return;
+        };
+        let (scope_max_rate, scope_max_concurrency) = (scope.max_rate, scope.max_concurrency);
+        if !guard.load_testing_approved() {
+            self.refuse_load_test(
+                &call,
+                approved_by_user,
+                "load testing is not approved for this engagement: ask the user to add \
+                 [load_testing] approved = true to the engagement template and re-run \
+                 `dani cyber import` (the flag is trusted host state, never set by the model)",
+            );
+            return;
+        }
+        let url = match crate::loadtest::parse_url(&url) {
+            Ok(url) => url,
+            Err(err) => {
+                self.refuse_load_test(&call, approved_by_user, &err);
+                return;
+            }
+        };
+        let method = match crate::loadtest::parse_method(method.as_deref()) {
+            Ok(method) => method,
+            Err(err) => {
+                self.refuse_load_test(&call, approved_by_user, &err);
+                return;
+            }
+        };
+        let request = crate::loadtest::BoundsRequest {
+            rate_per_second,
+            concurrency,
+            duration_secs,
+            jitter_ms,
+        };
+        let bounds = match crate::loadtest::Bounds::resolve(
+            &request,
+            scope_max_rate,
+            scope_max_concurrency,
+        ) {
+            Ok(bounds) => bounds,
+            Err(err) => {
+                self.refuse_load_test(&call, approved_by_user, &err);
+                return;
+            }
+        };
+        let admission = match self.admit_cyber_tool(&call, approved_by_user) {
+            Ok(admission) => admission,
+            Err(reason) => {
+                self.push_tool_result(format!("Error: {reason}"));
+                self.stop_cyber_loop(&reason);
+                return;
+            }
+        };
+        self.running_ticket = admission;
+        let cwd = self.cwd.clone();
+        self.run_job(call, move |cancel| {
+            match crate::loadtest::run_guarded(&guard, &url, &method, &bounds, cancel) {
+                Ok(report) => {
+                    if let Ok(store) = crate::engagement::Store::open(&cwd) {
+                        let _ = store.record_request(report.samples() as u64);
+                    }
+                    let mut text = report.render();
+                    match crate::loadtest::record_suspected_findings(&cwd, &url, &report) {
+                        Ok(ids) if !ids.is_empty() => {
+                            text.push_str(&format!(
+                                "\nrecorded suspected findings: {}",
+                                ids.join(", ")
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            text.push_str(&format!(
+                                "\nwarning: could not record suspected findings: {err}"
+                            ));
+                        }
+                    }
+                    text
+                }
+                Err(err) => format!("Error: {err}"),
+            }
+        });
+    }
+
     /// True when this chat's agent has a cyber profile (`cyber` or `cyber-*`).
     pub fn is_cyber_profile(&self) -> bool {
         self.agent.as_ref().is_some_and(|agent| agent.is_cyber_profile())
@@ -1641,7 +1796,7 @@ impl Conversation {
             return Some(err);
         }
         match call {
-            ToolCall::SearchWeb { .. } | ToolCall::FetchWeb { .. } => {
+            ToolCall::SearchWeb { .. } | ToolCall::FetchWeb { .. } | ToolCall::LoadTest { .. } => {
                 Some("the cyber-source profile has no network access".to_string())
             }
             ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
@@ -1940,6 +2095,56 @@ impl Conversation {
 
     /// Works through the queued calls until one has to run or be approved;
     /// once none are left, the results go back to the model together.
+    /// Resolves the effective bounds a confirmation sheet shows for
+    /// `load_test`, so the user approves the values that will actually run
+    /// (defaults lowered by the trusted engagement's `[scope]` limits).
+    fn prepare_confirmation(&mut self, call: ToolCall) -> ToolCall {
+        let (url, method, rate_per_second, concurrency, duration_secs, jitter_ms) = match call {
+            ToolCall::LoadTest {
+                url,
+                method,
+                rate_per_second,
+                concurrency,
+                duration_secs,
+                jitter_ms,
+            } => (url, method, rate_per_second, concurrency, duration_secs, jitter_ms),
+            other => return other,
+        };
+        let method = Some(method.unwrap_or_else(|| "GET".to_string()));
+        let request = crate::loadtest::BoundsRequest {
+            rate_per_second,
+            concurrency,
+            duration_secs,
+            jitter_ms,
+        };
+        let (scope_rate, scope_concurrency) = match self.cyber_guard() {
+            Ok(guard) => guard
+                .scope()
+                .map_or((None, None), |scope| (scope.max_rate, scope.max_concurrency)),
+            Err(_) => (None, None),
+        };
+        match crate::loadtest::Bounds::resolve(&request, scope_rate, scope_concurrency) {
+            Ok(bounds) => ToolCall::LoadTest {
+                url,
+                method,
+                rate_per_second: Some(bounds.rate_per_second),
+                concurrency: Some(bounds.concurrency),
+                duration_secs: Some(bounds.duration_secs),
+                jitter_ms: Some(bounds.jitter_ms),
+            },
+            // Invalid bounds are refused when the call runs; show the request
+            // as written so the refusal explains it.
+            Err(_) => ToolCall::LoadTest {
+                url,
+                method,
+                rate_per_second,
+                concurrency,
+                duration_secs,
+                jitter_ms,
+            },
+        }
+    }
+
     pub fn advance_tools(&mut self) {
         if self.is_cyber_profile() {
             if let Err(err) = self.cyber_guard() {
@@ -2025,6 +2230,7 @@ impl Conversation {
                 tools::ToolDecision::Allow => return self.run_tool(call),
                 tools::ToolDecision::Confirm => {
                     self.deny_selected = false;
+                    let call = self.prepare_confirmation(call);
                     self.pending_tool = Some(call);
                     return;
                 }
@@ -3431,6 +3637,178 @@ mod tests {
             assert!(written.is_empty(), "{}: {written:?}", link.display());
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn load_test_requires_approval_and_engagement_flag_and_records_suspected_findings() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let root = crate::sandbox::test_support::temp_dir("conv-loadtest");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head);
+                    let target = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    seen.lock().unwrap().push(target.clone());
+                    let response = if target == "/limited" {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        let limited = format!("http://127.0.0.1:{port}/limited");
+        let ok = format!("http://127.0.0.1:{port}/ok");
+        let scope_body = format!(
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\nports = [{port}]\n"
+        );
+        import_root_scope(&project, &scope_body);
+        let call = |url: &str| ToolCall::LoadTest {
+            url: url.to_string(),
+            method: None,
+            rate_per_second: Some(50.0),
+            concurrency: Some(2),
+            duration_secs: Some(1),
+            jitter_ms: Some(0),
+        };
+
+        let mut chat = cyber_chat(&project, None, "cyber");
+        // Every permission mode except plan forces user confirmation.
+        for mode in ["auto", "manual", "acceptEdits", "build", "ask"] {
+            chat.mode_override = Some(mode);
+            assert_eq!(
+                chat.tool_decision(&call(&limited)).0,
+                tools::ToolDecision::Confirm,
+                "{mode}"
+            );
+        }
+        chat.mode_override = Some("plan");
+        assert_eq!(chat.tool_decision(&call(&limited)).0, tools::ToolDecision::Block);
+        chat.mode_override = Some("auto");
+
+        // No user confirmation: refused before any request.
+        chat.run_tool(call(&limited));
+        assert!(last_tool(&chat).contains("explicit user approval"), "{}", last_tool(&chat));
+        // User confirmation but no trusted engagement flag: still refused.
+        chat.approve_tool(call(&limited));
+        wait_tool(&mut chat);
+        assert!(
+            last_tool(&chat).contains("not approved for this engagement"),
+            "{}",
+            last_tool(&chat)
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(chat.governor().unwrap().status().requests, 0);
+
+        // The trusted engagement opts in; a fresh chat reloads the pinned scope.
+        import_root_scope(
+            &project,
+            &format!("{scope_body}[load_testing]\napproved = true\n"),
+        );
+        let mut chat = cyber_chat(&project, None, "cyber");
+        // Above the hard cap: refused, never clamped, no request sent.
+        let over = ToolCall::LoadTest {
+            url: limited.clone(),
+            method: None,
+            rate_per_second: Some(51.0),
+            concurrency: Some(1),
+            duration_secs: Some(1),
+            jitter_ms: Some(0),
+        };
+        chat.approve_tool(over);
+        wait_tool(&mut chat);
+        assert!(last_tool(&chat).contains("hard cap"), "{}", last_tool(&chat));
+        assert!(log.lock().unwrap().is_empty());
+
+        // Approved 429 run detects throttling and files no findings.
+        chat.approve_tool(call(&limited));
+        wait_tool(&mut chat);
+        let result = last_tool_message(&chat);
+        assert!(result.text.contains("rate limiting: observed=true"), "{}", result.text);
+        assert!(result.text.contains("retry_after=\"30\""), "{}", result.text);
+        assert!(result.text.contains("429="), "{}", result.text);
+        assert!(result.text.contains("findings: none"), "{}", result.text);
+        assert!(
+            log.lock().unwrap().iter().all(|target| target == "/limited"),
+            "{:?}",
+            log.lock().unwrap()
+        );
+        assert!(log.lock().unwrap().len() <= 50, "{:?}", log.lock().unwrap().len());
+        let audit = std::fs::read_to_string(chat.governor().unwrap().audit_path()).unwrap();
+        assert!(audit.contains("load_test"), "{audit}");
+
+        // A clean bounded run flags missing rate limiting as suspected and files it.
+        chat.approve_tool(call(&ok));
+        wait_tool(&mut chat);
+        let result = last_tool_message(&chat);
+        assert!(result.text.contains("findings (suspected only"), "{}", result.text);
+        assert!(result.text.contains("missing-rate-limiting"), "{}", result.text);
+        assert!(
+            result.text.contains("recorded suspected findings: F-001"),
+            "{}",
+            result.text
+        );
+        let store = crate::engagement::Store::open(&project).unwrap();
+        let findings = store.load_findings().unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].status.as_str(), "suspected");
+        assert_eq!(findings[0].vuln_class, "missing-rate-limiting");
+
+        // A second identical run does not duplicate the finding.
+        chat.approve_tool(call(&ok));
+        wait_tool(&mut chat);
+        let result = last_tool_message(&chat);
+        assert!(!result.text.contains("recorded suspected findings"), "{}", result.text);
+        assert_eq!(store.load_findings().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_test_confirmation_shows_the_effective_bounds() {
+        let root = crate::sandbox::test_support::temp_dir("conv-loadtest-bounds");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        import_root_scope(
+            &project,
+            "mode = \"blackbox\"\n[load_testing]\napproved = true\n[scope]\n\
+             allowed_hosts = [\"127.0.0.1\"]\nports = [8080]\nmax_rate = 2\n\
+             max_concurrency = 1\n",
+        );
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.agent.as_mut().unwrap().tools.push("load_test");
+        chat.mode_override = Some("auto");
+        chat.tool_queue.push_back(tools::Block::from_named_args(
+            "load_test",
+            serde_json::json!({"url": "http://127.0.0.1:8080/ok"}),
+        ));
+        chat.advance_tools();
+        let call = chat.pending_tool.as_ref().expect("load_test waits for confirmation");
+        // Defaults lowered by the engagement scope are what the user sees.
+        assert_eq!(
+            call.summary(),
+            "load_test: GET http://127.0.0.1:8080/ok 2/s concurrency 1 10s jitter 0ms"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

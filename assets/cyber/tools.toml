@@ -184,7 +184,7 @@ intrusive = true
 name = "k6"
 purpose = "Bounded load and rate-limit checks with explicit per-host RPS, concurrency and duration limits."
 scenarios = ["load-testing"]
-skills = ["api-testing", "blackbox-web"]
+skills = ["api-testing", "blackbox-web", "load-testing"]
 binaries = ["k6"]
 packages = { apt = "k6", dnf = "k6", pacman = "k6" }
 install = { apt = "sudo apt-get install -y k6 (after adding the Grafana apt repository from https://grafana.com/docs/k6/latest/set-up/install-k6/)", dnf = "sudo dnf install -y k6 (after adding the Grafana rpm repository from https://grafana.com/docs/k6/latest/set-up/install-k6/)", pacman = "sudo pacman -S k6" }
@@ -236,7 +236,7 @@ intrusive = true
 name = "dani-cyber-load"
 purpose = "Run bounded load and rate-limit checks with per-host RPS, concurrency, duration and jitter controls."
 scenarios = ["load-testing"]
-skills = ["api-testing", "blackbox-web"]
+skills = ["api-testing", "blackbox-web", "load-testing"]
 binaries = ["dani-cyber-load"]
 in_image = true
 rust_helper = true

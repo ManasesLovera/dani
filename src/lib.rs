@@ -23,6 +23,7 @@ pub mod input;
 pub mod input_box;
 pub mod layers;
 pub mod llm;
+pub mod loadtest;
 pub mod logo;
 pub mod markdown;
 pub mod netguard;

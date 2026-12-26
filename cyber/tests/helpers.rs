@@ -337,25 +337,45 @@ fn database_probe_reports_unauthenticated_redis() {
 }
 
 #[test]
-fn load_needs_confirmation_and_detects_rate_limiting() {
+fn load_needs_confirmation_engagement_approval_and_detects_rate_limiting() {
     let (port, log) = serve(site);
     let temp = Temp::new();
     temp.engage(&[port], "");
     let url = format!("http://127.0.0.1:{port}/limited");
+    // Without --confirm-load the helper refuses before touching the network.
     let (code, report) = temp.run(LOAD, &[&url]);
     assert_eq!(code, 2, "{report}");
-    let (code, _) = temp.run(LOAD, &[&url, "--confirm-load", "--rate", "500"]);
-    assert_eq!(code, 2);
+    // With confirmation but without [load_testing] approved = true it still refuses.
+    let (code, report) = temp.run(LOAD, &[&url, "--confirm-load"]);
+    assert_eq!(code, 2, "{report}");
+    assert!(
+        report["error"].as_str().unwrap().contains("not approved"),
+        "{report}"
+    );
+    assert!(log.lock().unwrap().is_empty());
+
+    // The trusted engagement opts in; per-run confirmation is still required
+    // and the hard ceiling is refused instead of clamped.
+    temp.engage(&[port], "[load_testing]\napproved = true\n");
+    let (code, report) = temp.run(LOAD, &[&url, "--confirm-load", "--rate", "51"]);
+    assert_eq!(code, 2, "{report}");
+    assert!(
+        report["error"].as_str().unwrap().contains("hard cap"),
+        "{report}"
+    );
     assert!(log.lock().unwrap().is_empty());
 
     let (code, report) = temp.run(
         LOAD,
-        &[&url, "--confirm-load", "--rate", "20", "--duration", "1"],
+        &[&url, "--confirm-load", "--rate", "20", "--duration", "2"],
     );
     assert_eq!(code, 0, "{report}");
+    assert!(report["completed"].as_u64().unwrap() >= 1, "{report}");
     assert_eq!(report["rate_limiting_observed"], true);
     assert_eq!(report["retry_after"], "30");
-    assert!(log.lock().unwrap().len() <= 20);
+    assert_eq!(report["rate_limit"]["retry_after_seconds"], 30);
+    assert!(report["completed"].as_u64().unwrap() <= 40, "{report}");
+    assert!(log.lock().unwrap().len() <= 40);
 }
 
 #[test]
