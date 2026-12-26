@@ -555,7 +555,7 @@ pub fn summary(catalog: &Catalog, report: &Report) -> String {
         && let SandboxProbe::ImageMissing { runtime, image } = &report.sandbox
     {
         text.push_str(&format!(
-            " Build it once: {runtime} build -t {image} -f assets/cyber/Containerfile assets/cyber."
+            " Build it once: {runtime} build -t {image} -f assets/cyber/Containerfile . (in the dani source folder)."
         ));
     }
     text.push_str(
@@ -849,7 +849,7 @@ pub fn format_report(catalog: &Catalog, report: &Report, filter: &Filter) -> Str
             "Sandbox probe: {runtime} image {image} is available; prefer tools shipped in the image."
         )),
         SandboxProbe::ImageMissing { runtime, image } => lines.push(format!(
-            "Sandbox image {image} is missing for {runtime}. Build it once: {runtime} build -t {image} -f assets/cyber/Containerfile assets/cyber"
+            "Sandbox image {image} is missing for {runtime}. Build it once: {runtime} build -t {image} -f assets/cyber/Containerfile ."
         )),
         SandboxProbe::Failed { runtime, image, error } => lines.push(format!(
             "Sandbox probe failed for {runtime} image {image}: {error}"
@@ -1504,7 +1504,7 @@ mod tests {
         let summary = startup_summary(&project, &env);
         assert!(summary.contains("image fake-cyber:test for podman is missing"), "{summary}");
         assert!(
-            summary.contains("podman build -t fake-cyber:test -f assets/cyber/Containerfile assets/cyber"),
+            summary.contains("podman build -t fake-cyber:test -f assets/cyber/Containerfile ."),
             "{summary}"
         );
         let _ = fs::remove_dir_all(&root);

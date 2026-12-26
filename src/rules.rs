@@ -796,7 +796,8 @@ fn builtin_hit(rule: &Rule, severity: Severity, file: &File, line: usize, column
     }
 }
 
-fn redact(text: &str) -> String {
+/// Masks quoted literals, well-known token shapes and secret assignments.
+pub fn redact(text: &str) -> String {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         // Quoted literals, well-known token shapes and unquoted assignments.
         Regex::new(

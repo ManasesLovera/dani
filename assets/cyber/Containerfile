@@ -1,20 +1,31 @@
 # Cyber sandbox image for dani.
 #
 # dani never builds or pulls images on its own. Build this recipe once on the
-# host, then restart dani (or point [sandbox] image at your tag in config.toml):
+# host from the dani source folder (the dani-cyber-* helpers are compiled from
+# it), then restart dani (or point [sandbox] image at your tag in config.toml):
 #
-#   podman build -t localhost/dani-cyber:latest -f assets/cyber/Containerfile assets/cyber
+#   podman build -t localhost/dani-cyber:latest -f assets/cyber/Containerfile .
 #   # Docker fallback:
-#   docker build -t localhost/dani-cyber:latest -f assets/cyber/Containerfile assets/cyber
+#   docker build -t localhost/dani-cyber:latest -f assets/cyber/Containerfile .
 #
-# External cyber tools (Semgrep, Trivy, OSV-Scanner, Gitleaks, Rust helpers)
-# are owned by later tasks (T9/T10); add them here when they land and rebuild
-# the image so commands run inside the sandbox without host installs.
+# External cyber tools (Semgrep, Trivy, OSV-Scanner, Gitleaks) are not included;
+# add them here and rebuild to run them inside the sandbox without host
+# installs.
 #
 # The container runs with a read-only rootfs, tmpfs /tmp, a non-root user
 # (1000:1000), dropped capabilities, no new privileges, and no network unless
 # the policy allows target(s). Keep packages minimal and prefer Python/shell
 # recipes over heavy runtimes such as Node or Java.
+
+FROM docker.io/library/rust:1.97-slim-trixie AS helpers
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+COPY assets assets
+COPY cyber cyber
+RUN cargo build --release --locked -p dani-cyber \
+    && mkdir /out \
+    && find target/release -maxdepth 1 -type f -executable -name 'dani-cyber-*' -exec cp {} /out/ ';'
 
 FROM docker.io/library/debian:trixie-slim
 
@@ -42,6 +53,8 @@ RUN apt-get update \
         socat \
         wget \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=helpers /out/ /usr/local/bin/
 
 # Fixed non-root identity matching dani's CONTAINER_UID/CONTAINER_GID.
 RUN groupadd --gid 1000 cyber \

@@ -14,7 +14,7 @@ native-feeling chat view, background sub-agents, and a tool set
 
 ### Technologies
 
-- Rust (edition 2024), binary crate `dani`
+- Rust (edition 2024), crate `dani` (library and binary) and workspace member `dani-cyber`
 - `ratatui` + `crossterm` for the TUI and raw terminal input
 - `clap` for CLI flags
 - `serde` / `serde_json` / `toml` for provider payloads and config
@@ -47,6 +47,8 @@ Do not reformat unrelated files; keep diffs minimal.
 | Path | Purpose |
 | --- | --- |
 | `src/main.rs` | terminal lifecycle, event loop, CLI flags, terminal capability setup |
+| `src/lib.rs` | the `dani` library: module list shared by the binary and `cyber/` |
+| `cyber/` | `dani-cyber` crate: the `dani-cyber-*` sandbox helpers; all their network access goes through `cyber/src/net.rs` |
 | `src/app.rs` | `App` state, `handle_key` key handling, commands, provider/mode switching |
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
 | `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`, `cyber-worker`, `cyber-validator`) and `.dani/agents/*.md` files |
