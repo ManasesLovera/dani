@@ -9,7 +9,8 @@
 - Findings: 4 total (1 validated, 1 confirmed, 1 suspected, 1 false positive)
 - Active findings by effective severity: critical 0, high 1, medium 1, low 0, info 0, none 0, unknown 0
 - Suspected findings by effective severity: critical 1, high 0, medium 0, low 0, info 0, none 0, unknown 0
-- Coverage: 3 recorded cells, 1 tested, 2 not covered
+- Suppressions: 0 active accepted risk(s), 0 proposed, 0 expired, 0 rejected, 0 revoked
+- Coverage: 3 recorded cells, 1 tested, 0 suppressed (accepted risk), 2 not covered
 - Evidence references: 6
 
 ## Scope and methodology
@@ -367,6 +368,30 @@ Not recorded.
 
 Not recorded.
 
+## Suppressions and accepted risks
+
+Source annotations (`dani-ignore`, `cyber-safe`) are claims to verify, never suppressors: deterministic built-in rule hits stay reported. Only an operator-accepted, unexpired entry suppresses anything, and accepted risk never removes a finding or changes its status; every finding above keeps its suppression state and justification. Expired, rejected and revoked entries do not suppress anything.
+
+### Active accepted risks (by finding)
+
+None.
+
+### Proposed (pending operator)
+
+None.
+
+### Expired
+
+None.
+
+### Rejected
+
+None.
+
+### Revoked
+
+None.
+
 ## Assumptions and counterevidence
 
 ### F-001: SQL injection in login
@@ -403,7 +428,13 @@ User content is rendered as HTML.
 
 ## Not covered
 
-The following coverage ledger cells are not marked `tested` and were not covered. Cells not recorded in the coverage ledger were also not covered.
+The following coverage ledger cells are not marked `tested` and were not covered. Cells not recorded in the coverage ledger were also not covered. Suppressed (accepted risk) cells and findings are listed apart from untested gaps.
+
+### Suppressed (accepted risk)
+
+None.
+
+### Not tested
 
 | Target | Endpoint | Parameter | Class | Status | Note |
 | --- | --- | --- | --- | --- | --- |
@@ -431,7 +462,8 @@ The following coverage ledger cells are not marked `tested` and were not covered
 
 - This report reflects only the engagement working data recorded in the ledger; vulnerabilities not recorded there are not included.
 - Suspected findings were not validated by a passing replay and must not be treated as confirmed.
-- Coverage marked `tested` is the testing agents' claim; cells absent from the coverage ledger, and cells listed under "Not covered", were not covered.
+- Coverage marked `tested` is the testing agents' claim; cells absent from the coverage ledger, and cells listed under "Not tested", were not covered.
+- Accepted-risk suppressions are listed with their justification in "Suppressions and accepted risks" and never remove a finding or change its status; expired, rejected and revoked entries do not suppress anything, and source annotations are claims to verify, never suppressors.
 - Report generation is offline: no network requests or live target checks were made while producing it.
 - Evidence files are referenced by path and were not inlined, so the report does not prove their contents beyond the recorded hashes.
 

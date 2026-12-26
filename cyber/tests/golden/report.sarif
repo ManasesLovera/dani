@@ -76,6 +76,7 @@
           }
         ],
         "summary": {
+          "acceptedRisks": 0,
           "confirmed": 1,
           "falsePositive": 1,
           "findings": 4,
