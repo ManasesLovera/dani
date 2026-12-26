@@ -450,7 +450,7 @@ fn report_exports_the_ledger() {
     let output_text = temp.command(REPORT, &[]).output().unwrap();
     let text = String::from_utf8(output_text.stdout).unwrap();
     assert!(
-        text.starts_with("# Security assessment report\n\n## Confirmed findings\n"),
+        text.starts_with("# Security assessment report\n\n## Executive summary\n"),
         "{text}"
     );
 

@@ -600,6 +600,10 @@ fn detail(call: &ToolCall) -> String {
         // The approval sheet renders `detail` as the subject, so show the
         // full method and explicit bounds exactly as the other providers do.
         ToolCall::LoadTest { .. } => call.summary(),
+        ToolCall::WriteReport { format } => match format {
+            Some(format) => format.clone(),
+            None => "markdown + sarif".to_string(),
+        },
     }
 }
 
@@ -658,7 +662,8 @@ fn failed(call: &ToolCall, text: &str) -> bool {
             | ToolCall::CoverageList { .. }
             | ToolCall::EngagementNote { .. }
             | ToolCall::BudgetStatus
-            | ToolCall::CoverageClaim { .. } => starts(&["Engagement state error", "Error: "]),
+            | ToolCall::CoverageClaim { .. }
+            | ToolCall::WriteReport { .. } => starts(&["Engagement state error", "Error: "]),
             // Only the first line is dani's; later ones quote target output.
             ToolCall::ValidateFinding { .. } => !text.lines().next().is_some_and(|line| {
                 line.starts_with("Validation V-") && line.contains(": passed; status ")

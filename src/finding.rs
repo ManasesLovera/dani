@@ -249,16 +249,27 @@ impl FindingDetails {
             }
             Ok(())
         }
+        let given_vector = self
+            .cvss_vector
+            .as_deref()
+            .map(str::trim)
+            .filter(|vector| !vector.is_empty());
         if let Some(raw) = &self.cvss_vector {
             let vector = raw.trim();
             if !vector.is_empty() && !vector.starts_with("CVSS:") {
                 return Err("cvss_vector must start with `CVSS:`".to_string());
             }
         }
+        // Validates the vector and computes its score when none was given.
+        let computed_score = given_vector
+            .map(crate::report::cvss_base_score)
+            .transpose()?;
         if let Some(raw) = &self.cvss_score {
             let score = raw.trim().parse::<f64>().ok().filter(|s| (0.0..=10.0).contains(s));
             finding.cvss_score =
                 Some(score.ok_or_else(|| format!("cvss_score {raw:?} must be from 0 to 10"))?);
+        } else if let Some(score) = computed_score {
+            finding.cvss_score = Some(score);
         }
         if let Some(raw) = &self.confidence {
             let confidence = raw.trim().to_ascii_lowercase();
@@ -367,6 +378,47 @@ mod tests {
         let mut finding = Finding { status: FindingStatus::Validated, ..Default::default() };
         finding.enforce_status();
         assert_eq!(finding.status, FindingStatus::Confirmed);
+    }
+
+    #[test]
+    fn valid_cvss_vectors_are_scored_and_invalid_ones_rejected() {
+        let mut finding = Finding::default();
+        FindingDetails {
+            cvss_vector: Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".into()),
+            ..Default::default()
+        }
+        .apply(&mut finding)
+        .unwrap();
+        assert_eq!(finding.cvss_score, Some(9.8));
+        assert_eq!(finding.cvss_vector, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H");
+
+        FindingDetails {
+            cvss_vector: Some("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H".into()),
+            ..Default::default()
+        }
+        .apply(&mut finding)
+        .unwrap();
+        assert_eq!(finding.cvss_score, Some(10.0));
+
+        let mut bad = Finding::default();
+        for vector in ["CVSS:3.1/AV:N", "CVSS:9.9/AV:N", "CVSS:2.0/AV:N/AC:L/Au:N/C:P/I:P/A:P"] {
+            assert!(
+                FindingDetails { cvss_vector: Some(vector.into()), ..Default::default() }
+                    .apply(&mut bad)
+                    .is_err(),
+                "{vector}"
+            );
+        }
+        // An explicit score is kept when given.
+        let mut explicit = Finding::default();
+        FindingDetails {
+            cvss_vector: Some("CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:C/C:L/I:L/A:N".into()),
+            cvss_score: Some("5.3".into()),
+            ..Default::default()
+        }
+        .apply(&mut explicit)
+        .unwrap();
+        assert_eq!(explicit.cvss_score, Some(5.3));
     }
 
     #[test]

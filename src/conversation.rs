@@ -23,7 +23,7 @@ use crate::sandbox;
 use crate::tools::{self, ToolCall};
 
 /// Tools as explained to the CLI providers, which lack native function calling.
-const TOOL_DOCS: [(&str, &str); 32] = [
+const TOOL_DOCS: [(&str, &str); 33] = [
     ("bash", "{\"command\": string} run a shell command"),
     ("read_file", "{\"path\": string, \"offset\": number?, \"limit\": number?} read a file; long files come in pages, offset is the first line"),
     ("write_file", "{\"path\": string, \"content\": string} write a file"),
@@ -56,6 +56,7 @@ const TOOL_DOCS: [(&str, &str); 32] = [
     ("coverage_list", "{\"target\": string?, \"endpoint\": string?, \"parameter\": string?, \"vuln_class\": string?, \"status\": string?, \"limit\": number?} list coverage ledger entries (cyber only)"),
     ("engagement_note", "{\"note\": string} append a timestamped note to the engagement notes.md (cyber only)"),
     ("budget_status", "{} show the engagement budget counters: time spent, requests, rate tokens and tool calls (cyber only)"),
+    ("write_report", "{\"format\": string?} write the engagement report into the engagement directory: report.md (Markdown) and/or report.sarif (SARIF 2.1.0); format is markdown, sarif or both (default); separates validated/confirmed, suspected and false-positive findings, lists negative-control results, coverage gaps, budgets and limitations, and redacts secrets and personal data (cyber only)"),
 ];
 
 /// Default git workflow sent to every chat and agent. A project's `AGENTS.md`

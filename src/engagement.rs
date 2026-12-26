@@ -1025,6 +1025,17 @@ impl Store {
     }
 }
 
+/// Atomically writes `name` inside the engagement directory `dir`, refusing
+/// symlinks on the way.
+pub fn write_engagement_file(dir: &Path, name: &str, content: &[u8]) -> Result<PathBuf, String> {
+    let path = dir.join(name);
+    crate::scope::refuse_links(&path)?;
+    fs::create_dir_all(dir)
+        .map_err(|err| format!("cannot create engagement directory {}: {err}", dir.display()))?;
+    atomic_write(dir, name, content)?;
+    Ok(path)
+}
+
 /// The bounded engagement summary for the chat working directory `cwd`.
 /// Never fails: errors are reported as a short bounded line.
 pub fn summary(cwd: &Path) -> String {
