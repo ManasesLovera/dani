@@ -777,6 +777,7 @@ pub fn state_path(cwd: &Path) -> PathBuf {
 /// directory (`.dani/cyber/<engagement-id>/toolchain.json`).
 pub fn record_state(cwd: &Path, report: &Report) -> Result<PathBuf, String> {
     let path = state_path(cwd);
+    crate::scope::refuse_links(&path)?;
     let text = serde_json::to_string_pretty(report)
         .map_err(|err| format!("cannot serialize tool availability: {err}"))?;
     atomic_write(&path, &text)?;

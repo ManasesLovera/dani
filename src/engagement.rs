@@ -478,6 +478,10 @@ impl Store {
     /// and the non-authoritative `engagement.toml` marker.
     pub fn open(cwd: &Path) -> Result<Store, String> {
         let dir = engagement_dir(cwd);
+        // Before creating anything: a link here would redirect every write.
+        for name in SUBDIRS.into_iter().chain([LOCK_FILE, MARKER_FILE]) {
+            crate::scope::refuse_links(&dir.join(name))?;
+        }
         fs::create_dir_all(&dir)
             .map_err(|err| format!("cannot create engagement directory {}: {err}", dir.display()))?;
         for sub in SUBDIRS {

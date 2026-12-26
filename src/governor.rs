@@ -910,8 +910,9 @@ impl Governor {
 
     fn write_output(&self, call_id: &str, output: &str) -> Result<(), String> {
         let dir = self.inner.runs_dir.join("outputs");
-        ensure_private_dir(&dir)?;
         let path = dir.join(format!("{call_id}.txt"));
+        crate::scope::refuse_links(&path)?;
+        ensure_private_dir(&dir)?;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -989,6 +990,7 @@ impl Governor {
             .audit_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::scope::refuse_links(&self.inner.audit_path)?;
         if let Some(parent) = self.inner.audit_path.parent() {
             ensure_private_dir(parent)?;
         }

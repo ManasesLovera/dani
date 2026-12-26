@@ -52,7 +52,7 @@ Do not reformat unrelated files; keep diffs minimal.
 | `cyber/` | `dani-cyber` crate: the `dani-cyber-*` sandbox helpers; all their network access goes through `cyber/src/net.rs` |
 | `src/app.rs` | `App` state, `handle_key` key handling, commands, provider/mode switching |
 | `src/conversation.rs` | one chat with a model: history, streaming, tool rounds, system prompt |
-| `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`, `cyber-worker`, `cyber-validator`) and `.dani/agents/*.md` files |
+| `src/agents.rs` | built-in agents (`general`, `planner`, `coder`, `reviewer`, `cyber`, `cyber-source`, `cyber-worker`, `cyber-validator`) and `.dani/agents/*.md` files |
 | `src/baseline.rs` | read-only git snapshots, diffs, commit ranges, reviewed-SHA ledger and file classification |
 | `src/sandbox.rs` | container runtime detection (Podman then Docker) and sandboxed commands for cyber profiles |
 | `src/scope.rs` | engagement scope parsing (`engagement.toml`) and host, CIDR, port, path and method matching |
@@ -108,7 +108,7 @@ Do not reformat unrelated files; keep diffs minimal.
   language.
 - **Every prompt or instruction sent to a sub-agent must be written in
   English**, even when the user's message was in Spanish. This applies to
-  `planner`, `coder`, `reviewer`, `general`, `cyber`, `cyber-worker`, `cyber-validator`, any task spawned with
+  `planner`, `coder`, `reviewer`, `general`, `cyber`, `cyber-source`, `cyber-worker`, `cyber-validator`, any task spawned with
   `spawn_agent` or `create_tasks`, and any follow-up sent with
   `message_agent`. Sub-agents understand Spanish input, but they must never be
   addressed in Spanish.

@@ -172,7 +172,11 @@ impl Board {
                 let profile = chat.agent.as_ref().and_then(|agent| agent.profile.as_deref());
                 chat.is_cyber_profile()
                     && profile
-                        .is_some_and(|name| !name.contains("worker") && !name.contains("validator"))
+                        .is_some_and(|name| {
+                        name != "cyber-source"
+                            && !name.contains("worker")
+                            && !name.contains("validator")
+                    })
             });
         let done = match call {
             _ if !lead => Err("only a cyber lead may manage workers".to_string()),

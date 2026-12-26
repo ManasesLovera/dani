@@ -33,11 +33,11 @@ const TOOL_DOCS: [(&str, &str); 31] = [
     ("glob", "{\"pattern\": string, \"path\": string?} list files matching a glob like **/*.rs, newest first (respects .gitignore)"),
     ("grep", "{\"pattern\": string, \"path\": string?, \"glob\": string?, \"ignore_case\": bool?} regex search of file contents, returns path:line: text (respects .gitignore)"),
     ("load_skill", "{\"name\": string?, \"query\": string?} load a cybersecurity skill playbook by name, or search the skill library by keywords or tags when unsure of the name; returns the skill or a list of matching names to load"),
-    ("security_scan", "{\"path\": string?, \"min_severity\": string?} run dani's offline security rules (injection, web, crypto, config, CI) over a file or folder; hits are suspected candidates to verify"),
+    ("security_scan", "{\"path\": string?, \"min_severity\": string?, \"record\": bool?} run dani's offline security rules (injection, web, crypto, config, CI) over a file or folder; hits are suspected candidates to verify"),
     ("secret_scan", "{\"source\": \"tree\"|\"changes\"|\"push\"|\"history\"?, \"path\": string?, \"range\": string?, \"include_tests\": bool?, \"record\": bool?} scan locally for leaked credentials and private keys; reports file, line, kind, commit and count, never the value; record (cyber only) saves new hits as suspected findings"),
     ("ask_user", "{\"questions\": [{\"header\": string, \"question\": string, \"multi_select\": bool?, \"options\": [{\"label\": string, \"description\": string}]}]} ask the user 1 to 4 multiple-choice questions with 2 to 4 options each and wait for the answers; header is a tab label of 12 characters at most, a free-text choice is always added, a recommended option goes first with (Recommended) after its label"),
     ("check_tools", "{\"scenario\": string?, \"tools\": [string]?} read-only cyber tool inventory: detect which catalogued tools are available on the host and in the sandbox image; missing tools come with why each helps, the scenarios and skills that use it and install commands per distro; prefer tools in the sandbox image and ask the user with ask_user before installing anything or running an install command"),
-    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer, cyber, cyber-worker and cyber-validator, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
+    ("spawn_agent", "{\"agent\": string, \"title\": string, \"prompt\": string, \"model\": string?} start an agent in the background on one piece of work; it cannot see this chat, so the prompt must hold everything it needs; it uses a default model for this chat's provider unless model is given; built-in agents are planner, general, coder, reviewer, cyber, cyber-source, cyber-worker and cyber-validator, and planner is for researching the repo, docs and alternatives and writing an implementation plan before a coder implements it; you get a notice when it ends"),
     ("create_tasks", "{\"tasks\": [{\"title\": string, \"prompt\": string, \"steps\": [string], \"after\": string?}]} queue tasks that each pass through agents in order, such as steps [\"planner\", \"coder\", \"reviewer\"] or [\"coder\", \"reviewer\"]; use planner for research and a plan before implementation and coder to implement; an agent works on one task at a time and takes the next as soon as it hands one over, coder#2 is a second coder and coder@deepseek-v4.1-flash one on that model; agents use a default model for this chat's provider unless a step names one; a reviewer sends a task back when it needs changes; after is the title or number of a task this one builds on"),
     ("message_agent", "{\"task\": number, \"agent\": string?, \"message\": string, \"interrupt\": bool?} send a message to any agent of a task, at any time; the one working (the default) gets it when its current turn ends, or with interrupt true right away, stopping its current model stream or tool call (and its child processes) and continuing the same task on the same history with the message, its work so far kept; use interrupt when its current work must stop or its direction changes; a later one when it starts, one that already had its turn only if the task returns to it; a task that has ended starts again with it"),
     ("set_task_model", "{\"task\": number, \"agent\": string?, \"model\": string} switch a task agent's model, even to another provider or while it works; a call or tool in progress is not interrupted and the new model takes effect right after it finishes, before the next request; any listed model is allowed"),
@@ -499,10 +499,14 @@ impl Conversation {
         }
         let env = self.toolchain_env();
         let cwd = self.cwd.clone();
+        let source_only = self.is_source_profile();
         let (tx, rx) = channel();
         self.startup_rx = Some(rx);
         thread::spawn(move || {
-            let summary = crate::toolchain::startup_summary(&cwd, &env);
+            let mut summary = crate::toolchain::startup_summary(&cwd, &env);
+            if source_only && let Some(revision) = audited_revision(&cwd) {
+                summary = format!("{revision}\n{summary}");
+            }
             let _ = tx.send(summary);
             llm::wake();
         });
@@ -1288,6 +1292,13 @@ impl Conversation {
             self.advance_tools();
             return;
         }
+        if let Some(reason) = self.source_profile_refusal(&call) {
+            let source = self.audit_approval_source(&call, approved_by_user);
+            self.audit_cyber_refusal(&call, "denied", source, &reason, false);
+            self.push_tool_result(format!("Error: {reason}"));
+            self.advance_tools();
+            return;
+        }
         if self.is_cyber_profile() {
             // An invalid trusted engagement fails closed before any tool runs.
             if let Err(err) = self.cyber_guard() {
@@ -1372,7 +1383,20 @@ impl Conversation {
                 }
             };
             let found = self.resolve_sandbox(&settings);
+            let source_only = self.is_source_profile();
             match settings.decide(found, self.sandbox_consent) {
+                // Host mode cannot keep the project read-only or cut the network.
+                sandbox::Decision::Host | sandbox::Decision::Ask if source_only => {
+                    let reason = format!(
+                        "the cyber-source profile only runs commands in a container. {}",
+                        settings.guidance()
+                    );
+                    let source = self.audit_approval_source(&call, approved_by_user);
+                    self.audit_cyber_refusal(&call, "refused", source, &reason, false);
+                    self.push_tool_result(format!("Error: {reason}"));
+                    self.advance_tools();
+                    return;
+                }
                 sandbox::Decision::Host => {
                     if guard.has_engagement() {
                         let reason = "host-mode bash is not available while a trusted engagement \
@@ -1388,7 +1412,7 @@ impl Conversation {
                     // Targeted engagements keep --network=none and add the
                     // scope-enforcing egress gate over a bind-mounted Unix
                     // socket; source mode and missing scopes stay offline.
-                    let (net_policy, gate) = if guard.is_targeted() {
+                    let (net_policy, gate) = if guard.is_targeted() && !source_only {
                         match guard.start_sandbox_gate() {
                             Ok(gate) => {
                                 let gate_dir = gate
@@ -1430,6 +1454,7 @@ impl Conversation {
                             &runtime,
                             &state_root,
                             net_policy,
+                            source_only,
                             cancel,
                         )
                     });
@@ -1568,8 +1593,11 @@ impl Conversation {
                 }
                 let cwd = self.cwd.clone();
                 let state_root = self.cyber_state_root.clone();
+                let offline = self.is_source_profile();
                 self.run_job(call, move |cancel| {
-                    crate::validate::run(&cwd, &id, &guard, &rules, &sandbox, &state_root, cancel)
+                    crate::validate::run(
+                        &cwd, &id, &guard, &rules, &sandbox, &state_root, offline, cancel,
+                    )
                 });
             }
             Err(err) => {
@@ -1584,6 +1612,48 @@ impl Conversation {
     /// True when this chat's agent has a cyber profile (`cyber` or `cyber-*`).
     pub fn is_cyber_profile(&self) -> bool {
         self.agent.as_ref().is_some_and(|agent| agent.is_cyber_profile())
+    }
+
+    fn is_source_profile(&self) -> bool {
+        self.agent
+            .as_ref()
+            .is_some_and(|agent| agent.profile.as_deref() == Some("cyber-source"))
+    }
+
+    /// Why the `cyber-source` profile refuses `call`: it has no network, only
+    /// writes engagement working data and does not review its own findings.
+    fn source_profile_refusal(&self, call: &ToolCall) -> Option<String> {
+        if !self.is_source_profile() {
+            return None;
+        }
+        // Repository content is untrusted: a linked engagement directory would
+        // send dani's own writes into the project.
+        if let Err(err) = sandbox::source_engagement_dir(&self.cwd) {
+            return Some(err);
+        }
+        match call {
+            ToolCall::SearchWeb { .. } | ToolCall::FetchWeb { .. } => {
+                Some("the cyber-source profile has no network access".to_string())
+            }
+            ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
+                let allowed = sandbox::source_writable(&self.cwd, path);
+                (!allowed).then(|| {
+                    "the project is read-only for cyber-source; write only under .dani/cyber/"
+                        .to_string()
+                })
+            }
+            ToolCall::FindingSave { status: Some(status), .. }
+                if crate::finding::FindingStatus::parse(status)
+                    == Ok(crate::finding::FindingStatus::Confirmed) =>
+            {
+                Some(
+                    "only a fresh cyber-validator may mark a source finding confirmed; save it \
+                     as suspected"
+                        .to_string(),
+                )
+            }
+            _ => None,
+        }
     }
 
     /// Detection environment for `check_tools` and the cyber startup check:
@@ -2671,6 +2741,16 @@ fn new_opencode_session() -> String {
     format!("dani-{}", llm::new_session_id())
 }
 
+/// The git revision a source audit describes, from the T17 baseline utilities.
+fn audited_revision(cwd: &Path) -> Option<String> {
+    let repo = crate::baseline::Repo::open(cwd).ok()??;
+    Some(format!(
+        "Audited revision: {} (branch {}); uncommitted changes are included.",
+        repo.head()?,
+        repo.branch().unwrap_or_else(|| "detached".to_string())
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3241,6 +3321,124 @@ mod tests {
     }
 
     #[test]
+    fn cyber_source_runs_offline_with_a_read_only_repository() {
+        let root = crate::sandbox::test_support::temp_dir("conv-cyber-source");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let bin = root.join("bin");
+        let log = root.join("calls.log");
+        crate::sandbox::test_support::put_script(
+            &bin,
+            "podman",
+            &crate::sandbox::test_support::fake_runtime_script(&log, true),
+        );
+        // Even a targeted engagement gives this profile no egress gate.
+        import_root_scope(
+            &project,
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"a.test\"]\n\
+             [approval]\nallow = [\"echo\"]\n",
+        );
+        save_sandbox_config(Some("auto"), Some("fake-cyber:test"));
+        let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber-source");
+
+        chat.run_tool(ToolCall::Bash { command: "echo ok".into() });
+        wait_tool(&mut chat);
+        let calls = crate::sandbox::test_support::calls(&log);
+        let run = calls.iter().find(|call| call[0] == "run").expect("sandbox run");
+        assert!(run.contains(&"--network=none".to_string()), "{run:?}");
+        let mounted = |target: &str| {
+            let found = run.iter().find(|arg| arg.split(',').any(|part| part == target));
+            found.unwrap_or_else(|| panic!("{run:?}"))
+        };
+        assert!(mounted("target=/workspace").ends_with(",readonly"), "{run:?}");
+        assert!(!mounted("target=/engagement").ends_with(",readonly"), "{run:?}");
+        assert!(!run.iter().any(|arg| arg.contains("_PROXY") || arg.contains("gate")), "{run:?}");
+
+        let write = |path: &str| ToolCall::WriteFile { path: path.into(), content: "x".into() };
+        std::os::unix::fs::symlink(project.join("src"), project.join(".dani/cyber/link")).unwrap();
+        for call in [
+            write("src/main.rs"),
+            write(".dani/cyber/../../src/main.rs"),
+            write(".dani/cyber/link/main.rs"),
+            write(".dani/cyber/link/../escape.rs"),
+            ToolCall::FetchWeb { url: "https://a.test/".into() },
+            ToolCall::SearchWeb { query: "x".into(), num_results: 1 },
+        ] {
+            chat.run_tool(call);
+            wait_tool(&mut chat);
+            assert!(last_tool(&chat).starts_with("Error: the "), "{}", last_tool(&chat));
+        }
+        assert!(!project.join("src/main.rs").exists());
+        chat.run_tool(write(".dani/cyber/pocs/poc.sh"));
+        wait_tool(&mut chat);
+        assert!(project.join(".dani/cyber/pocs/poc.sh").is_file(), "{}", last_tool(&chat));
+
+        let confirmed = crate::tools::build_call(
+            "finding_save",
+            &serde_json::json!({
+                "title": "t", "vuln_class": "sqli", "target": "repository",
+                "description": "d", "status": "confirmed"
+            }),
+        )
+        .unwrap();
+        chat.run_tool(confirmed);
+        wait_tool(&mut chat);
+        assert!(last_tool(&chat).contains("cyber-validator"), "{}", last_tool(&chat));
+
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_linked_engagement_directory_is_never_written_through() {
+        for link in [".dani", ".dani/cyber"] {
+            let root = crate::sandbox::test_support::temp_dir("conv-source-linked");
+            let project = root.join("project");
+            let target = project.join("src");
+            std::fs::create_dir_all(&target).unwrap();
+            let link = project.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let template = root.join("engagement.toml");
+            std::fs::write(&template, "scenario = \"source-audit\"\n").unwrap();
+            crate::scope::import_engagement_in(&cyber_state_root(&project), &project, Some(&template))
+                .unwrap();
+            let mut chat = cyber_chat(&project, None, "cyber-source");
+
+            let prompt = chat.system_prompt();
+            let env = chat.toolchain_env();
+            let _ = crate::toolchain::startup_summary(&project, &env);
+            chat.run_tool(ToolCall::ReadFile { path: "x".into(), offset: None, limit: None });
+            wait_tool(&mut chat);
+
+            assert!(last_tool(&chat).contains("real directory"), "{}", last_tool(&chat));
+            assert!(prompt.contains("symlink"), "{prompt}");
+            let written: Vec<_> = std::fs::read_dir(&target).unwrap().collect();
+            assert!(written.is_empty(), "{}: {written:?}", link.display());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn cyber_source_never_falls_back_to_the_host() {
+        let root = crate::sandbox::test_support::temp_dir("conv-source-host");
+        let project = root.join("project");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        for runtime in ["auto", "host"] {
+            save_sandbox_config(Some(runtime), Some("fake-cyber:test"));
+            let mut chat = cyber_chat(&project, Some(bin.as_os_str()), "cyber-source");
+            chat.run_tool(ToolCall::Bash { command: "touch escaped".into() });
+            assert!(chat.question.is_none() && chat.running_tool.is_none(), "{runtime}");
+            assert!(last_tool(&chat).contains("only runs commands in a container"));
+        }
+        assert!(!project.join("escaped").exists());
+        clear_test_config();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn cyber_bash_runs_in_sandbox_with_guard_first() {
         let root = crate::sandbox::test_support::temp_dir("conv-route");
         let project = root.join("project");
@@ -3771,6 +3969,14 @@ mod tests {
         assert!(std::fs::symlink_metadata(&cyber).unwrap().file_type().is_symlink());
         assert!(cyber.join("engagement.toml").is_file());
         assert!(old_dir.join("engagement.toml").is_file());
+        // While the link is there nothing can be audited, so calls fail closed.
+        let mut linked = cyber_chat(&project, None, "cyber");
+        linked.run_tool(ToolCall::FetchWeb { url: "http://evil.test/ok".into() });
+        wait_tool(&mut linked);
+        assert!(last_tool(&linked).contains("symlink"), "{}", last_tool(&linked));
+        // As a real directory, the forged file is still not a scope.
+        std::fs::remove_file(&cyber).unwrap();
+        std::fs::rename(&forged_dir, &cyber).unwrap();
         for url in [
             "http://127.0.0.1/admin",
             "http://evil.test/ok",
@@ -5102,7 +5308,7 @@ exit 0
         let mut source = cyber_chat(&source_project, None, "cyber");
         let _ = source.cyber_guard().unwrap();
         assert!(
-            source.system_prompt().contains("mode = source (white-box source audit; no network access)"),
+            source.system_prompt().contains("mode = source (white-box source audit; no network access; scenario = source-audit)"),
             "{}",
             source.system_prompt()
         );
