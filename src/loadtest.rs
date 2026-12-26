@@ -57,7 +57,10 @@ pub const LOCKOUT_FAILURES: u32 = 5;
 pub const MAX_BODY: usize = 64 * 1024;
 /// Per-request timeout for the host transport.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Window in which a transient governor refusal is retried.
+/// Minimum window in which a transient governor refusal is retried. The
+/// effective window is widened to cover the engagement's pacing interval and
+/// the per-request timeout, so a slow authorized rate or a long in-flight
+/// lease does not abort a valid run.
 const RETRY_WINDOW: Duration = Duration::from_secs(5);
 
 /// One bounded reply from a transport.
@@ -760,12 +763,31 @@ fn is_refusal(error: &str) -> bool {
         || is_scope_reason(error)
 }
 
+/// Retry window for transient governor refusals: at least [`RETRY_WINDOW`],
+/// the engagement's rate interval plus one second (for `max_rate` slow enough
+/// that its wait exceeds 5 s), and the request timeout plus one second (for a
+/// concurrency lease held by a slow in-flight request).
+fn guard_retry_window(guard: &NetGuard, timeout: Duration) -> Duration {
+    let mut window = RETRY_WINDOW.max(timeout.saturating_add(Duration::from_secs(1)));
+    if let Some(rate) = guard.scope().and_then(|scope| scope.max_rate)
+        && rate.is_finite()
+        && rate > 0.0
+    {
+        let interval = Duration::try_from_secs_f64(1.0 / rate)
+            .unwrap_or(Duration::from_secs(u64::MAX))
+            .saturating_add(Duration::from_secs(1));
+        window = window.max(interval);
+    }
+    window
+}
+
 /// Host transport: every request re-enters the trusted scope gate and
 /// governor through `NetGuard::client_for`. Transient rate/concurrency
 /// refusals are retried within a bounded window; other refusals stop the run.
 struct GuardTransport<'a> {
     guard: &'a NetGuard,
     timeout: Duration,
+    retry_window: Duration,
 }
 
 impl Transport for GuardTransport<'_> {
@@ -778,7 +800,7 @@ impl Transport for GuardTransport<'_> {
     ) -> Result<Reply, TransportError> {
         let verb = Method::from_bytes(method.as_bytes())
             .map_err(|_| TransportError::Refused(format!("invalid HTTP method {method:?}")))?;
-        let deadline = Instant::now() + RETRY_WINDOW;
+        let retry_started = Instant::now();
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(TransportError::Refused("stopped by user".to_string()));
@@ -819,7 +841,7 @@ impl Transport for GuardTransport<'_> {
                 }
                 Err(err) => {
                     if let Some(wait) = transient(&err)
-                        && Instant::now() + wait < deadline
+                        && retry_started.elapsed().saturating_add(wait) <= self.retry_window
                     {
                         if interrupted_wait(wait, stop, cancel) {
                             return Err(TransportError::Refused("stopped by user".to_string()));
@@ -858,7 +880,8 @@ pub fn run_guarded(
     let timeout = REQUEST_TIMEOUT.min(Duration::from_secs(
         bounds.duration_secs.saturating_add(1),
     ));
-    let transport = GuardTransport { guard, timeout };
+    let retry_window = guard_retry_window(guard, timeout);
+    let transport = GuardTransport { guard, timeout, retry_window };
     run(&transport, url, method, bounds, limiter, &host, cancel)
 }
 
@@ -915,7 +938,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
-    use crate::scope::{parse_engagement, Engagement, Scope};
+    use crate::scope::{parse_engagement, Scope};
 
     fn bounds(rate: f64, concurrency: u32, duration: u64, jitter: u64) -> Bounds {
         Bounds { rate_per_second: rate, concurrency, duration_secs: duration, jitter_ms: jitter }
@@ -1390,6 +1413,42 @@ mod tests {
             assert!(gap >= Duration::from_millis(95), "{gap:?}");
         }
         assert_eq!(report.bounds.jitter_ms, 25);
+    }
+
+    #[test]
+    fn governor_retry_window_covers_slow_rates_and_long_leases() {
+        let scope = parse_engagement(
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\n\
+             ports = [80]\nmax_rate = 0.1\n",
+        )
+        .unwrap()
+        .scope;
+        let guard = NetGuard::targeted(scope);
+        let window = guard_retry_window(&guard, Duration::from_secs(10));
+        // 0.1 req/s waits 10 s for a token; the old 5 s window aborted here.
+        assert!(window >= Duration::from_secs(11), "{window:?}");
+        let refusal = "Blocked by governor: rate governor refused the request: rate limit \
+                       reached; retry after 10000ms";
+        let wait = transient(refusal).expect("rate refusal is transient");
+        assert_eq!(wait, Duration::from_secs(10));
+        assert!(RETRY_WINDOW < wait, "the retry exceeds the old fixed window");
+        assert!(
+            Instant::now().elapsed().saturating_add(wait) <= window,
+            "{wait:?} must fit {window:?}"
+        );
+        assert!(is_refusal(refusal));
+        // A slow in-flight request holding the only concurrency lease is
+        // covered too, with or without a scope rate.
+        let no_rate = parse_engagement(
+            "mode = \"blackbox\"\n[scope]\nallowed_hosts = [\"127.0.0.1\"]\nports = [80]\n",
+        )
+        .unwrap()
+        .scope;
+        let guard = NetGuard::targeted(no_rate);
+        assert!(
+            guard_retry_window(&guard, Duration::from_secs(10)) >= Duration::from_secs(11)
+        );
+        assert!(guard_retry_window(&guard, Duration::from_secs(2)) >= RETRY_WINDOW);
     }
 
     #[test]

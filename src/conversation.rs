@@ -2086,6 +2086,56 @@ impl Conversation {
 
     /// Works through the queued calls until one has to run or be approved;
     /// once none are left, the results go back to the model together.
+    /// Resolves the effective bounds a confirmation sheet shows for
+    /// `load_test`, so the user approves the values that will actually run
+    /// (defaults lowered by the trusted engagement's `[scope]` limits).
+    fn prepare_confirmation(&mut self, call: ToolCall) -> ToolCall {
+        let (url, method, rate_per_second, concurrency, duration_secs, jitter_ms) = match call {
+            ToolCall::LoadTest {
+                url,
+                method,
+                rate_per_second,
+                concurrency,
+                duration_secs,
+                jitter_ms,
+            } => (url, method, rate_per_second, concurrency, duration_secs, jitter_ms),
+            other => return other,
+        };
+        let method = Some(method.unwrap_or_else(|| "GET".to_string()));
+        let request = crate::loadtest::BoundsRequest {
+            rate_per_second,
+            concurrency,
+            duration_secs,
+            jitter_ms,
+        };
+        let (scope_rate, scope_concurrency) = match self.cyber_guard() {
+            Ok(guard) => guard
+                .scope()
+                .map_or((None, None), |scope| (scope.max_rate, scope.max_concurrency)),
+            Err(_) => (None, None),
+        };
+        match crate::loadtest::Bounds::resolve(&request, scope_rate, scope_concurrency) {
+            Ok(bounds) => ToolCall::LoadTest {
+                url,
+                method,
+                rate_per_second: Some(bounds.rate_per_second),
+                concurrency: Some(bounds.concurrency),
+                duration_secs: Some(bounds.duration_secs),
+                jitter_ms: Some(bounds.jitter_ms),
+            },
+            // Invalid bounds are refused when the call runs; show the request
+            // as written so the refusal explains it.
+            Err(_) => ToolCall::LoadTest {
+                url,
+                method,
+                rate_per_second,
+                concurrency,
+                duration_secs,
+                jitter_ms,
+            },
+        }
+    }
+
     pub fn advance_tools(&mut self) {
         if self.is_cyber_profile() {
             if let Err(err) = self.cyber_guard() {
@@ -2171,6 +2221,7 @@ impl Conversation {
                 tools::ToolDecision::Allow => return self.run_tool(call),
                 tools::ToolDecision::Confirm => {
                     self.deny_selected = false;
+                    let call = self.prepare_confirmation(call);
                     self.pending_tool = Some(call);
                     return;
                 }
@@ -3715,6 +3766,34 @@ mod tests {
         let result = last_tool_message(&chat);
         assert!(!result.text.contains("recorded suspected findings"), "{}", result.text);
         assert_eq!(store.load_findings().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_test_confirmation_shows_the_effective_bounds() {
+        let root = crate::sandbox::test_support::temp_dir("conv-loadtest-bounds");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        import_root_scope(
+            &project,
+            "mode = \"blackbox\"\n[load_testing]\napproved = true\n[scope]\n\
+             allowed_hosts = [\"127.0.0.1\"]\nports = [8080]\nmax_rate = 2\n\
+             max_concurrency = 1\n",
+        );
+        let mut chat = cyber_chat(&project, None, "cyber");
+        chat.agent.as_mut().unwrap().tools.push("load_test");
+        chat.mode_override = Some("auto");
+        chat.tool_queue.push_back(tools::Block::from_named_args(
+            "load_test",
+            serde_json::json!({"url": "http://127.0.0.1:8080/ok"}),
+        ));
+        chat.advance_tools();
+        let call = chat.pending_tool.as_ref().expect("load_test waits for confirmation");
+        // Defaults lowered by the engagement scope are what the user sees.
+        assert_eq!(
+            call.summary(),
+            "load_test: GET http://127.0.0.1:8080/ok 2/s concurrency 1 10s jitter 0ms"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

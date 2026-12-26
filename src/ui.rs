@@ -3452,6 +3452,31 @@ mod layout_tests {
     }
 
     #[test]
+    fn claude_approval_sheet_shows_the_load_test_bounds() {
+        let mut app = App::new();
+        app.provider = ProviderId::Claude;
+        app.chat.pending_tool = Some(ToolCall::LoadTest {
+            url: "http://127.0.0.1:8080/limited".into(),
+            method: Some("HEAD".into()),
+            rate_per_second: Some(20.0),
+            concurrency: Some(2),
+            duration_secs: Some(5),
+            jitter_ms: Some(25),
+        });
+        let text = screen_at(&mut app, 120, 24).join("\n");
+        for needle in [
+            "Tool use",
+            "load_test: HEAD http://127.0.0.1:8080/limited",
+            "20/s",
+            "concurrency 2",
+            "5s",
+            "jitter 25ms",
+        ] {
+            assert!(text.contains(needle), "{needle}:\n{text}");
+        }
+    }
+
+    #[test]
     fn startup_opens_the_chat_view_for_every_provider() {
         for provider in ProviderId::ALL {
             let mut app = App::new();

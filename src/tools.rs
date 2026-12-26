@@ -474,20 +474,16 @@ impl ToolCall {
             },
             ToolCall::ValidateFinding { id } => format!("validate_finding: {id}"),
             ToolCall::LoadTest { url, method, rate_per_second, concurrency, duration_secs, jitter_ms } => {
-                let mut parts = vec![method.clone().unwrap_or_else(|| "GET".to_string()), url.clone()];
-                if let Some(rate) = rate_per_second {
-                    parts.push(format!("{rate}/s"));
-                }
-                if let Some(concurrency) = concurrency {
-                    parts.push(format!("concurrency {concurrency}"));
-                }
-                if let Some(duration) = duration_secs {
-                    parts.push(format!("{duration}s"));
-                }
-                if let Some(jitter) = jitter_ms {
-                    parts.push(format!("jitter {jitter}ms"));
-                }
-                format!("load_test: {}", parts.join(" "))
+                // Always show every bound: the confirmation sheet renders this
+                // summary, and omitted values resolve to these defaults.
+                format!(
+                    "load_test: {} {url} {}/s concurrency {} {}s jitter {}ms",
+                    method.as_deref().unwrap_or("GET"),
+                    rate_per_second.unwrap_or(crate::loadtest::DEFAULT_RPS),
+                    concurrency.unwrap_or(crate::loadtest::DEFAULT_CONCURRENCY),
+                    duration_secs.unwrap_or(crate::loadtest::DEFAULT_DURATION_SECS),
+                    jitter_ms.unwrap_or(0),
+                )
             }
         }
     }
@@ -2776,7 +2772,10 @@ mod tests {
             parse(&canonical_block("load_test", &json!({"url": "https://a.test/"})))
                 .expect("parses"),
         );
-        assert_eq!(minimal.summary(), "load_test: GET https://a.test/");
+        assert_eq!(
+            minimal.summary(),
+            "load_test: GET https://a.test/ 5/s concurrency 2 10s jitter 0ms"
+        );
         assert!(build_call("load_test", &json!({"url": " "})).is_none());
         assert!(build_call("load_test", &json!({"url": "http://a.test/", "concurrency": -1})).is_none());
         assert!(build_call("load_test", &json!({"url": "http://a.test/", "rate_per_second": "fast"})).is_none());
