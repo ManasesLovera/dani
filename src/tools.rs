@@ -184,11 +184,63 @@ pub enum ToolCall {
         #[serde(default)]
         format: Option<String>,
     },
+    /// Cyber-only: propose a false-positive or accepted-risk suppression.
+    /// Proposals never hide findings until the operator accepts them (T22).
+    SuppressionPropose {
+        /// Existing finding id; alternatively give rule + path/target.
+        #[serde(default)]
+        finding: Option<String>,
+        #[serde(default)]
+        rule: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
+        reason: String,
+        #[serde(default)]
+        expires_at: Option<String>,
+        /// Filled in by the harness with the calling agent.
+        #[serde(default)]
+        author: String,
+    },
+    /// Cyber-only: operator-confirmed direct accepted-risk entry (T22).
+    SuppressionAdd {
+        #[serde(default)]
+        finding: Option<String>,
+        #[serde(default)]
+        rule: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
+        reason: String,
+        #[serde(default)]
+        expires_at: Option<String>,
+    },
+    /// Cyber-only: operator-confirmed acceptance of a proposed suppression.
+    SuppressionAccept {
+        id: String,
+        #[serde(default)]
+        expires_at: Option<String>,
+    },
+    /// Cyber-only: operator-confirmed rejection of a proposed suppression.
+    SuppressionReject { id: String },
+    /// Cyber-only: list suppressions and accepted risks.
+    SuppressionList {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        finding: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Cyber-only: revoke a suppression; the finding surfaces immediately.
+    SuppressionRevoke { id: String },
 }
 
 /// Tools that read or change persistent engagement state. They are only
 /// granted to cyber profiles.
-pub const ENGAGEMENT_TOOLS: [&str; 12] = [
+pub const ENGAGEMENT_TOOLS: [&str; 18] = [
     "finding_save",
     "finding_list",
     "coverage_mark",
@@ -201,6 +253,12 @@ pub const ENGAGEMENT_TOOLS: [&str; 12] = [
     "stop_cyber_workers",
     "load_test",
     "write_report",
+    "suppression_propose",
+    "suppression_add",
+    "suppression_accept",
+    "suppression_reject",
+    "suppression_list",
+    "suppression_revoke",
 ];
 
 /// One worker a cyber lead asks for: a shard (vulnerability class and
@@ -269,6 +327,12 @@ impl ToolCall {
             ToolCall::ValidateFinding { .. } => "validate_finding",
             ToolCall::LoadTest { .. } => "load_test",
             ToolCall::WriteReport { .. } => "write_report",
+            ToolCall::SuppressionPropose { .. } => "suppression_propose",
+            ToolCall::SuppressionAdd { .. } => "suppression_add",
+            ToolCall::SuppressionAccept { .. } => "suppression_accept",
+            ToolCall::SuppressionReject { .. } => "suppression_reject",
+            ToolCall::SuppressionList { .. } => "suppression_list",
+            ToolCall::SuppressionRevoke { .. } => "suppression_revoke",
         }
     }
 
@@ -290,6 +354,12 @@ impl ToolCall {
                 | ToolCall::StopCyberWorkers { .. }
                 | ToolCall::LoadTest { .. }
                 | ToolCall::WriteReport { .. }
+                | ToolCall::SuppressionPropose { .. }
+                | ToolCall::SuppressionAdd { .. }
+                | ToolCall::SuppressionAccept { .. }
+                | ToolCall::SuppressionReject { .. }
+                | ToolCall::SuppressionList { .. }
+                | ToolCall::SuppressionRevoke { .. }
         )
     }
 
@@ -498,7 +568,73 @@ impl ToolCall {
                 Some(format) => format!("write_report: {format}"),
                 None => "write_report".to_string(),
             },
+            ToolCall::SuppressionPropose { finding, rule, path, target, reason, expires_at, .. } => {
+                format!(
+                    "suppression_propose: {} ({}){}",
+                    suppression_subject(finding.as_deref(), rule.as_deref(), path.as_deref(), target.as_deref()),
+                    brief(reason),
+                    suppression_expiry(expires_at.as_deref())
+                )
+            }
+            ToolCall::SuppressionAdd { finding, rule, path, target, reason, expires_at } => {
+                format!(
+                    "suppression_add: {} ({}){}",
+                    suppression_subject(finding.as_deref(), rule.as_deref(), path.as_deref(), target.as_deref()),
+                    brief(reason),
+                    suppression_expiry(expires_at.as_deref())
+                )
+            }
+            ToolCall::SuppressionAccept { id, expires_at } => {
+                format!(
+                    "suppression_accept: {id}{} (operator confirmed)",
+                    suppression_expiry(expires_at.as_deref())
+                )
+            }
+            ToolCall::SuppressionReject { id } => {
+                format!("suppression_reject: {id} (operator confirmed)")
+            }
+            ToolCall::SuppressionList { status, finding, .. } => {
+                let mut parts = Vec::new();
+                if let Some(status) = status {
+                    parts.push(format!("status={status}"));
+                }
+                if let Some(finding) = finding {
+                    parts.push(format!("finding={finding}"));
+                }
+                if parts.is_empty() {
+                    "suppression_list".to_string()
+                } else {
+                    format!("suppression_list: {}", parts.join(" "))
+                }
+            }
+            ToolCall::SuppressionRevoke { id } => format!("suppression_revoke: {id}"),
         }
+    }
+}
+
+fn suppression_subject(
+    finding: Option<&str>,
+    rule: Option<&str>,
+    path: Option<&str>,
+    target: Option<&str>,
+) -> String {
+    if let Some(finding) = finding {
+        return format!("finding {finding}");
+    }
+    let mut text = format!("rule {}", rule.unwrap_or("?"));
+    if let Some(path) = path {
+        text.push_str(&format!(" at {path}"));
+    }
+    if let Some(target) = target {
+        text.push_str(&format!(" on {target}"));
+    }
+    text
+}
+
+fn suppression_expiry(expires_at: Option<&str>) -> String {
+    match expires_at {
+        Some(at) => format!(" expires {at}"),
+        None => String::new(),
     }
 }
 
@@ -517,10 +653,23 @@ pub fn decision(mode: &str, call: &ToolCall) -> ToolDecision {
             | ToolCall::EditFile { .. }
             | ToolCall::ValidateFinding { .. }
             | ToolCall::LoadTest { .. }
+            | ToolCall::SuppressionPropose { .. }
+            | ToolCall::SuppressionAdd { .. }
+            | ToolCall::SuppressionAccept { .. }
+            | ToolCall::SuppressionReject { .. }
+            | ToolCall::SuppressionRevoke { .. }
+    );
+    let operator = matches!(
+        call,
+        ToolCall::SuppressionAdd { .. }
+            | ToolCall::SuppressionAccept { .. }
+            | ToolCall::SuppressionReject { .. }
     );
 
     match mode {
         "plan" if writes => ToolDecision::Block,
+        // Operator decisions on suppressions always need explicit approval.
+        _ if operator => ToolDecision::Confirm,
         // "ask" is the same mode under OpenCode Go's and Antigravity's name.
         "manual" | "ask" if writes => ToolDecision::Confirm,
         "acceptEdits"
@@ -1021,6 +1170,34 @@ pub(crate) fn build_call(name: &str, args: &Value) -> Option<ToolCall> {
             }
         }
         "write_report" => ToolCall::WriteReport { format: opt_str(args, "format") },
+        "suppression_propose" => ToolCall::SuppressionPropose {
+            finding: opt_str(args, "finding").or_else(|| opt_str(args, "finding_id")),
+            rule: opt_str(args, "rule"),
+            path: opt_str(args, "path"),
+            target: opt_str(args, "target"),
+            reason: opt_str(args, "reason")?,
+            expires_at: opt_str(args, "expires_at"),
+            author: opt_str(args, "author").unwrap_or_default(),
+        },
+        "suppression_add" => ToolCall::SuppressionAdd {
+            finding: opt_str(args, "finding").or_else(|| opt_str(args, "finding_id")),
+            rule: opt_str(args, "rule"),
+            path: opt_str(args, "path"),
+            target: opt_str(args, "target"),
+            reason: opt_str(args, "reason")?,
+            expires_at: opt_str(args, "expires_at"),
+        },
+        "suppression_accept" => ToolCall::SuppressionAccept {
+            id: line(args, "id")?,
+            expires_at: opt_str(args, "expires_at"),
+        },
+        "suppression_reject" => ToolCall::SuppressionReject { id: line(args, "id")? },
+        "suppression_list" => ToolCall::SuppressionList {
+            status: opt_str(args, "status"),
+            finding: opt_str(args, "finding").or_else(|| opt_str(args, "finding_id")),
+            limit: opt_usize(args, "limit"),
+        },
+        "suppression_revoke" => ToolCall::SuppressionRevoke { id: line(args, "id")? },
         "finding_list" => ToolCall::FindingList {
             status: opt_str(args, "status"),
             vuln_class: opt_str(args, "vuln_class"),
@@ -1484,6 +1661,64 @@ fn all_schemas() -> Value {
                 },
             }),
             &[]),
+        tool("suppression_propose",
+            "Propose a false-positive suppression or accepted-risk entry in \
+             `suppressions.jsonl`, scoped to a finding id or to a rule with a path/target and \
+             optional line. A proposal never hides a finding, changes its status or suppresses \
+             a deterministic rule hit; only the operator can accept or reject it. Inline source \
+             comments (dani-ignore / cyber-safe) are claims to verify, never suppressors. \
+             Duplicate active scopes return the existing entry.",
+            json!({
+                "finding": {"type": "string", "description": "Existing finding id, such as `F-001`."},
+                "rule": {"type": "string", "description": "Rule id when not scoping by finding, such as `crypto.weak-hash`."},
+                "path": {"type": "string", "description": "Project-relative path (optionally `file:line`) for a rule scope."},
+                "target": {"type": "string", "description": "Target host or component for a rule scope."},
+                "reason": {"type": "string", "description": "Justification visible in findings and reports."},
+                "expires_at": {"type": "string", "description": "Optional RFC 3339 expiry; expired entries surface the finding again."},
+            }),
+            &["reason"]),
+        tool("suppression_add",
+            "Add an accepted-risk suppression directly. This is an operator action: the call \
+             always requires explicit confirmation in the approval sheet and is refused without \
+             it. Prefer suppression_propose when acting as the agent.",
+            json!({
+                "finding": {"type": "string"},
+                "rule": {"type": "string"},
+                "path": {"type": "string"},
+                "target": {"type": "string"},
+                "reason": {"type": "string"},
+                "expires_at": {"type": "string", "description": "Optional RFC 3339 expiry."},
+            }),
+            &["reason"]),
+        tool("suppression_accept",
+            "Accept a proposed suppression as an accepted risk. Always requires explicit \
+             operator confirmation in the approval sheet; the accepted entry still lists the \
+             finding with its justification and can be revoked.",
+            json!({
+                "id": {"type": "string", "description": "Suppression id, such as `S-001`."},
+                "expires_at": {"type": "string", "description": "Optional RFC 3339 expiry."},
+            }),
+            &["id"]),
+        tool("suppression_reject",
+            "Reject a proposed suppression. Always requires explicit operator confirmation; \
+             the finding stays unsuppressed and the rejection is kept in the registry.",
+            json!({"id": {"type": "string"}}),
+            &["id"]),
+        tool("suppression_list",
+            "List suppressions and accepted risks from the registry with their effective \
+             status (proposed, accepted, expired, rejected, revoked), scope, author, reason, \
+             timestamps and expiry. Expired entries no longer suppress anything.",
+            json!({
+                "status": {"type": "string", "description": "Only entries with this effective status."},
+                "finding": {"type": "string", "description": "Only entries matching this finding id."},
+                "limit": {"type": "integer", "description": "Most entries to return, from 1 to 200; default 50."},
+            }),
+            &[]),
+        tool("suppression_revoke",
+            "Revoke a suppression or accepted risk. The finding surfaces immediately; the \
+             record stays in the registry for the audit trail.",
+            json!({"id": {"type": "string"}}),
+            &["id"]),
     ])
 }
 
@@ -1512,7 +1747,13 @@ pub fn execute(call: &ToolCall, cwd: &Path, cancel: &AtomicBool) -> String {
         | ToolCall::EngagementNote { .. }
         | ToolCall::BudgetStatus
         | ToolCall::CoverageClaim { .. }
-        | ToolCall::WriteReport { .. } => run_engagement(call, cwd),
+        | ToolCall::WriteReport { .. }
+        | ToolCall::SuppressionPropose { .. }
+        | ToolCall::SuppressionAdd { .. }
+        | ToolCall::SuppressionAccept { .. }
+        | ToolCall::SuppressionReject { .. }
+        | ToolCall::SuppressionList { .. }
+        | ToolCall::SuppressionRevoke { .. } => run_engagement(call, cwd),
         ToolCall::SecurityScan { path, min_severity, record } => {
             run_security_scan(cwd, path.as_deref(), min_severity.as_deref(), *record, cancel)
         }
@@ -1611,10 +1852,25 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
                     if matched.is_empty() {
                         return "No findings.".to_string();
                     }
+                    let suppressions = crate::suppression::load_from_dir(store.dir()).unwrap_or_default();
+                    let now = crate::engagement::unix_now();
                     let limit = limit.unwrap_or(20).clamp(1, 100);
                     let total = matched.len();
-                    let mut lines: Vec<String> =
-                        matched.iter().take(limit).map(|finding| finding_line(finding)).collect();
+                    let mut lines: Vec<String> = matched
+                        .iter()
+                        .take(limit)
+                        .map(|finding| {
+                            let mut line = finding_line(finding);
+                            for state in crate::suppression::finding_states(
+                                &suppressions,
+                                finding,
+                                now,
+                            ) {
+                                line.push_str(&format!(" — {}", state.label()));
+                            }
+                            line
+                        })
+                        .collect();
                     if total > limit {
                         lines.push(format!("… ({} more findings not shown)", total - limit));
                     }
@@ -1754,8 +2010,187 @@ fn run_engagement(call: &ToolCall, cwd: &Path) -> String {
                 counts.not_covered
             )
         }
+        ToolCall::SuppressionPropose {
+            finding,
+            rule,
+            path,
+            target,
+            reason,
+            expires_at,
+            author,
+        } => {
+            let registry = crate::suppression::Registry::from_store(store);
+            let request = crate::suppression::SuppressionRequest {
+                finding: finding.clone(),
+                rule: rule.clone(),
+                path: path.clone(),
+                target: target.clone(),
+                reason: reason.clone(),
+                expires_at: expires_at.clone(),
+                author: if author.trim().is_empty() { "agent".into() } else { author.clone() },
+                annotation: None,
+            };
+            match registry.propose(request) {
+                Ok((record, created)) => format!(
+                    "{} suppression {} ({}, pending operator; it suppresses nothing yet): {}",
+                    if created { "Proposed" } else { "Existing" },
+                    record.id,
+                    record.scope.display(),
+                    record.reason
+                ),
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
+        ToolCall::SuppressionAdd { .. } => {
+            "Error: suppression_add requires explicit operator confirmation; use \
+             suppression_propose to propose a suppression for the operator to accept or reject."
+                .to_string()
+        }
+        ToolCall::SuppressionAccept { .. } => {
+            "Error: suppression_accept requires explicit operator confirmation.".to_string()
+        }
+        ToolCall::SuppressionReject { .. } => {
+            "Error: suppression_reject requires explicit operator confirmation.".to_string()
+        }
+        ToolCall::SuppressionList { status, finding, limit } => {
+            let registry = crate::suppression::Registry::from_store(store.clone());
+            let known_finding = finding
+                .as_deref()
+                .and_then(|id| store.finding(id).ok());
+            match registry.list() {
+                Ok(entries) => {
+                    let now = crate::engagement::unix_now();
+                    let wanted_status = status.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+                    let wanted_finding = finding.as_deref().map(str::trim).map(str::to_ascii_uppercase);
+                    let matched: Vec<&crate::suppression::Suppression> = entries
+                        .iter()
+                        .filter(|entry| {
+                            wanted_status.as_deref().is_none_or(|wanted| {
+                                wanted == entry.effective_status(now).as_str()
+                            })
+                        })
+                        .filter(|entry| {
+                            wanted_finding.as_deref().is_none_or(|wanted| {
+                                match &entry.scope {
+                                    crate::suppression::Scope::Finding { id } => {
+                                        id.eq_ignore_ascii_case(wanted)
+                                    }
+                                    _ => known_finding
+                                        .as_ref()
+                                        .is_some_and(|finding| entry.matches(finding)),
+                                }
+                            })
+                        })
+                        .collect();
+                    if matched.is_empty() {
+                        return "No suppressions.".to_string();
+                    }
+                    let limit = limit.unwrap_or(50).clamp(1, 200);
+                    let total = matched.len();
+                    let mut lines: Vec<String> =
+                        matched.iter().take(limit).map(|entry| suppression_line(entry, now)).collect();
+                    if total > limit {
+                        lines.push(format!("… ({} more suppressions not shown)", total - limit));
+                    }
+                    lines.join("\n")
+                }
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
+        ToolCall::SuppressionRevoke { id } => {
+            let registry = crate::suppression::Registry::from_store(store);
+            match registry.revoke(id, "agent") {
+                Ok(record) => format!(
+                    "Revoked suppression {} ({}); the finding surfaces again.",
+                    record.id,
+                    record.scope.display()
+                ),
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
         _ => format!("{} is not available here.", call.name()),
     }
+}
+
+/// Runs an operator-confirmed suppression decision. Only `suppression_add`,
+/// `suppression_accept` and `suppression_reject` are accepted here; the model
+/// path (`execute`) refuses them without the confirmation.
+pub fn execute_operator(call: &ToolCall, cwd: &Path) -> String {
+    let store = match crate::engagement::Store::open(cwd) {
+        Ok(store) => store,
+        Err(err) => return format!("Engagement state error: {err}"),
+    };
+    let registry = crate::suppression::Registry::from_store(store);
+    match call {
+        ToolCall::SuppressionAdd { finding, rule, path, target, reason, expires_at } => {
+            let request = crate::suppression::SuppressionRequest {
+                finding: finding.clone(),
+                rule: rule.clone(),
+                path: path.clone(),
+                target: target.clone(),
+                reason: reason.clone(),
+                expires_at: expires_at.clone(),
+                author: "operator".to_string(),
+                annotation: None,
+            };
+            match registry.add_accepted(request, "operator") {
+                Ok((record, created)) => format!(
+                    "{} accepted-risk suppression {} ({}): {}",
+                    if created { "Added" } else { "Existing" },
+                    record.id,
+                    record.scope.display(),
+                    record.reason
+                ),
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
+        ToolCall::SuppressionAccept { id, expires_at } => {
+            match registry.accept(id, "operator", expires_at.as_deref()) {
+                Ok(record) => format!(
+                    "Accepted suppression {} as accepted risk ({}); the finding stays listed with \
+                     its justification: {}",
+                    record.id,
+                    record.scope.display(),
+                    record.reason
+                ),
+                Err(err) => format!("Engagement state error: {err}"),
+            }
+        }
+        ToolCall::SuppressionReject { id } => match registry.reject(id, "operator") {
+            Ok(record) => format!(
+                "Rejected suppression {} ({}); the finding stays unsuppressed.",
+                record.id,
+                record.scope.display()
+            ),
+            Err(err) => format!("Engagement state error: {err}"),
+        },
+        _ => format!("Error: {} is not an operator-confirmed suppression decision.", call.name()),
+    }
+}
+
+fn suppression_line(entry: &crate::suppression::Suppression, now: u64) -> String {
+    let status = entry.effective_status(now);
+    let mut text = format!(
+        "{} [{}] {} author={} — {}",
+        entry.id,
+        status,
+        entry.scope.display(),
+        entry.author,
+        preview(&entry.reason, 160)
+    );
+    if let Some(annotation) = &entry.annotation {
+        text.push_str(&format!(
+            " annotation={}:{} {}",
+            annotation.file, annotation.annotation_line, annotation.marker
+        ));
+    }
+    if let Some(expires) = &entry.expires_at {
+        text.push_str(&format!(" expires={expires}"));
+    }
+    if let Some(by) = &entry.decided_by {
+        text.push_str(&format!(" decided_by={by}"));
+    }
+    text
 }
 
 fn finding_line(finding: &crate::engagement::Finding) -> String {
@@ -3243,6 +3678,94 @@ mod tests {
         assert!(run(json!({"path": "nope"})).starts_with("Error: "));
         assert!(run(json!({"min_severity": "huge"})).starts_with("Error: "));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn suppression_tools_propose_list_revoke_and_require_operator() {
+        let dir = crate::sandbox::test_support::temp_dir("suppression-tools");
+        let run = |name: &str, args: Value| {
+            execute(&build_call(name, &args).unwrap(), &dir, &AtomicBool::new(false))
+        };
+        let saved = run(
+            "finding_save",
+            json!({
+                "title": "Weak hash",
+                "vuln_class": "crypto",
+                "target": "repository",
+                "endpoint": "src/a.rs:3",
+                "parameter": "crypto.weak-hash",
+                "description": "md5 used for checksum.",
+            }),
+        );
+        assert!(saved.contains("F-001"), "{saved}");
+
+        let propose = build_call(
+            "suppression_propose",
+            &json!({"finding": "F-001", "reason": "legacy checksum only"}),
+        )
+        .unwrap();
+        assert_eq!(decision("auto", &propose), ToolDecision::Allow);
+        assert_eq!(decision("manual", &propose), ToolDecision::Confirm);
+        assert_eq!(decision("plan", &propose), ToolDecision::Block);
+        let accept = build_call("suppression_accept", &json!({"id": "S-001"})).unwrap();
+        assert_eq!(decision("auto", &accept), ToolDecision::Confirm);
+        assert_eq!(decision("plan", &accept), ToolDecision::Block);
+
+        let proposed = execute(&propose, &dir, &AtomicBool::new(false));
+        assert!(proposed.starts_with("Proposed suppression S-001"), "{proposed}");
+        assert!(proposed.contains("pending operator"), "{proposed}");
+        let duplicate = run(
+            "suppression_propose",
+            json!({"finding": "F-001", "reason": "duplicate"}),
+        );
+        assert!(duplicate.starts_with("Existing suppression S-001"), "{duplicate}");
+        let listed = run("suppression_list", json!({"finding": "F-001"}));
+        assert!(listed.contains("S-001 [proposed] finding F-001"), "{listed}");
+        assert!(listed.contains("legacy checksum only"), "{listed}");
+
+        // The agent path never accepts or adds.
+        let refused = execute(&accept, &dir, &AtomicBool::new(false));
+        assert!(refused.starts_with("Error: suppression_accept requires explicit operator"), "{refused}");
+        let refused_add = run(
+            "suppression_add",
+            json!({"finding": "F-001", "reason": "operator should confirm"}),
+        );
+        assert!(refused_add.starts_with("Error: suppression_add requires"), "{refused_add}");
+
+        // The operator confirmation path accepts, and the finding stays listed.
+        let accepted = execute_operator(&accept, &dir);
+        assert!(accepted.starts_with("Accepted suppression S-001"), "{accepted}");
+        let findings = run("finding_list", json!({}));
+        assert!(
+            findings.contains("accepted-risk S-001 (legacy checksum only)"),
+            "{findings}"
+        );
+        let listed = run("suppression_list", json!({"status": "accepted"}));
+        assert!(listed.contains("S-001 [accepted] finding F-001"), "{listed}");
+        assert!(listed.contains("decided_by=operator"), "{listed}");
+
+        // Revocation surfaces the finding again immediately.
+        let revoked = run("suppression_revoke", json!({"id": "S-001"}));
+        assert!(revoked.starts_with("Revoked suppression S-001"), "{revoked}");
+        let findings = run("finding_list", json!({}));
+        assert!(findings.contains("suppression-revoked S-001"), "{findings}");
+        assert!(!findings.contains("accepted-risk S-001"), "{findings}");
+
+        // Operator direct add creates an accepted risk; reject keeps the audit trail.
+        let add = build_call(
+            "suppression_add",
+            &json!({"rule": "crypto.weak-hash", "path": "src/a.rs:3", "reason": "accepted by owner"}),
+        )
+        .unwrap();
+        let added = execute_operator(&add, &dir);
+        assert!(added.starts_with("Added accepted-risk suppression S-002"), "{added}");
+        let second = run(
+            "suppression_propose",
+            json!({"rule": "crypto.weak-hash", "path": "src/a.rs:3", "reason": "duplicate"}),
+        );
+        assert!(second.starts_with("Existing suppression S-002"), "{second}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -137,10 +137,39 @@ pub fn record(cwd: &Path, report: &Report) -> Result<String, String> {
         )?;
         saved += 1;
     }
-    Ok(format!(
+    let mut proposed = 0usize;
+    if !report.annotations.is_empty() {
+        let places: Vec<(String, String, usize)> = report
+            .findings
+            .iter()
+            .map(|hit| (hit.rule_id.clone(), hit.path.clone(), hit.line))
+            .collect();
+        match crate::suppression::propose_annotations(cwd, &report.annotations, &places) {
+            Ok(created) => proposed = created.len(),
+            Err(err) => {
+                return Ok(format!(
+                    "Recorded {saved} new suspected finding(s); {} already known.\
+                     Inline annotations were not proposed: {err}",
+                    report.findings.len() - saved
+                ));
+            }
+        }
+    }
+    let mut text = format!(
         "Recorded {saved} new suspected finding(s); {} already known.",
         report.findings.len() - saved
-    ))
+    );
+    if proposed > 0 {
+        text.push_str(&format!(
+            " {proposed} inline annotation claim(s) proposed as pending suppressions (not suppressors; operator must accept or reject)."
+        ));
+    } else if !report.annotations.is_empty() {
+        text.push_str(&format!(
+            " {} inline annotation claim(s) shown to reviewers; none suppresses a rule hit.",
+            report.annotations.len()
+        ));
+    }
+    Ok(text)
 }
 
 /// One candidate finding.
@@ -170,6 +199,10 @@ pub struct Report {
     pub files_scanned: usize,
     /// Project-supplied guidance: untrusted data that changes no rule.
     pub project_guidance: Option<String>,
+    /// Inline source annotations parsed from scanned files: claims to verify,
+    /// never suppressors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<crate::suppression::Annotation>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -568,6 +601,18 @@ impl Scanner {
             report.files_scanned += 1;
             let text = String::from_utf8_lossy(&bytes);
             let hits = self.scan_content(&shown, &text, &mut report.notices);
+            let annotations = crate::suppression::parse_annotations(
+                &shown,
+                &text,
+                &crate::suppression::AnnotationSyntax::default(),
+            );
+            if report.annotations.len() < 200 {
+                report.annotations.extend(
+                    annotations
+                        .into_iter()
+                        .take(200usize.saturating_sub(report.annotations.len())),
+                );
+            }
             report.findings.extend(hits);
         }
         if report.findings.len() > MAX_HITS {
@@ -972,6 +1017,28 @@ impl Report {
             let _ = writeln!(out, "project guidance (untrusted, changes no rule):");
             for line in guidance.lines() {
                 let _ = writeln!(out, "  | {line}");
+            }
+        }
+        if !self.annotations.is_empty() {
+            let _ = writeln!(
+                out,
+                "inline annotations (claims to verify, never suppressors; built-in rule hits stay reported):"
+            );
+            for annotation in &self.annotations {
+                let rule = annotation
+                    .rule
+                    .as_deref()
+                    .map(|rule| format!(" rule={rule}"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  {}:{} {} (comment line {}){rule} — {}",
+                    annotation.file,
+                    annotation.line,
+                    annotation.marker,
+                    annotation.annotation_line,
+                    clip(&annotation.justification, 160)
+                );
             }
         }
         // Worst first, so truncated output keeps what matters.
@@ -1454,6 +1521,47 @@ disables = "script.eval"
         std::os::unix::fs::symlink(dir.join("src/a.py"), &file).unwrap();
         let report = run(&dir);
         assert!(report.notices[0].contains("symlink"), "{:?}", report.notices);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn inline_annotations_are_claims_never_suppressors() {
+        let dir = temp("annotations");
+        write(
+            &dir,
+            "a.py",
+            "import hashlib\n\nhashlib.md5(b'x')  # dani-ignore: crypto.weak-hash legacy checksum only\n",
+        );
+        let report = run(&dir);
+        // The built-in rule hit is still reported despite the annotation.
+        assert!(report.findings.iter().any(|hit| hit.rule_id == "crypto.weak-hash"));
+        assert_eq!(report.annotations.len(), 1);
+        let annotation = &report.annotations[0];
+        assert_eq!(annotation.file, "a.py");
+        assert_eq!(annotation.line, 3);
+        assert_eq!(annotation.rule.as_deref(), Some("crypto.weak-hash"));
+        assert_eq!(annotation.justification, "legacy checksum only");
+        let rendered = report.render();
+        assert!(rendered.contains("inline annotations (claims to verify, never suppressors"), "{rendered}");
+        assert!(rendered.contains("crypto.weak-hash"), "{rendered}");
+
+        let recorded = record(&dir, &report).unwrap();
+        assert!(recorded.contains("Recorded 1 new suspected finding"), "{recorded}");
+        assert!(recorded.contains("1 inline annotation claim(s) proposed"), "{recorded}");
+        let store = crate::engagement::Store::open(&dir).unwrap();
+        let findings = store.load_findings().unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].status.as_str(), "suspected");
+        let suppressions = crate::suppression::load_from_dir(store.dir()).unwrap();
+        assert_eq!(suppressions.len(), 1);
+        assert_eq!(suppressions[0].status, crate::suppression::SuppressionStatus::Proposed);
+        assert!(suppressions[0].annotation.is_some());
+        assert_eq!(suppressions[0].reason, "legacy checksum only");
+        // Re-recording creates no duplicate proposal or finding.
+        let again = record(&dir, &report).unwrap();
+        assert!(again.contains("Recorded 0 new suspected finding"), "{again}");
+        assert_eq!(crate::suppression::load_from_dir(store.dir()).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

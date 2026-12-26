@@ -64,6 +64,8 @@ const FINDINGS_FILE: &str = "findings.jsonl";
 const COVERAGE_FILE: &str = "coverage.jsonl";
 const NOTES_FILE: &str = "notes.md";
 const BUDGET_FILE: &str = "budget.json";
+/// Suppression and accepted-risk registry (T22).
+pub const SUPPRESSIONS_FILE: &str = "suppressions.jsonl";
 const SUBDIRS: [&str; 3] = ["evidence", "pocs", "runs"];
 
 /// Placeholder written to `engagement.toml` when the file does not exist.
@@ -479,7 +481,7 @@ impl Store {
     pub fn open(cwd: &Path) -> Result<Store, String> {
         let dir = engagement_dir(cwd);
         // Before creating anything: a link here would redirect every write.
-        for name in SUBDIRS.into_iter().chain([LOCK_FILE, MARKER_FILE]) {
+        for name in SUBDIRS.into_iter().chain([LOCK_FILE, MARKER_FILE, SUPPRESSIONS_FILE]) {
             crate::scope::refuse_links(&dir.join(name))?;
         }
         fs::create_dir_all(&dir)
@@ -983,12 +985,13 @@ impl Store {
         ));
         text.push_str(
             "\nTools: finding_save, finding_list, coverage_mark, coverage_list, engagement_note, \
-             budget_status, validate_finding.",
+             budget_status, validate_finding, suppression_propose, suppression_list, \
+             suppression_revoke.",
         );
         Ok(clip(&text, SUMMARY_MAX_CHARS))
     }
 
-    fn read_findings(&self) -> Result<Vec<Finding>, String> {
+    pub(crate) fn read_findings(&self) -> Result<Vec<Finding>, String> {
         let mut findings: Vec<Finding> = read_jsonl(&self.dir.join(FINDINGS_FILE))?;
         findings.iter_mut().for_each(|finding| finding.verify_proof(&self.dir));
         Ok(findings)
@@ -1106,7 +1109,7 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
+pub(crate) fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1125,7 +1128,7 @@ fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, Str
         .collect())
 }
 
-fn write_jsonl<T: Serialize>(dir: &Path, name: &str, records: &[T]) -> Result<(), String> {
+pub(crate) fn write_jsonl<T: Serialize>(dir: &Path, name: &str, records: &[T]) -> Result<(), String> {
     let mut text = String::new();
     for record in records {
         let line = serde_json::to_string(record)
@@ -1138,7 +1141,7 @@ fn write_jsonl<T: Serialize>(dir: &Path, name: &str, records: &[T]) -> Result<()
 
 /// Opens the engagement lock file and takes an exclusive `flock`. The lock is
 /// released when the returned `File` drops.
-fn lock_exclusive(dir: &Path) -> Result<File, String> {
+pub(crate) fn lock_exclusive(dir: &Path) -> Result<File, String> {
     let path = dir.join(LOCK_FILE);
     let file = OpenOptions::new()
         .create(true)
@@ -1150,7 +1153,7 @@ fn lock_exclusive(dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn lock_shared(dir: &Path) -> Result<File, String> {
+pub(crate) fn lock_shared(dir: &Path) -> Result<File, String> {
     let path = dir.join(LOCK_FILE);
     let file = OpenOptions::new()
         .create(true)
@@ -1164,7 +1167,7 @@ fn lock_shared(dir: &Path) -> Result<File, String> {
 
 /// Replaces `dir/name` atomically: write a unique temp file in the same
 /// directory, `sync_all`, then `rename` over the target.
-fn atomic_write(dir: &Path, name: &str, content: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(dir: &Path, name: &str, content: &[u8]) -> Result<(), String> {
     let target = dir.join(name);
     let mut last_error = None;
     for _ in 0..64 {
