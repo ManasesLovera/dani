@@ -831,7 +831,7 @@ impl Store {
 
     fn read_findings(&self) -> Result<Vec<Finding>, String> {
         let mut findings: Vec<Finding> = read_jsonl(&self.dir.join(FINDINGS_FILE))?;
-        findings.iter_mut().for_each(Finding::enforce_status);
+        findings.iter_mut().for_each(|finding| finding.verify_proof(&self.dir));
         Ok(findings)
     }
 

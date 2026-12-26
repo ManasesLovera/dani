@@ -14,19 +14,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
-
 use crate::approval::{Rules, Verdict, evaluate_command};
 use crate::engagement::{Store, now_text};
 use crate::finding::{
-    CheckRecord, Finding, FindingStatus, ValidationRecord, ValidationVerdict, read_artifact,
+    CheckRecord, Finding, FindingStatus, MAX_EVIDENCE_BYTES, MAX_SCRIPT_BYTES, ValidationRecord,
+    ValidationVerdict, read_artifact, resolve_artifact, sha256_hex,
 };
 use crate::netguard::NetGuard;
 use crate::process::Output;
 use crate::sandbox::{self, Limits, NetPolicy, Sandbox};
 
-const MAX_SCRIPT_BYTES: u64 = 32 * 1024;
-const MAX_EVIDENCE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of each output echoed in the tool result.
 const EXCERPT: usize = 600;
 
@@ -70,7 +67,7 @@ struct Script {
 
 fn load_script(dir: &Path, reference: &str, rules: &Rules, guard: &NetGuard) -> Result<Script, String> {
     let bytes = read_artifact(dir, "pocs", reference, MAX_SCRIPT_BYTES)?;
-    let sha256 = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let sha256 = sha256_hex(&bytes);
     let text = String::from_utf8(bytes).map_err(|_| format!("{reference:?} is not UTF-8 text"))?;
     crate::guard::check(&text).map_err(|err| format!("{reference}: {err}"))?;
     match evaluate_command(rules, guard, &text) {
@@ -91,7 +88,7 @@ fn check_complete(store: &Store, finding: &Finding) -> Result<(), String> {
         return Err("it has no evidence files under evidence/".to_string());
     }
     for reference in &finding.evidence {
-        read_artifact(store.dir(), "evidence", reference, MAX_EVIDENCE_BYTES)?;
+        resolve_artifact(store.dir(), "evidence", reference, MAX_EVIDENCE_BYTES)?;
     }
     let control = &finding.negative_control;
     for (value, name) in [
@@ -436,6 +433,41 @@ mod tests {
         fixture.save(Some("F-001"), |d| d.details.expected_result = Some("admin".into())).unwrap();
         assert_eq!(fixture.finding().status, FindingStatus::Confirmed);
         assert!(fixture.finding().validation.is_none());
+    }
+
+    #[test]
+    fn changed_or_missing_inputs_void_validation() {
+        let validated = |name: &str| {
+            let fixture = Fixture::new(name);
+            fixture.save(None, |_| {}).unwrap();
+            fixture.replay(&NetGuard::source()).unwrap();
+            assert_eq!(fixture.finding().status, FindingStatus::Validated);
+            fixture
+        };
+        let demoted = |fixture: &Fixture, what: &str| {
+            let finding = fixture.finding();
+            assert_eq!(finding.status, FindingStatus::Confirmed, "{what}");
+            assert!(finding.validation.is_none(), "{what}");
+        };
+
+        for (name, edit) in [
+            ("void-evidence", (|d| d.evidence = Some(String::new())) as fn(&mut FindingDraft)),
+            ("void-description", |d| d.details.control_description = Some("other".into())),
+        ] {
+            let fixture = validated(name);
+            fixture.save(Some("F-001"), edit).unwrap();
+            demoted(&fixture, name);
+        }
+        for file in ["pocs/poc.sh", "pocs/control.sh"] {
+            let fixture = validated(&format!("void-edit-{}", &file[5..]));
+            fs::write(fixture.store.dir().join(file), "./target.sh changed\n").unwrap();
+            demoted(&fixture, file);
+        }
+        for file in ["pocs/poc.sh", "pocs/control.sh", "evidence/response.txt"] {
+            let fixture = validated(&format!("void-delete-{}", file.replace('/', "-")));
+            fs::remove_file(fixture.store.dir().join(file)).unwrap();
+            demoted(&fixture, file);
+        }
     }
 
     #[test]

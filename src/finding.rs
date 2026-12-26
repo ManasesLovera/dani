@@ -4,9 +4,17 @@
 
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const MAX_SCRIPT_BYTES: u64 = 32 * 1024;
+pub const MAX_EVIDENCE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -154,7 +162,7 @@ pub struct Finding {
 
 impl Finding {
     /// The fields a validation vouches for: changing any voids it.
-    pub fn replay_key(&self) -> [String; 8] {
+    pub fn replay_key(&self) -> [String; 10] {
         [
             self.vuln_class.clone(),
             self.target.clone(),
@@ -164,7 +172,34 @@ impl Finding {
             self.expected_result.clone(),
             self.negative_control.script.clone(),
             self.negative_control.expected.clone(),
+            self.negative_control.description.clone(),
+            self.evidence.join("\n"),
         ]
+    }
+
+    /// Voids a proof whose inputs under `dir` changed since the replay: the
+    /// scripts must still hash to what ran and the evidence must still exist.
+    pub fn verify_proof(&mut self, dir: &Path) {
+        if self.status == FindingStatus::Validated && !self.proof_is_current(dir) {
+            self.validation = None;
+        }
+        self.enforce_status();
+    }
+
+    fn proof_is_current(&self, dir: &Path) -> bool {
+        let Some(record) = &self.validation else {
+            return false;
+        };
+        let unchanged = |reference: &str, check: &CheckRecord| {
+            read_artifact(dir, "pocs", reference, MAX_SCRIPT_BYTES)
+                .is_ok_and(|bytes| sha256_hex(&bytes) == check.script_sha256)
+        };
+        unchanged(&self.poc, &record.positive)
+            && unchanged(&self.negative_control.script, &record.negative)
+            && !self.evidence.is_empty()
+            && self.evidence.iter().all(|reference| {
+                resolve_artifact(dir, "evidence", reference, MAX_EVIDENCE_BYTES).is_ok()
+            })
     }
 
     /// `validated` without a passed record (hand edits, T5 data) is only
@@ -247,15 +282,15 @@ impl FindingDetails {
     }
 }
 
-/// Reads the artifact `reference`, a relative path under `<dir>/<area>/`.
+/// Resolves the artifact `reference`, a relative path under `<dir>/<area>/`.
 /// Escapes (`..`, absolute paths, symlinks), missing, empty, non-regular and
 /// oversized files are refused.
-pub fn read_artifact(
+pub fn resolve_artifact(
     dir: &Path,
     area: &str,
     reference: &str,
     max_bytes: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<PathBuf, String> {
     let path = Path::new(reference);
     let mut parts = path.components();
     let in_area = parts.next() == Some(Component::Normal(area.as_ref()))
@@ -279,6 +314,17 @@ pub fn read_artifact(
     if meta.len() > max_bytes {
         return Err(format!("{reference:?} is larger than {max_bytes} bytes"));
     }
+    Ok(file)
+}
+
+/// The contents of the artifact accepted by `resolve_artifact`.
+pub fn read_artifact(
+    dir: &Path,
+    area: &str,
+    reference: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let file = resolve_artifact(dir, area, reference, max_bytes)?;
     fs::read(&file).map_err(|err| format!("cannot read {reference:?}: {err}"))
 }
 
