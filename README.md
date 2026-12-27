@@ -285,7 +285,9 @@ own start on the one the main chat uses.
   merges them by default: use `git merge`, then `git worktree remove` when you
   are done. `/settings` can enable automatic squash merge after the reviewer
   approves and worktree cleanup once the PR is merged; merged PRs are checked
-  when the task ends and periodically while dani is open.
+  when the task ends and periodically while dani is open. The task runner reads
+  `[tasks]` from `config.toml` and reloads it when the file changes; if it
+  cannot, it keeps the last good values and says so in `runner.log`.
   Outside a git repository, agents work directly in the folder.
 - Agents follow the permission mode of the main chat unless their definition
   sets `permission:`. Their approvals show up in the usual prompt, with the

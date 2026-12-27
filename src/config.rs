@@ -335,6 +335,36 @@ pub fn load() -> Config {
         .unwrap_or_default()
 }
 
+/// The `[tasks]` table of a config file. Unlike `load`, a file that cannot be
+/// read or parsed is an error, so the caller can keep what it had.
+pub fn load_tasks(path: &Path) -> io::Result<TaskSettings> {
+    let text = fs::read_to_string(path)?;
+    // The parser's message quotes the file, so it is not passed on.
+    toml::from_str::<Config>(&text).map(|config| config.tasks).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "config.toml is not a valid config")
+    })
+}
+
+/// Replaces a config file in one step, so that a running task runner never reads
+/// half of it. Keeps its permissions, and a symlink stays one.
+fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let temp = target.with_extension(format!("toml.{}.tmp", std::process::id()));
+    let written = fs::write(&temp, text)
+        .and_then(|()| match fs::metadata(&target) {
+            Ok(meta) => fs::set_permissions(&temp, meta.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| fs::rename(&temp, &target));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
+}
+
 pub fn save(config: &Config) -> io::Result<()> {
     let Some(path) = config_path() else {
         return Err(io::Error::new(
@@ -343,13 +373,9 @@ pub fn save(config: &Config) -> io::Result<()> {
         ));
     };
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
     let text = toml::to_string_pretty(config)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    fs::write(path, text)
+    replace_file(&path, &text)
 }
 
 /// Writes the `[tasks]` table of a config file, keeping every other field and
@@ -383,10 +409,7 @@ pub fn save_tasks(path: &Path, tasks: &TaskSettings) -> io::Result<()> {
     }
 
     let text = toml::to_string_pretty(&table).map_err(|_| invalid())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, text)
+    replace_file(path, &text)
 }
 
 const CREDENTIALS_HEADER: &str = "# dani credentials. Written by /settings; safe to edit by hand.\n\
@@ -481,6 +504,22 @@ mod tests {
         }
         let other = std::thread::spawn(config_dir).join().unwrap();
         assert_ne!(other, config_dir());
+    }
+
+    #[test]
+    fn saving_tasks_keeps_a_symlinked_config_and_its_mode() {
+        let real = temp("replace").with_file_name("real.toml");
+        let link = real.with_file_name("config.toml");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, "theme = \"dark\"\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let tasks = TaskSettings { auto_squash_merge: true, ..TaskSettings::default() };
+        save_tasks(&link, &tasks).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(mode(&real), 0o640);
+        assert_eq!(load_tasks(&link).unwrap(), tasks);
+        assert_eq!(fs::read_dir(real.parent().unwrap()).unwrap().count(), 2);
     }
 
     #[test]

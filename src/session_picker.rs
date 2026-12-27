@@ -281,6 +281,7 @@ impl App {
         self.chat.reset();
         let mut board = Board::new(Vec::new(), self.board.home.clone());
         board.ready = self.board.ready;
+        board.settings = self.board.settings.clone();
         self.board = board;
         self.sidebar = Sidebar::default();
         self.agent_prompt = None;
@@ -466,6 +467,7 @@ mod tests {
 
     use super::*;
     use crate::app::{ChatMessage, ClaudeSession};
+    use crate::config::TaskSettings;
     use crate::sessions::tests::{task, temp};
     use crate::tasks::State;
 
@@ -542,6 +544,26 @@ mod tests {
             assert_eq!(saved.board.tasks[0].title, "second task");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn task_settings_survive_switching_to_new_and_saved_sessions() {
+        let (mut app, dir) = app("settings");
+        let settings = TaskSettings {
+            default_coder: Some("claude/claude-opus-5-6".into()),
+            auto_squash_merge: true,
+            auto_clean_worktree: true,
+            ..TaskSettings::default()
+        };
+        app.board.set_settings(settings.clone());
+        say(&mut app, "first prompt");
+        let first = id(&app);
+        for target in [None, Some(first.as_str())] {
+            app.switch_session(target).unwrap();
+            assert_eq!(app.board.settings, settings, "{target:?}");
+            assert_eq!(app.main_context().tasks, settings, "{target:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

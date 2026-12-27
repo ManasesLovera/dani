@@ -4,6 +4,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -208,7 +209,8 @@ pub struct MainContext {
     pub mode_index: [usize; 3],
     pub cwd: PathBuf,
     pub path: String,
-    /// Settings saved in `/settings`, applied to the runner's board.
+    /// The TUI's copy of the task settings. Only runners of older builds apply
+    /// it; this one reads `config.toml` itself.
     #[serde(default)]
     pub tasks: config::TaskSettings,
     /// The `/guard` switch of the session.
@@ -610,7 +612,6 @@ pub fn run_supervisor(state_dir: &Path, terminate: &AtomicBool) -> io::Result<()
     }
     let mut board = Board::new(defs, saved_config.worktree_home());
     board.log = log.clone();
-    board.settings = saved_config.tasks.clone();
     let sessions_dir = sessions::base_dir();
     let id = state_dir.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     match sessions::load(&sessions_dir, id) {
@@ -631,6 +632,9 @@ pub fn run_supervisor(state_dir: &Path, terminate: &AtomicBool) -> io::Result<()
             ("tasks", &board.tasks.len().to_string()),
         ],
     );
+
+    let mut settings = SettingsWatch::new(config::config_path());
+    settings.refresh(&mut board);
 
     // The socket belongs to this lock holder; any file here is stale.
     let sock = socket_path(state_dir);
@@ -685,6 +689,8 @@ pub fn run_supervisor(state_dir: &Path, terminate: &AtomicBool) -> io::Result<()
         }
         let pass = Instant::now();
         while let Ok((envelope, reply)) = requests_rx.try_recv() {
+            // A client that just saved them may be asking for a task.
+            settings.refresh(&mut inner.board);
             process_request(&mut inner, envelope.request, &mut dirty, &mut shutdown, reply);
         }
         if shutdown {
@@ -697,6 +703,7 @@ pub fn run_supervisor(state_dir: &Path, terminate: &AtomicBool) -> io::Result<()
                 inner.board.expedite_auto_checks();
             }
             had_client = connected;
+            settings.refresh(&mut inner.board);
             let main = inner.main.clone_settings();
             inner.board.poll_checked(&main, connected);
             active = inner.board.active();
@@ -763,6 +770,68 @@ impl SettingsClone for Conversation {
         copy.agent_catalog = self.agent_catalog.clone();
         copy
     }
+}
+
+/// Keeps the board's task settings in step with `config.toml`, their only
+/// source: clients may hold stale copies.
+struct SettingsWatch {
+    path: Option<PathBuf>,
+    /// The file as last looked at; none before the first look.
+    seen: Option<Option<FileStamp>>,
+}
+
+/// Inode, size and change time: any write or replacement moves one of them.
+type FileStamp = (u64, u64, i64, i64);
+
+impl SettingsWatch {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self { path, seen: None }
+    }
+
+    /// Reloads the settings if the file changed. A file that is missing or
+    /// cannot be read or parsed leaves the last good ones in place.
+    fn refresh(&mut self, board: &mut Board) {
+        let Some(path) = &self.path else { return };
+        let stamp = fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.ino(), meta.len(), meta.ctime(), meta.ctime_nsec()));
+        if self.seen == Some(stamp) {
+            return;
+        }
+        let first = self.seen.replace(stamp).is_none();
+        match config::load_tasks(path) {
+            Ok(settings) if first || settings != board.settings => {
+                board.set_settings(settings);
+                log_settings(board);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                // No file at start just means the defaults.
+                if !(first && err.kind() == io::ErrorKind::NotFound) {
+                    board.log.event("settings_reload_failed", &[("error", &err.to_string())]);
+                }
+                if first {
+                    log_settings(board);
+                }
+            }
+        }
+    }
+}
+
+fn log_settings(board: &Board) {
+    let settings = &board.settings;
+    let flag = |on: bool| if on { "true" } else { "false" };
+    let model = |role| settings.role_default(role).unwrap_or("default");
+    board.log.event(
+        "task_settings",
+        &[
+            ("auto_squash_merge", flag(settings.auto_squash_merge)),
+            ("auto_clean_worktree", flag(settings.auto_clean_worktree)),
+            ("default_general", model("general")),
+            ("default_coder", model("coder")),
+            ("default_reviewer", model("reviewer")),
+        ],
+    );
 }
 
 struct Inner {
@@ -849,7 +918,7 @@ fn process_request(
         }
         Request::Snapshot { context } => {
             if let Some(context) = &context {
-                apply_context(&mut inner.board, &mut inner.main, context);
+                apply_context(&mut inner.main, context);
             }
             let state = inner.board.to_state();
             let notices = std::mem::take(&mut inner.board.notices);
@@ -857,7 +926,7 @@ fn process_request(
             ReplyKind::Snapshot { state, notices, active }
         }
         Request::Handle { call, context } => {
-            apply_context(&mut inner.board, &mut inner.main, &context);
+            apply_context(&mut inner.main, &context);
             *dirty = true;
             if let BoardCall::DeleteTask { tasks } = call {
                 let dir = inner.main.cwd.clone();
@@ -928,8 +997,7 @@ fn process_request(
     let _ = reply.send(kind);
 }
 
-fn apply_context(board: &mut Board, main: &mut Conversation, context: &MainContext) {
-    board.set_settings(context.tasks.clone());
+fn apply_context(main: &mut Conversation, context: &MainContext) {
     let provider = ProviderId::from_slug(&context.provider).unwrap_or(main.provider);
     main.provider = provider;
     main.model = catalog::find_model(provider, &context.model)
@@ -1394,7 +1462,7 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
-    fn task_settings_from_the_tui_reach_the_runner_board() {
+    fn task_settings_come_from_config_toml_not_from_the_client() {
         let dir = temp_dir("settings-sync");
         let project = dir.join("project");
         fs::create_dir_all(&project).unwrap();
@@ -1422,8 +1490,15 @@ pub(crate) mod tests {
             default_general: Some("opencode-go/glm-5.4".into()),
             default_coder: Some("antigravity/gemini-helium".into()),
             auto_squash_merge: true,
+            auto_clean_worktree: true,
             ..config::TaskSettings::default()
         };
+        let path = dir.join("config.toml");
+        config::save_tasks(&path, &tasks).unwrap();
+        inner.board.log = RunLog::runner(&dir);
+        let mut watch = SettingsWatch::new(Some(path.clone()));
+        watch.refresh(&mut inner.board);
+        assert_eq!(inner.board.settings, tasks);
 
         let (reply, replies) = mpsc::channel();
         process_request(
@@ -1436,7 +1511,8 @@ pub(crate) mod tests {
                     mode_index: [0; 3],
                     cwd: project.clone(),
                     path: crate::display_path(&project),
-                    tasks: tasks.clone(),
+                    // A client that lost or never reloaded the settings.
+                    tasks: config::TaskSettings::default(),
                     guardrails: None,
                 }),
             },
@@ -1468,6 +1544,27 @@ pub(crate) mod tests {
         assert_eq!(step_model(0), (ProviderId::OpencodeGo, "glm-5.4"));
         assert_eq!(step_model(1), (ProviderId::Antigravity, "gemini-helium"));
         assert_eq!(step_model(2), (ProviderId::Claude, "claude-sonnet-5-6"));
+
+        // A file that cannot be used leaves the last good values in place.
+        fs::write(&path, "[tasks\nsecret-looking text").unwrap();
+        watch.refresh(&mut inner.board);
+        assert_eq!(inner.board.settings, tasks);
+        fs::remove_file(&path).unwrap();
+        watch.refresh(&mut inner.board);
+        watch.refresh(&mut inner.board);
+        assert_eq!(inner.board.settings, tasks);
+        // A good one takes over, also when it switches everything off.
+        config::save_tasks(&path, &config::TaskSettings::default()).unwrap();
+        watch.refresh(&mut inner.board);
+        assert_eq!(inner.board.settings, config::TaskSettings::default());
+
+        let log = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        let count = |event: &str| log.lines().filter(|line| line.contains(event)).count();
+        assert_eq!(count(" task_settings "), 2, "{log}");
+        assert_eq!(count(" settings_reload_failed "), 2, "{log}");
+        assert!(log.contains("auto_squash_merge=true auto_clean_worktree=true"), "{log}");
+        assert!(log.contains("auto_squash_merge=false auto_clean_worktree=false"), "{log}");
+        assert!(!log.contains("secret-looking"), "{log}");
         let _ = fs::remove_dir_all(&dir);
     }
 

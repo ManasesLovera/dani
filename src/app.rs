@@ -908,7 +908,7 @@ impl App {
         }
     }
 
-    fn main_context(&self) -> MainContext {
+    pub(crate) fn main_context(&self) -> MainContext {
         MainContext {
             provider: self.chat.provider.slug().to_string(),
             model: self.chat.model.to_string(),
