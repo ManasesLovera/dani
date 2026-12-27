@@ -214,7 +214,9 @@ fn main() -> io::Result<()> {
     }
 
     if let Some(state_dir) = &cli.task_runner {
-        return runner::run_supervisor(state_dir).map_err(|err| {
+        // A signal stops the runner cleanly, saving the board.
+        install_signal_handlers();
+        return runner::run_supervisor(state_dir, &TERMINATE).map_err(|err| {
             eprintln!("dani task runner: {err}");
             err
         });

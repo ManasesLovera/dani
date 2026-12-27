@@ -1,7 +1,7 @@
 //! The task board: which agent works on what. dani moves tasks from step to
 //! step itself, so hand-offs are immediate and need no model.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -21,9 +21,11 @@ use crate::config::TaskSettings;
 use crate::conversation::Conversation;
 use crate::process;
 use crate::question::Prompt;
+use crate::runlog::RunLog;
 use crate::tools::{self, TaskSpec, ToolCall};
 use crate::workspace::{self, Changes, Workspace};
 
+mod restart;
 mod workers;
 pub use workers::Worker;
 
@@ -45,6 +47,9 @@ const RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// How often ended tasks with a PR are rechecked for an automatic cleanup.
 const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What the log last said about a task.
+type Seen = (State, usize, usize, Option<&'static str>);
 
 /// A model a step has failed on, with the reason for the notice/error.
 #[derive(Debug, Clone)]
@@ -74,7 +79,19 @@ enum Phase {
     Settling(Receiver<Changes>),
 }
 
+/// Why a step last failed, kept until it is restarted or completes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepError {
+    /// Redacted.
+    pub text: String,
+    pub at: String,
+    /// The transcript cannot be sent again, so a restart drops it.
+    #[serde(default)]
+    pub fresh: bool,
+}
+
 pub struct Step {
+    pub last_error: Option<StepError>,
     /// Who does it. The built-in roles (`coder`, `reviewer`, `general`,
     /// `planner`, `cyber`, `cyber-source`, `cyber-worker`, `cyber-validator`) share
     /// per-provider caps; other agents run one at a time per worker key.
@@ -430,9 +447,14 @@ impl Task {
         self.end(State::Stopped, String::new());
     }
 
+    /// Whether the current step's agent has been told anything yet.
+    fn seen(&self) -> bool {
+        self.step().chat.as_ref().is_some_and(|chat| !chat.messages.is_empty())
+    }
+
     /// The first message of a step, or what changed since the agent last saw it.
     fn briefing(&self) -> String {
-        let seen = self.step().chat.is_some();
+        let seen = self.seen();
         let mut text = if seen {
             "The task came back to you after more work.".to_string()
         } else {
@@ -473,13 +495,15 @@ impl Task {
         ready: fn(ProviderId) -> bool,
         fallback: crate::layers::FallbackChoice,
     ) -> Result<Vec<String>, String> {
-        let text = match self.outbox.take() {
-            Some(text) if self.step().chat.is_some() => text,
+        // Both are put back if the step cannot start.
+        let outbox = self.outbox.take();
+        let text = match outbox.clone() {
+            Some(text) if self.seen() => text,
             Some(text) => format!("{}\n\n{text}", self.briefing()),
             None => self.briefing(),
         };
-        let held = std::mem::take(&mut self.steps[self.current].inbox).join("\n\n");
-        let text = format!("{}\n\n{held}", text.trim_end()).trim().to_string();
+        let held = std::mem::take(&mut self.steps[self.current].inbox);
+        let text = format!("{}\n\n{}", text.trim_end(), held.join("\n\n")).trim().to_string();
         let cwd = self
             .workspace
             .as_ref()
@@ -535,7 +559,10 @@ impl Task {
             let reason = crate::llm::ErrorKind::Credentials.reason();
             step.record_failed(provider, model, reason);
             let Some(next) = next_fallback((provider, model), &step.failed, fallback) else {
-                return Err(exhausted_error(crate::llm::ErrorKind::Credentials, &step.failed));
+                step.inbox = held;
+                let err = exhausted_error(crate::llm::ErrorKind::Credentials, &step.failed);
+                self.outbox = outbox;
+                return Err(err);
             };
             if !ready(next.provider) {
                 step.record_failed(next.provider, next.id, reason);
@@ -906,6 +933,10 @@ pub struct Board {
     pub layers: crate::layers::Layers,
     /// Rolling-hour review counts for this board session.
     pub review_caps: crate::layers::ReviewCaps,
+    /// Where the runner records what happens; disabled elsewhere.
+    pub log: RunLog,
+    /// What the log last said about each task.
+    seen: HashMap<usize, Seen>,
 }
 
 impl Board {
@@ -929,6 +960,8 @@ impl Board {
             auto_jobs: Vec::new(),
             layers: crate::layers::Layers::from_config_env(&crate::config::load()),
             review_caps: crate::layers::ReviewCaps::new(),
+            log: RunLog::default(),
+            seen: HashMap::new(),
         }
     }
 
@@ -1044,6 +1077,11 @@ impl Board {
 
     /// Carries out a call of the main agent.
     pub fn handle(&mut self, call: &ToolCall, main: &Conversation) -> String {
+        self.try_handle(call, main).unwrap_or_else(|err| format!("Error: {err}"))
+    }
+
+    /// `handle`, keeping failures apart from results.
+    pub fn try_handle(&mut self, call: &ToolCall, main: &Conversation) -> Result<String, String> {
         let done = match call {
             ToolCall::SpawnAgent { agent, title, prompt, model } => {
                 // Every spawned agent is a worker of its own, so they run side by side.
@@ -1077,7 +1115,46 @@ impl Board {
             ToolCall::StopTask { task } => self.stop(*task),
             _ => Err("this call is not about tasks".to_string()),
         };
-        done.unwrap_or_else(|err| format!("Error: {err}"))
+        self.log_changes();
+        done
+    }
+
+    /// Records an event about the current step of a task.
+    fn log_step(&self, event: &str, index: usize, extra: &[(&str, &str)]) {
+        if self.log.path().is_none() {
+            return;
+        }
+        let task = &self.tasks[index];
+        let step = task.step();
+        let (id, at) = (task.id.to_string(), task.current.to_string());
+        let model = step.model().map_or("", |model| model.id);
+        let mut fields =
+            vec![("task", id.as_str()), ("step", &at), ("agent", &step.worker), ("model", model)];
+        fields.extend_from_slice(extra);
+        self.log.event(event, &fields);
+    }
+
+    /// Records every task whose state, step, round or model changed.
+    pub fn log_changes(&mut self) {
+        if self.log.path().is_none() {
+            return;
+        }
+        for index in 0..self.tasks.len() {
+            let task = &self.tasks[index];
+            let model = task.step().model().map(|model| model.id);
+            let now = (task.state, task.current, task.rounds, model);
+            if self.seen.insert(task.id, now) == Some(now) {
+                continue;
+            }
+            let state = format!("{:?}", task.state);
+            let round = task.rounds.to_string();
+            let note = crate::llm::brief_error(&task.note);
+            let mut extra = vec![("state", state.as_str()), ("round", &round)];
+            if !note.is_empty() {
+                extra.push(("note", &note));
+            }
+            self.log_step("task_state", index, &extra);
+        }
     }
 
     /// Builds a new step from a worker spec such as
@@ -1119,6 +1196,7 @@ impl Board {
                 retries: 0,
                 retry_at: None,
                 slot_provider: None,
+                last_error: None,
             },
             explicit,
         ))
@@ -1525,6 +1603,10 @@ impl Board {
             task.outbox = None;
             task.ended = None;
             task.review_approved = false;
+            let step = &mut task.steps[task.current];
+            step.failed.clear();
+            step.retries = 0;
+            step.last_error = None;
         }
 
         let mut text = format!(
@@ -1785,6 +1867,7 @@ impl Board {
             self.notices
                 .push(format!("Task {id} stopped by the operational governor: {reason}"));
         }
+        self.log_step("governed_stop", index, &[("reason", &reason)]);
     }
 
     /// Like `poll`, with `watched` false when no interface is connected: the
@@ -1805,6 +1888,7 @@ impl Board {
         self.queue_periodic_checks(main, watched);
         self.start_auto_jobs(main);
         self.collect_auto_jobs(&main.cwd);
+        self.log_changes();
     }
 
     /// Queues PR state checks for ended tasks whose worktree is still there,
@@ -1945,6 +2029,25 @@ impl Board {
         }
         self.auto_jobs = running;
 
+        for item in &done {
+            let (job, task, result) = match item {
+                AutoDone::Merge { task, outcome, .. } => (
+                    "merge",
+                    task,
+                    match outcome {
+                        MergeOutcome::Failed(err) => err.as_str(),
+                        _ => "ok",
+                    },
+                ),
+                AutoDone::Check { task, state, .. } => {
+                    ("check", task, state.as_ref().err().map_or("ok", String::as_str))
+                }
+                AutoDone::Clean { task, result } => {
+                    ("cleanup", task, result.as_ref().err().map_or("ok", String::as_str))
+                }
+            };
+            self.log.event("job", &[("job", job), ("task", &task.to_string()), ("result", result)]);
+        }
         for item in done {
             match item {
                 AutoDone::Merge { task, pr, outcome } => {
@@ -2123,6 +2226,22 @@ impl Board {
             );
             return;
         }
+        // An automatically merged task starts over; any other keeps its branch,
+        // so the same pull request gets the later work.
+        let task = &self.tasks[index];
+        let restore = match &task.workspace {
+            Some(space) if stale.is_some() && !self.auto_merged.contains(&task.id) => {
+                Some(space.clone())
+            }
+            _ => None,
+        };
+        if let Some(space) = &restore
+            && let Err(err) = workspace::check_restorable(&main.cwd, space)
+        {
+            self.tasks[index].state = State::Running;
+            self.finish(index, State::Failed, err);
+            return;
+        }
         let from = match &stale {
             Some(branch) if workspace::branch_exists(&main.cwd, branch) => {
                 Some(branch.clone())
@@ -2152,13 +2271,19 @@ impl Board {
         if !prepare {
             return self.begin_task(index, main);
         }
+        let how = if restore.is_some() { "restore" } else { "create" };
+        self.log_step("worktree_start", index, &[("how", how)]);
         // Checking out a large repository takes a while.
         let (tx, rx) = channel();
         let (cwd, title) = (main.cwd.clone(), self.tasks[index].title.clone());
         thread::spawn(move || {
-            let made = workspace::create(&cwd, &home, &title, from.as_deref());
+            let made = match &restore {
+                Some(space) => workspace::restore(&cwd, space),
+                None => workspace::create(&cwd, &home, &title, from.as_deref()),
+            };
             if let Err(unwanted) = tx.send(made)
                 && let Ok(space) = unwanted.0
+                && restore.is_none()
             {
                 space.discard(&cwd);
             }
@@ -2175,7 +2300,12 @@ impl Board {
         let fallback = self.layers.fallback;
         let started = self.tasks[index].begin(main, ready, fallback);
         match started {
-            Ok(notices) => self.notices.extend(notices),
+            Ok(notices) => {
+                for notice in &notices {
+                    self.log_step("fallback_at_start", index, &[("detail", notice)]);
+                }
+                self.notices.extend(notices);
+            }
             Err(err) => self.finish(index, State::Failed, err),
         }
     }
@@ -2226,6 +2356,7 @@ impl Board {
     /// Moves a task past a step that must not run. The last step ends the
     /// task cleanly as Done.
     fn skip_step(&mut self, index: usize, layer: &str) -> bool {
+        self.log_step("step_skipped", index, &[("layer", layer)]);
         let task = &mut self.tasks[index];
         if task.current + 1 < task.steps.len() {
             task.current += 1;
@@ -2245,10 +2376,15 @@ impl Board {
             Phase::Idle => {}
             Phase::Preparing(rx) => match rx.try_recv() {
                 Ok(Ok(space)) => {
+                    let branch = space.branch.clone();
                     task.adopt_workspace(space);
+                    self.log_step("worktree_ready", index, &[("branch", &branch)]);
                     return self.begin_task(index, main);
                 }
-                Ok(Err(err)) => self.finish(index, State::Failed, err),
+                Ok(Err(err)) => {
+                    self.log_step("worktree_failed", index, &[("error", &err)]);
+                    self.finish(index, State::Failed, err);
+                }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.finish(index, State::Failed, "could not make a worktree".to_string());
@@ -2346,6 +2482,7 @@ impl Board {
                 if let Some(found) = report_pr {
                     task.pr = Some(found);
                 }
+                step.last_error = None;
                 // The turn is over; keep the transcript but stop the idle CLI.
                 chat.forget_antigravity();
                 let id = task.id;
@@ -2369,8 +2506,13 @@ impl Board {
             }
             Phase::Settling(rx) => match rx.try_recv() {
                 Ok(changes) => {
+                    let problem = changes.problem.clone();
                     task.changes = changes;
+                    if let Some(problem) = problem {
+                        self.log_step("settle_problem", index, &[("error", &problem)]);
+                    }
                     // A message may have come in while committing.
+                    let task = &mut self.tasks[index];
                     let step = &mut task.steps[task.current];
                     if !step.inbox.is_empty() {
                         task.phase = Phase::Working;
@@ -2393,6 +2535,7 @@ impl Board {
         err: String,
         main: &Conversation,
     ) {
+        let current_step = self.tasks[index].current;
         let stopped = self.tasks[index]
             .steps
             .get(self.tasks[index].current)
@@ -2402,19 +2545,31 @@ impl Board {
         if let Some(reason) = stopped {
             return self.stop_governed(index, reason);
         }
+        let kind_name = format!("{kind:?}");
+        // Kept short: a rejected request may echo the prompt.
+        let brief = crate::llm::brief_error(&err);
+        self.log_step("provider_error", index, &[("kind", &kind_name), ("error", &brief)]);
+        let fresh = matches!(
+            kind,
+            crate::llm::ErrorKind::ContextLength | crate::llm::ErrorKind::InvalidRequest
+        );
         if !kind.can_fallback() {
-            return self.finish(index, State::Failed, err);
+            self.finish(index, State::Failed, err);
+            if let Some(error) = &mut self.tasks[index].steps[current_step].last_error {
+                error.fresh = fresh;
+            }
+            return;
         }
         let ready = self.ready;
         let task_id = self.tasks[index].id;
+        let mut retried = None;
         let mut notice = None;
         let mut fatal = None;
         {
-            let current = self.tasks[index].current;
-            let step = &mut self.tasks[index].steps[current];
-            let Some((provider, model)) = step.current_model() else {
+            let step = &mut self.tasks[index].steps[current_step];
+            if step.current_model().is_none() {
                 return self.finish(index, State::Failed, err);
-            };
+            }
             if kind.retryable() && step.retries < MAX_RETRIES {
                 if let Some(chat) = step.chat.as_mut() {
                     chat.discard_failed_reply();
@@ -2422,8 +2577,17 @@ impl Board {
                 let delay = RETRY_DELAY * (1u32 << step.retries);
                 step.retries += 1;
                 step.retry_at = Some(Instant::now() + delay);
-                return;
+                retried = Some(step.retries.to_string());
             }
+        }
+        if let Some(attempt) = retried {
+            return self.log_step("retry", index, &[("attempt", &attempt)]);
+        }
+        {
+            let step = &mut self.tasks[index].steps[current_step];
+            let Some((provider, model)) = step.current_model() else {
+                return;
+            };
             step.record_failed(provider, model, kind.reason());
             loop {
                 let Some(next) = next_fallback((provider, model), &step.failed, self.layers.fallback) else {
@@ -2466,6 +2630,7 @@ impl Board {
             }
         }
         if let Some(notice) = notice {
+            self.log_step("fallback", index, &[("detail", &notice)]);
             self.notices.push(notice);
         }
         if let Some(err) = fatal {
@@ -2539,6 +2704,18 @@ impl Board {
     fn finish(&mut self, index: usize, state: State, note: String) {
         let task = &mut self.tasks[index];
         task.end(state, note);
+        let step = &mut task.steps[task.current];
+        match state {
+            State::Failed => {
+                step.last_error = Some(StepError {
+                    text: crate::llm::safe_error(&crate::secrets::redact(&task.note), 600),
+                    at: jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M").to_string(),
+                    fresh: false,
+                });
+            }
+            State::Done => step.last_error = None,
+            _ => {}
+        }
         let outcome = match state {
             State::Done => "finished".to_string(),
             State::NeedsYou => format!("needs you: {}", task.note),
@@ -2573,12 +2750,29 @@ impl Board {
             }
         }
         let id = task.id;
+        let exhausted = state == State::Failed && task.step().fell_back();
+        let at = task.current;
         // A worker's result goes to its lead, not to the main chat.
         if task.worker.is_some() {
             return;
         }
         let pr = task.pr;
         let approved = task.review_approved;
+        if exhausted {
+            let untried: Vec<&str> = self
+                .restart_models(id, at, None)
+                .iter()
+                .filter(|choice| choice.failed.is_none())
+                .map(|choice| choice.model.id)
+                .collect();
+            if !untried.is_empty() {
+                text.push_str(&format!(
+                    "\nSigned in and not tried yet: {}. The user can press R on the task in the \
+                     task view, or use set_task_model and then edit_task with `start`.",
+                    untried.join(", ")
+                ));
+            }
+        }
         if state != State::Done {
             text.push_str(&self.waiting_on(id));
         }
@@ -2660,6 +2854,8 @@ pub struct StepState {
     pub review: Option<String>,
     #[serde(default)]
     pub inbox: Vec<String>,
+    #[serde(default)]
+    pub last_error: Option<StepError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2890,6 +3086,7 @@ impl Board {
                                 report: step.report.clone(),
                                 review: step.review.clone(),
                                 inbox: step.inbox.clone(),
+                                last_error: step.last_error.clone(),
                             }
                         })
                         .collect(),
@@ -3004,6 +3201,7 @@ impl Board {
                     retries: step.retries,
                     retry_at: None,
                     slot_provider: None,
+                    last_error: step.last_error,
                 });
             }
             let ended = saved.ended;
@@ -6223,7 +6421,7 @@ pub mod tests {
             assert!(calls_have_results(&next.messages), "{provider:?}: {:#?}", next.messages);
             assert_eq!(
                 tool_results(&next.messages),
-                ["Tool result:\nInterrupted.", "Tool result:\nNot run."],
+                ["Tool result:\nInterrupted.", "Tool result:\nNot run, or its result was lost: the turn ended before this call was answered. Do not say it worked; check first."],
                 "{provider:?}"
             );
             match provider {
@@ -6387,7 +6585,7 @@ pub mod tests {
             assert!(calls_have_results(&next.messages), "{provider:?}: {:#?}", next.messages);
             assert_eq!(
                 tool_results(&next.messages),
-                ["Tool result:\nInterrupted.", "Tool result:\nNot run."],
+                ["Tool result:\nInterrupted.", "Tool result:\nNot run, or its result was lost: the turn ended before this call was answered. Do not say it worked; check first."],
                 "{provider:?}"
             );
 
@@ -7697,5 +7895,138 @@ pub mod tests {
         app.board.stop(1).unwrap();
         run_until(&mut app, |app| app.board.active() == 0);
         assert_eq!(app.board.tasks[1].note, "its lead ended");
+    }
+
+    fn asks(asked: &Asked, who: &str) -> usize {
+        asked.lock().unwrap().iter().filter(|(name, _)| name == who).count()
+    }
+
+    #[test]
+    fn restarting_a_failed_reviewer_does_not_rerun_the_coder() {
+        let dir = crate::workspace::tests::repo("restart");
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail = broken.clone();
+        let (mut app, asked) = app(move |who, message| match who {
+            "coder" if message.contains("Task: work") => {
+                Ok(canonical_block("write_file", &json!({"path": "new.txt", "content": "kept"})))
+            }
+            "reviewer" if fail.load(std::sync::atomic::Ordering::Relaxed) => {
+                Err("maximum context length exceeded".to_string())
+            }
+            "reviewer" => Ok("VERDICT: APPROVE".to_string()),
+            _ => Ok("wrote it".to_string()),
+        });
+        app.cwd = dir.join("project");
+        app.board.home = dir.join("trees");
+        create(&mut app, &[("work", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        let task = &app.board.tasks[0];
+        assert_eq!((task.state, task.current), (State::Failed, 1));
+        assert!(task.steps[1].last_error.as_ref().is_some_and(|error| error.fresh));
+        let space = task.workspace.clone().unwrap();
+        let report = task.steps[0].report.clone();
+        let coded = asks(&asked, "coder");
+        // A missing worktree is rebuilt on the same branch.
+        std::fs::remove_dir_all(&space.root).unwrap();
+
+        broken.store(false, std::sync::atomic::Ordering::Relaxed);
+        let done = app.board.restart(1, None, None, &app.chat).unwrap();
+        assert!(done.contains("step 2 (reviewer)") && done.contains(&space.branch), "{done}");
+        run_until(&mut app, settled);
+
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Done, "{}", task.note);
+        assert_eq!(asks(&asked, "coder"), coded);
+        assert_eq!(task.steps[0].report, report);
+        let now = task.workspace.as_ref().unwrap();
+        assert_eq!((&now.branch, &now.root, &now.base), (&space.branch, &space.root, &space.base));
+        assert!(now.root.join("new.txt").exists());
+        assert!(task.steps[1].last_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_running_out_of_quota_a_restart_offers_an_untried_model() {
+        let (mut app, _) = model_app(|request| {
+            if request.model.contains("opus") {
+                Ok("done".to_string())
+            } else {
+                Err("quota exceeded".to_string())
+            }
+        });
+        create(&mut app, &[("work", &["coder"], None)]);
+        let opus = catalog::resolve("opus", ProviderId::Claude).unwrap();
+        app.model = opus.id;
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Failed);
+
+        // The error survives a state round trip, and old sessions still load.
+        let mut saved = serde_json::to_value(app.board.to_state()).unwrap();
+        // On a board of its own: a reloaded chat talks to the real provider.
+        let mut reloaded = Board::new(app.board.defs.clone(), app.board.home.clone());
+        reloaded.apply_state(serde_json::from_value(saved.clone()).unwrap());
+        assert!(reloaded.tasks[0].steps[0].last_error.is_some());
+        saved["tasks"][0]["steps"][0].as_object_mut().unwrap().remove("last_error");
+        let old: BoardState = serde_json::from_value(saved).unwrap();
+        assert!(old.tasks[0].steps[0].last_error.is_none());
+
+        let choices = app.board.restart_models(1, 0, Some(&app.chat));
+        let untried = choices.iter().find(|choice| choice.failed.is_none()).unwrap();
+        let spec = format!("{}/{}", untried.model.provider.slug(), untried.model.id);
+        assert_eq!(untried.model.id, opus.id);
+        app.board.restart(1, None, Some(&spec), &app.chat).unwrap();
+        run_until(&mut app, settled);
+        assert_eq!(app.board.tasks[0].state, State::Done, "{}", app.board.tasks[0].note);
+    }
+
+    #[test]
+    fn a_step_that_cannot_start_keeps_its_messages() {
+        let (mut app, _) = app(|_, _| Ok("ok".to_string()));
+        create(&mut app, &[("work", &["general"], None)]);
+        app.board.tasks[0].outbox = Some("handed back".to_string());
+        app.board.tasks[0].steps[0].inbox.push("a message".to_string());
+        app.board.ready = |_| false;
+        app.board.poll(&app.chat);
+        let task = &app.board.tasks[0];
+        assert_eq!(task.state, State::Failed);
+        assert_eq!(task.outbox.as_deref(), Some("handed back"));
+        assert_eq!(task.steps[0].inbox, ["a message"]);
+    }
+
+    #[test]
+    fn a_failed_restart_can_be_diagnosed_from_the_log() {
+        let dir = std::env::temp_dir().join(format!("dani-tasks-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut app, _) = app(|who, _| match who {
+            "general" => Err("400 bad request: Authorization: Bearer plantedsecret".to_string()),
+            _ => Ok("noted".to_string()),
+        });
+        app.board.log = crate::runlog::RunLog::runner(&dir);
+        create(&mut app, &[("hidden-title", &["general"], None)]);
+        run_until(&mut app, settled);
+        app.board.restart(1, None, None, &app.chat).unwrap();
+        run_until(&mut app, settled);
+        let log = std::fs::read_to_string(dir.join(crate::runlog::LOG_FILE)).unwrap();
+        let model = app.board.tasks[0].steps[0].model().unwrap().id;
+        let last = log.lines().rev().find(|line| line.contains(" provider_error ")).unwrap();
+        for part in ["task=1 step=0 agent=general", model, "400 bad request"] {
+            assert!(last.contains(part), "{part} not in {last}");
+        }
+        assert!(log.matches(" provider_error ").count() >= 2, "{log}");
+        for hidden in ["plantedsecret", "hidden-title", "do hidden"] {
+            assert!(!log.contains(hidden), "{hidden} in {log}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exhausted_step_names_the_models_not_tried_yet() {
+        let (mut app, _) = model_app(|_| Err("quota exceeded".to_string()));
+        create(&mut app, &[("work", &["coder@deepseek-v4.1-flash"], None)]);
+        run_until(&mut app, settled);
+        let notice = app.messages.iter().find(|message| message.text.contains("not tried yet"));
+        let notice = &notice.expect("a hint").text;
+        assert!(notice.contains("claude-sonnet") && notice.contains("press R"), "{notice}");
     }
 }

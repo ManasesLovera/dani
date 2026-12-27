@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
+
+use regex::Regex;
 
 use crate::process;
 
@@ -27,17 +30,57 @@ pub struct Changes {
     pub problem: Option<String>,
 }
 
+const GIT_LIMIT: Duration = Duration::from_secs(120);
+/// Checking out a large repository on a slow disk takes a while.
+const WORKTREE_LIMIT: Duration = Duration::from_secs(15 * 60);
+const MAX_GIT_ERROR: usize = 600;
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_within(dir, args, GIT_LIMIT)
+}
+
+fn git_within(dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut command = Command::new("git");
-    command.current_dir(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true");
-    let done = process::output(&mut command, Duration::from_secs(120), &AtomicBool::new(false))
+    command
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        // Errors are matched and filtered by their English text.
+        .env("LC_ALL", "C");
+    let done = process::output(&mut command, limit, &AtomicBool::new(false))
         .map_err(|err| format!("could not run git: {err}"))?;
     if done.code == Some(0) {
-        Ok(String::from_utf8_lossy(&done.stdout).to_string())
-    } else {
-        let text = format!("{}{}", String::from_utf8_lossy(&done.stderr), String::from_utf8_lossy(&done.stdout));
-        Err(format!("git {} failed: {}", args[0], text.trim()))
+        return Ok(String::from_utf8_lossy(&done.stdout).to_string());
     }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&done.stderr),
+        String::from_utf8_lossy(&done.stdout)
+    );
+    let mut why = without_progress(&text);
+    if done.code == Some(124) {
+        why = format!("timed out after {} s. {why}", limit.as_secs()).trim_end().to_string();
+    }
+    Err(format!("git {} failed: {why}", args[0]))
+}
+
+/// What git said without its progress meters, keeping the end if it is long.
+fn without_progress(text: &str) -> String {
+    static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(remote: )?[A-Z][A-Za-z ]+:\s+\d+% \(").expect("progress regex compiles")
+    });
+    let text = text
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !PROGRESS.is_match(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let count = text.chars().count();
+    if count <= MAX_GIT_ERROR {
+        return text;
+    }
+    format!("…{}", text.chars().skip(count - MAX_GIT_ERROR).collect::<String>())
 }
 
 /// Whether a worktree can be made here: a repository with a commit.
@@ -120,23 +163,102 @@ pub fn create(dir: &Path, home: &Path, title: &str, from: Option<&str>) -> Resul
     let project = project.file_name().unwrap_or_default();
 
     let name = branch_name(title);
-    let (branch, root) = (1..)
-        .map(|nth| if nth == 1 { name.clone() } else { format!("{name}-{nth}") })
-        .map(|branch| (home.join(project).join(&branch), branch))
-        .find(|(root, branch)| {
-            let known = format!("refs/heads/{branch}");
-            !root.exists() && git(dir, &["rev-parse", "--verify", "--quiet", &known]).is_err()
-        })
-        .map(|(root, branch)| (branch, root))
-        .ok_or("no free branch name")?;
-
-    let path = root.to_string_lossy().to_string();
-    git(dir, &["worktree", "add", "-b", &branch, &path, from.unwrap_or("HEAD")])?;
+    let free = || {
+        (1..)
+            .map(|nth| if nth == 1 { name.clone() } else { format!("{name}-{nth}") })
+            .map(|branch| (home.join(project).join(&branch), branch))
+            .find(|(root, branch)| !root.exists() && !branch_exists(dir, branch))
+            .ok_or("no free branch name")
+    };
+    // Two tasks with one title must not both take the same free name.
+    static NAMING: Mutex<()> = Mutex::new(());
+    let naming = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut tries = 0;
+    let (root, branch) = loop {
+        let (root, branch) = free()?;
+        let path = root.to_string_lossy().to_string();
+        let args = ["worktree", "add", "--quiet", "-b", &branch, &path, from.unwrap_or("HEAD")];
+        let Err(err) = git_within(dir, &args, WORKTREE_LIMIT) else {
+            break (root, branch);
+        };
+        // Someone else owns a branch or folder that is already there, such as
+        // another session's runner: leave it alone and take the next name.
+        if err.contains("already exists") || err.contains("already used by") {
+            tries += 1;
+            if tries < 3 {
+                continue;
+            }
+            return Err(err);
+        }
+        return Err(match clean_up(dir, &root, Some(&branch)) {
+            Ok(()) => err,
+            Err(left) => format!("{err}\n{left}"),
+        });
+    };
+    drop(naming);
     let base = git(&root, &["rev-parse", "HEAD"])?.trim().to_string();
     let cwd = root.join(prefix);
     // The folder may hold no committed file yet.
     let _ = std::fs::create_dir_all(&cwd);
     Ok(Workspace { root, cwd, branch, base })
+}
+
+/// Removes a half-made worktree, locked or not, and the branch made for it, or
+/// says what is left to remove by hand.
+fn clean_up(dir: &Path, root: &Path, branch: Option<&str>) -> Result<(), String> {
+    let path = root.to_string_lossy();
+    // Fails when nothing was made, which is fine.
+    let _ = git(dir, &["worktree", "remove", "--force", "--force", &path]);
+    if let Some(branch) = branch
+        && branch_exists(dir, branch)
+    {
+        let _ = git(dir, &["branch", "-D", branch]);
+    }
+    let left = root.exists() || branch.is_some_and(|branch| branch_exists(dir, branch));
+    if !left {
+        return Ok(());
+    }
+    let delete = branch.map(|branch| format!(" and `git branch -D {branch}`")).unwrap_or_default();
+    Err(format!(
+        "A partial worktree is left in {path}; remove it with `git worktree remove --force \
+         --force {path}`{delete}."
+    ))
+}
+
+/// Makes the worktree of `space` again on its own branch, which is never
+/// created or deleted here.
+pub fn restore(dir: &Path, space: &Workspace) -> Result<Workspace, String> {
+    check_restorable(dir, space)?;
+    if !space.root.exists() {
+        let path = space.root.to_string_lossy();
+        // Clears a registration left by a folder that was deleted or locked.
+        let _ = git(dir, &["worktree", "remove", "--force", "--force", &path]);
+        let args = ["worktree", "add", "--quiet", &path, &space.branch];
+        if let Err(err) = git_within(dir, &args, WORKTREE_LIMIT) {
+            // Without `--force` git refuses a branch checked out elsewhere,
+            // so whatever is at `root` now was made by this call.
+            if !err.contains("already") {
+                let _ = clean_up(dir, &space.root, None);
+            }
+            return Err(format!("cannot rebuild the worktree in {path}: {err}"));
+        }
+    }
+    let _ = std::fs::create_dir_all(&space.cwd);
+    Ok(space.clone())
+}
+
+/// Says why the worktree of `space` cannot be rebuilt.
+pub fn check_restorable(dir: &Path, space: &Workspace) -> Result<(), String> {
+    let gone = |what: String| {
+        Err(format!("cannot rebuild the worktree in {}: {what} is gone", space.root.display()))
+    };
+    if !branch_exists(dir, &space.branch) {
+        return gone(format!("its branch {}", space.branch));
+    }
+    if git(dir, &["cat-file", "-e", &format!("{}^{{commit}}", space.base)]).is_err() {
+        return gone(format!("its base commit {}", space.base));
+    }
+    Ok(())
 }
 
 impl Workspace {
@@ -271,6 +393,68 @@ pub mod tests {
         assert_eq!(git(&project, &["show", "fix/it:new.txt"]).unwrap(), "new\n");
         // Gone already, which is fine.
         space.remove(&project).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_errors_drop_progress_meters() {
+        let text = "Preparing worktree\nUpdating files:  12% (1/8)\rUpdating files: 100% (8/8), done.\nerror: disk full\n";
+        assert_eq!(without_progress(text), "Preparing worktree\nerror: disk full");
+        assert!(without_progress(&"x".repeat(5000)).chars().count() <= MAX_GIT_ERROR + 1);
+    }
+
+    #[test]
+    fn a_failed_checkout_leaves_nothing_behind() {
+        let dir = repo("smudge");
+        let project = dir.join("project");
+        std::fs::write(project.join(".gitattributes"), "*.txt filter=broken\n").unwrap();
+        git(&project, &["add", "-A"]).unwrap();
+        git(&project, &["commit", "-qm", "chore: filter"]).unwrap();
+        git(&project, &["config", "filter.broken.smudge", "false"]).unwrap();
+        git(&project, &["config", "filter.broken.required", "true"]).unwrap();
+        assert!(create(&project, &dir.join("trees"), "Fix it", None).is_err());
+        assert!(!dir.join("trees/project/fix/it").exists());
+        assert!(!branch_exists(&project, "fix/it"));
+        assert!(!git(&project, &["worktree", "list"]).unwrap().contains("fix/it"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_tasks_with_one_title_get_their_own_worktrees() {
+        let dir = repo("parallel");
+        let project = dir.join("project");
+        let trees = dir.join("trees");
+        let made: Vec<Workspace> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| create(&project, &trees, "Fix it", None).unwrap()))
+                .collect();
+            jobs.into_iter().map(|job| job.join().unwrap()).collect()
+        });
+        assert_ne!(made[0].branch, made[1].branch);
+        assert!(made.iter().all(|space| space.root.join("sub/a.txt").exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_worktree_is_rebuilt_on_its_own_branch() {
+        let dir = repo("restore");
+        let project = dir.join("project");
+        let space = create(&project, &dir.join("trees"), "Fix it", None).unwrap();
+        std::fs::write(space.root.join("new.txt"), "new\n").unwrap();
+        space.settle(1);
+        std::fs::remove_dir_all(&space.root).unwrap();
+        let back = restore(&project, &space).unwrap();
+        assert_eq!((&back.branch, &back.base), (&space.branch, &space.base));
+        assert!(back.root.join("new.txt").exists());
+
+        back.remove(&project).unwrap();
+        git(&project, &["checkout", "-q", &space.branch]).unwrap();
+        let err = restore(&project, &space).unwrap_err();
+        assert!(err.contains("cannot rebuild"), "{err}");
+        assert!(branch_exists(&project, &space.branch));
+        git(&project, &["checkout", "-q", "--detach"]).unwrap();
+        git(&project, &["branch", "-D", &space.branch]).unwrap();
+        assert!(restore(&project, &space).unwrap_err().contains("its branch fix/it is gone"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

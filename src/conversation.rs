@@ -3117,7 +3117,9 @@ fn close_calls(
     open: &mut VecDeque<(String, Option<String>)>,
 ) {
     while let Some((id, by)) = open.pop_front() {
-        turns.push(tool_turn("Not run.", Some(id), by, None));
+        let text = "Not run, or its result was lost: the turn ended before this call was \
+                    answered. Do not say it worked; check first.";
+        turns.push(tool_turn(text, Some(id), by, None));
     }
 }
 

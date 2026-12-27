@@ -25,7 +25,8 @@ use crate::question::{self, Outcome};
 use crate::selection::{self, Pos, Region, Selection, Unit};
 use crate::session_picker::{ActiveSession, SessionsPicker};
 use crate::sidebar::Sidebar;
-use crate::runner::{BoardCall, MainContext, ReplyKind, Request, RunnerClient};
+use crate::runlog::RunLog;
+use crate::runner::{self, BoardCall, MainContext, ReplyKind, Request, RunnerClient};
 use crate::tasks::{Board, Task};
 use crate::theme;
 use crate::voice::Voice;
@@ -566,6 +567,16 @@ pub const INTRO_HELP: &str = "Type a message. Ctrl+V or drop an image to attach,
 
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
+/// How long the runner has to answer; deleting worktrees gets ten times it.
+const RUNNER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A request the runner has not answered yet.
+struct PendingCall {
+    id: u64,
+    name: &'static str,
+    since: Instant,
+}
+
 pub struct App {
     /// The chat the user talks to. `App` dereferences to it.
     pub chat: Conversation,
@@ -617,11 +628,27 @@ pub struct App {
     /// Connection to the detached task runner (enabled by `main`).
     pub runner: Option<RunnerClient>,
     pub runner_enabled: bool,
-    remote_pending: Option<u64>,
+    remote_pending: Option<PendingCall>,
+    /// Requests of the user's own that are not answered yet.
+    user_requests: Vec<PendingCall>,
+    runner_timeout: Duration,
+    /// What the connected runner speaks, and whether it is another build.
+    pub(crate) runner_protocol: u32,
+    pub(crate) runner_outdated: bool,
+    /// The connection dropped but the runner lives on, so its board is not ours
+    /// to run or save.
+    pub(crate) runner_lost: bool,
+    /// Why the last runner start failed.
+    runner_error: Option<String>,
+    /// When the unanswered snapshot was sent, and whether that was reported.
+    snapshot_since: Instant,
+    silent_reported: bool,
+    /// The session's `runner.log`.
+    pub(crate) log: RunLog,
     snapshot_pending: Option<u64>,
     next_snapshot: u64,
     /// Notices from the runner waiting for the main chat to be free.
-    pending_notices: Vec<String>,
+    pub(crate) pending_notices: Vec<String>,
     pub picker: Option<Picker>,
     pub commands: Option<CommandPalette>,
     pub theme_picker: Option<ThemePicker>,
@@ -784,6 +811,15 @@ impl App {
             runner: None,
             runner_enabled: false,
             remote_pending: None,
+            user_requests: Vec::new(),
+            runner_timeout: RUNNER_TIMEOUT,
+            runner_protocol: runner::PROTOCOL_VERSION,
+            runner_outdated: false,
+            runner_lost: false,
+            runner_error: None,
+            snapshot_since: Instant::now(),
+            silent_reported: false,
+            log: RunLog::default(),
             snapshot_pending: None,
             next_snapshot: 0,
             pending_notices: Vec::new(),
@@ -828,6 +864,11 @@ impl App {
 
     pub fn set_runner(&mut self, client: RunnerClient) {
         self.runner = Some(client);
+        self.runner_protocol = runner::PROTOCOL_VERSION;
+        self.runner_outdated = false;
+        self.runner_lost = false;
+        self.silent_reported = false;
+        self.user_requests.clear();
         self.snapshot_pending = None;
         self.next_snapshot = 0;
     }
@@ -835,22 +876,33 @@ impl App {
     /// Lets go of the runner and of everything still expected from it.
     pub fn disconnect_runner(&mut self) {
         self.runner = None;
+        self.runner_lost = false;
         self.remote_pending = None;
+        self.user_requests.clear();
         self.snapshot_pending = None;
         self.pending_notices.clear();
+        self.log = RunLog::default();
     }
 
     fn ensure_runner(&mut self) -> bool {
-        if self.runner.is_some() {
+        // An idle runner of another build is replaced, unless it still owes a reply.
+        let replace = self.runner_outdated
+            && self.board.active() == 0
+            && self.remote_pending.is_none()
+            && self.user_requests.is_empty();
+        if self.runner.is_some() && !(replace && self.runner_enabled) {
             return true;
         }
         if !self.runner_enabled {
             return false;
         }
+        self.runner = None;
+        self.snapshot_pending = None;
         match self.start_runner() {
             Ok(()) => true,
             Err(err) => {
                 self.system(format!("Could not start the task runner: {err}"));
+                self.runner_error = Some(err.to_string());
                 false
             }
         }
@@ -911,6 +963,7 @@ impl App {
             if let Some(context) = context {
                 let id = client.send(Request::Snapshot { context: Some(context) });
                 self.snapshot_pending = Some(id);
+                self.snapshot_since = Instant::now();
                 self.next_snapshot = self.tick.saturating_add(interval);
             }
         }
@@ -919,36 +972,173 @@ impl App {
                 ReplyKind::Snapshot { state, notices, .. } => {
                     if self.snapshot_pending == Some(reply.id) {
                         self.snapshot_pending = None;
+                        self.silent_reported = false;
                     }
                     self.board.apply_state(state);
                     self.prune_sidebar_tasks();
                     self.pending_notices.extend(notices);
                 }
                 ReplyKind::Result { result } => {
-                    if self.remote_pending == Some(reply.id) {
-                        self.remote_pending = None;
-                        let text = match result {
-                            Ok(text) => text,
-                            Err(err) => format!("Error: {err}"),
-                        };
-                        self.chat.push_tool_result(text);
-                        self.chat.advance_tools();
+                    if let Some(call) =
+                        self.remote_pending.as_ref().filter(|call| call.id == reply.id)
+                    {
+                        let result = result.map_err(|err| self.explain(call.name, err));
+                        self.finish_remote(result);
                     } else {
-                        match result {
-                            Ok(text) if !text.is_empty() => self.set_notice(text),
-                            Err(err) => self.set_notice(format!("Could not do that: {err}")),
-                            _ => {}
-                        }
+                        let asked = self.user_requests.iter().position(|call| call.id == reply.id);
+                        let name = asked.map_or("that", |at| self.user_requests.remove(at).name);
+                        let result = result.map_err(|err| self.explain(name, err));
+                        self.show_result(result);
                     }
                 }
+                ReplyKind::Hello { .. } => {}
             }
         }
         if disconnected {
+            let why = self
+                .runner
+                .as_ref()
+                .and_then(RunnerClient::disconnect_reason)
+                .unwrap_or_else(|| "the connection was lost".to_string());
             self.runner = None;
-            self.remote_pending = None;
             self.snapshot_pending = None;
-            self.board.mark_interrupted();
-            self.system("The task runner stopped; unfinished tasks were stopped.".to_string());
+            // A runner that answered is alive, and its tasks are still its own.
+            self.runner_lost = why.starts_with(runner::UNREADABLE_REPLY);
+            let what = if self.runner_lost {
+                "Lost the connection to the task runner; its tasks keep running"
+            } else {
+                self.board.mark_interrupted();
+                "The task runner stopped; unfinished tasks were stopped"
+            };
+            self.log.event("disconnected", &[("reason", &why)]);
+            let log = self
+                .log
+                .path()
+                .map(|path| format!(" See {}.", path.display()))
+                .unwrap_or_default();
+            self.system(format!("{what}. Reason: {why}.{log}"));
+            for call in std::mem::take(&mut self.user_requests) {
+                self.system(format!("No reply to {}: {why}. Check before retrying.", call.name));
+            }
+            self.finish_remote(Err(format!(
+                "{why}; the call may or may not have been carried out, so check list_tasks \
+                 before retrying"
+            )));
+        } else {
+            self.expire_requests();
+        }
+    }
+
+    /// Gives the waiting board call its result, if one is waiting.
+    fn finish_remote(&mut self, result: Result<String, String>) {
+        if self.remote_pending.take().is_none() {
+            return;
+        }
+        let text = result.unwrap_or_else(|err| format!("Error: {err}"));
+        self.chat.push_tool_result(text);
+        self.chat.advance_tools();
+    }
+
+    /// Shows the reply to a request of the user's.
+    fn show_result(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(text) if !text.is_empty() => self.set_notice(text),
+            Err(err) => self.set_error(format!("Could not do that: {err}")),
+            _ => {}
+        }
+    }
+
+    /// Puts an old runner's parse error in words the user can act on.
+    fn explain(&self, name: &str, err: String) -> String {
+        self.log.event("request_failed", &[("call", name), ("error", &err)]);
+        let other_build =
+            self.runner_outdated || self.runner_protocol < runner::PROTOCOL_VERSION;
+        if other_build && err.starts_with("bad request") {
+            return format!(
+                "the task runner runs a different dani build and does not support `{name}`; it \
+                 is replaced when its tasks finish"
+            );
+        }
+        err
+    }
+
+    /// Gives up on requests the runner has not answered in time.
+    fn expire_requests(&mut self) {
+        let limit = |name: &str| {
+            self.runner_timeout * if name == "delete_task" { 10 } else { 1 }
+        };
+        let late = |call: &PendingCall| call.since.elapsed() >= limit(call.name);
+        let remote = self.remote_pending.as_ref().filter(|call| late(call)).map(|call| call.name);
+        let asked: Vec<&str> =
+            self.user_requests.iter().filter(|call| late(call)).map(|call| call.name).collect();
+        let silent = self.snapshot_pending.is_some()
+            && !self.silent_reported
+            && self.snapshot_since.elapsed() >= self.runner_timeout;
+        let limit = self.runner_timeout;
+        self.user_requests
+            .retain(|call| call.since.elapsed() < limit || call.name == "delete_task");
+        let told = |name: &str| {
+            format!(
+                "the task runner did not answer {name} in time; it may still be carried out, so \
+                 check list_tasks before retrying"
+            )
+        };
+        for name in asked {
+            self.log.event("timeout", &[("call", name)]);
+            self.set_error(told(name));
+        }
+        if let Some(name) = remote {
+            self.log.event("timeout", &[("call", name)]);
+            self.finish_remote(Err(told(name)));
+        }
+        if silent {
+            self.silent_reported = true;
+            self.log.event("timeout", &[("call", "snapshot")]);
+            self.system("The task runner is not responding.".to_string());
+        }
+    }
+
+    /// Sends a request of the user's to the runner and waits for its reply.
+    fn ask_runner(&mut self, name: &'static str, request: Request) -> bool {
+        if !self.ensure_runner() {
+            return false;
+        }
+        let Some(client) = self.runner.as_mut() else { return false };
+        let id = client.send(request);
+        self.user_requests.push(PendingCall { id, name, since: Instant::now() });
+        true
+    }
+
+    /// Restarts a task from a step, through the runner or locally in tests.
+    pub fn request_restart(&mut self, task: usize, step: Option<usize>, model: Option<String>) {
+        if !self.runner_enabled {
+            let result = self.board.restart(task, step, model.as_deref(), &self.chat);
+            return self.show_result(result);
+        }
+        self.request_step("restart", Request::Restart { task, step, model });
+    }
+
+    /// Stops a task if it is still at `step`.
+    pub fn request_stop_step(&mut self, task: usize, step: usize) {
+        if !self.runner_enabled {
+            let result = self.board.stop_step(task, step);
+            return self.show_result(result);
+        }
+        self.request_step("stop_step", Request::StopStep { task, step });
+    }
+
+    fn request_step(&mut self, name: &'static str, request: Request) {
+        if !self.ensure_runner() {
+            return self.set_error("Could not reach the task runner.".to_string());
+        }
+        if self.runner_protocol < runner::PROTOCOL_VERSION {
+            return self.set_error(format!(
+                "The task runner runs an older dani build without {name}; it is replaced when \
+                 its tasks finish."
+            ));
+        }
+        if self.ask_runner(name, request) {
+            self.set_notice("Sent to the task runner.".to_string());
         }
     }
 
@@ -998,7 +1188,9 @@ impl App {
                             let context = self.main_context();
                             if let Some(client) = self.runner.as_mut() {
                                 let id = client.send(Request::Handle { call: board_call, context });
-                                self.remote_pending = Some(id);
+                                let since = Instant::now();
+                                self.remote_pending =
+                                    Some(PendingCall { id, name: call.name(), since });
                                 handled = true;
                             }
                         }
@@ -1012,7 +1204,11 @@ impl App {
                         }
                     }
                 } else {
-                    self.chat.push_tool_result("Error: could not start the task runner.".to_string());
+                    let why = self.runner_error.take().unwrap_or_default();
+                    self.chat.push_tool_result(format!(
+                        "Error: {} was not run: could not start the task runner: {why}",
+                        call.name()
+                    ));
                     self.chat.advance_tools();
                     handled = true;
                 }
@@ -1029,7 +1225,7 @@ impl App {
         }
         if self.runner_enabled && self.runner.is_some() {
             self.poll_runner();
-        } else {
+        } else if !self.runner_lost {
             self.board.poll(&self.chat);
         }
         if self.agent_prompt.is_some_and(|id| !self.board.task(id).is_some_and(Task::needs_user)) {
@@ -1038,6 +1234,8 @@ impl App {
         // An approval or question that pops up mid-sentence would take the next
         // key as its answer, so it waits until the user is not typing.
         let quiet = self.input.is_empty()
+            // Its Enter must not answer an approval that pops up meanwhile.
+            && self.sidebar.confirm.is_none()
             && self.tick.saturating_sub(self.last_key_tick) >= 10
             && self.pending_tool.is_none()
             && self.question.is_none()
@@ -1069,17 +1267,15 @@ impl App {
     /// Sends a message to a task through the runner, or locally in tests.
     pub fn send_task_message(&mut self, id: usize, agent: Option<&str>, text: &str) -> Result<String, String> {
         if self.runner_enabled {
-            if !self.ensure_runner() {
+            let request = Request::Message {
+                task: id,
+                agent: agent.map(str::to_string),
+                message: text.to_string(),
+            };
+            if !self.ask_runner("message", request) {
                 return Err("the task runner is not available".to_string());
             }
-            if let Some(client) = self.runner.as_mut() {
-                client.send(Request::Message {
-                    task: id,
-                    agent: agent.map(str::to_string),
-                    message: text.to_string(),
-                });
-                return Ok("Message sent to the agent.".to_string());
-            }
+            return Ok("Message sent to the agent.".to_string());
         }
         self.board.message(id, agent, text)
     }
@@ -1087,10 +1283,7 @@ impl App {
     /// Stops a task through the runner, or locally in tests.
     pub fn request_stop_task(&mut self, id: usize) -> String {
         if self.runner_enabled {
-            if self.ensure_runner()
-                && let Some(client) = self.runner.as_mut()
-            {
-                client.send(Request::Stop { task: id });
+            if self.ask_runner("stop", Request::Stop { task: id }) {
                 return format!("Stopping task {id}.");
             }
             return "Could not reach the task runner.".to_string();
@@ -1192,12 +1385,11 @@ impl App {
 
     fn stop_all_tasks(&mut self) {
         if self.runner_enabled {
-            if self.ensure_runner()
-                && let Some(client) = self.runner.as_mut()
-            {
-                client.send(Request::Shutdown);
+            if self.ask_runner("shutdown", Request::Shutdown) {
+                self.system("Stopped all tasks and the task runner.".to_string());
+            } else {
+                self.system("Could not reach the task runner.".to_string());
             }
-            self.system("Stopped all tasks and the task runner.".to_string());
         } else {
             self.board.stop_all();
             self.system("Stopped all tasks.".to_string());
@@ -1332,6 +1524,11 @@ impl App {
     pub fn active_notice(&self) -> Option<&str> {
         let (text, expires) = self.notice.as_ref()?;
         (Instant::now() < *expires).then_some(text.as_str())
+    }
+
+    /// A notice that stays long enough to be read.
+    pub fn set_error(&mut self, text: String) {
+        self.notice = Some((text, Instant::now() + Duration::from_secs(10)));
     }
 
     pub fn set_notice(&mut self, text: String) {
@@ -1601,6 +1798,7 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, raw: String) {
+        self.sidebar.confirm = None;
         self.last_key_tick = self.tick;
         self.cancel_voice_send();
 
@@ -1706,6 +1904,14 @@ impl App {
         }
     }
 
+    /// Stops waiting for the runner and ends the main chat's turn.
+    fn abandon_remote(&mut self) {
+        self.finish_remote(Err("the user stopped waiting for the task runner; the call may \
+                                still be carried out"
+            .to_string()));
+        self.interrupt();
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.last_key_tick = self.tick;
         // Any key calls off a spoken send; Esc does nothing more then.
@@ -1713,9 +1919,17 @@ impl App {
             return;
         }
 
+        // A pending restart or stop takes its keys before anything can pop up
+        // over it.
+        if self.handle_confirm_key(&key) {
+            return;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.busy() {
                 self.interrupt();
+            } else if self.remote_pending.is_some() {
+                self.abandon_remote();
             } else if self.open_question().is_some() {
                 self.close_question(Outcome::Cancel);
             }
@@ -1820,6 +2034,8 @@ impl App {
                     self.notice = None;
                 } else if self.busy() {
                     self.interrupt();
+                } else if self.remote_pending.is_some() {
+                    self.abandon_remote();
                 } else {
                     self.input.clear();
                     for img in self.attachments.drain(..) {
@@ -2566,12 +2782,13 @@ impl App {
             let deny = matches!(code, KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc);
             if approve || deny {
                 if let Some(id) = self.agent_prompt {
+                    // The prompt stays until there is a runner to tell.
+                    if !self.ask_runner("approve", Request::Approve { task: id, approve }) {
+                        return self.set_error("Could not reach the task runner.".to_string());
+                    }
                     if let Some(chat) = self.board.chat_mut(id) {
                         chat.pending_tool = None;
                         chat.deny_selected = false;
-                    }
-                    if let Some(client) = self.runner.as_mut() {
-                        client.send(Request::Approve { task: id, approve });
                     }
                 }
                 self.agent_prompt = None;
@@ -2633,12 +2850,12 @@ impl App {
             } else {
                 None
             };
+            if !self.ask_runner("answer", Request::Answer { task: id, result }) {
+                return self.set_error("Could not reach the task runner.".to_string());
+            }
             if let Some(chat) = self.board.chat_mut(id) {
                 chat.question = None;
                 chat.scroll = 0;
-            }
-            if let Some(client) = self.runner.as_mut() {
-                client.send(Request::Answer { task: id, result });
             }
             self.agent_prompt = None;
             return;
@@ -3112,7 +3329,7 @@ mod tool_batch_tests {
         let calls = &turns[0].native.as_ref().unwrap().calls;
         assert_eq!(turns[1].tool_call_id.as_ref(), Some(&calls[0].id));
         assert_eq!(turns[2].tool_call_id.as_ref(), Some(&calls[1].id));
-        assert!(turns[2].text.ends_with("Not run."));
+        assert!(turns[2].text.ends_with("check first."));
         assert_eq!(turns[3].text, "stop");
     }
 }
@@ -3303,7 +3520,7 @@ mod input_cursor_tests {
     use super::*;
 
     fn chat() -> App {
-        let mut app = App::new();
+        let app = App::new();
         app
     }
 
@@ -3761,6 +3978,7 @@ mod runner_client_tests {
                         report: Some("all done".into()),
                         review: None,
                         inbox: Vec::new(),
+                        last_error: None,
                     }],
                     current: 0,
                     state: State::Done,
@@ -3817,6 +4035,81 @@ mod runner_client_tests {
     }
 
 
+    /// An app whose board call is waiting on a runner, and the runner's end.
+    fn waiting() -> (App, UnixStream, u64) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut app = App::new();
+        app.messages.clear();
+        app.runner_enabled = true;
+        app.chat.backend = std::sync::Arc::new(|_request, _tx, _cancel| {});
+        app.runner = Some(RunnerClient::from_stream(client));
+        app.chat.board_call = Some(ToolCall::ListTasks);
+        app.poll_tasks();
+        let mut line = String::new();
+        BufReader::new(server.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
+        assert!(app.remote_pending.is_some());
+        (app, server, envelope.id)
+    }
+
+    /// Polls until the call is over and returns its single result.
+    fn only_result(app: &mut App) -> String {
+        for _ in 0..400 {
+            app.poll_tasks();
+            if app.remote_pending.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.remote_pending.is_none());
+        app.poll_tasks();
+        let results: Vec<&str> = app
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .filter(|text| text.starts_with("Error: "))
+            .collect();
+        assert_eq!(results.len(), 1, "{results:?}");
+        results[0].to_string()
+    }
+
+    #[test]
+    fn a_bad_request_gives_a_visible_error_and_no_pending_call() {
+        let (mut app, mut server, _) = waiting();
+        app.runner_protocol = 0;
+        let old = r#"{"id":0,"kind":{"kind":"result","result":{"Err":"bad request: x"}}}"#;
+        writeln!(server, "{old}").unwrap();
+        let result = only_result(&mut app);
+        assert!(result.contains("does not support `list_tasks`"), "{result}");
+    }
+
+    #[test]
+    fn a_lost_runner_answers_the_waiting_call() {
+        let (mut app, server, _) = waiting();
+        drop(server);
+        assert!(only_result(&mut app).contains("closed the connection"));
+        assert!(!app.runner_lost);
+
+        let (mut app, mut server, _) = waiting();
+        writeln!(server, "nonsense").unwrap();
+        assert!(only_result(&mut app).contains("cannot read"));
+        assert!(app.runner_lost);
+    }
+
+    #[test]
+    fn a_silent_runner_times_out() {
+        let (mut app, _server, _) = waiting();
+        app.runner_timeout = Duration::from_millis(30);
+        assert!(only_result(&mut app).contains("did not answer list_tasks"));
+    }
+
+    #[test]
+    fn esc_stops_waiting_for_the_runner() {
+        let (mut app, _server, _) = waiting();
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(only_result(&mut app).contains("stopped waiting"));
+    }
+
     #[test]
     fn remote_delete_is_sent_to_the_supervisor() {
         use crate::runner::BoardCall;
@@ -3865,6 +4158,7 @@ mod runner_client_tests {
                     report: Some("done".into()),
                     review: None,
                     inbox: Vec::new(),
+                    last_error: None,
                 }],
                 current: 0,
                 state: State::Done,

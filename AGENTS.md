@@ -70,6 +70,8 @@ Do not reformat unrelated files; keep diffs minimal.
 | `src/guidance.rs` | additive project/user guidance loading, symlink/escape refusal, cap and untrusted framing (T22) |
 | `src/tasks.rs` | background task board: steps, scheduling, reviews, notices |
 | `src/tasks/workers.rs` | parallel cyber workers: shards, budgets, parking and resuming the lead |
+| `src/tasks/restart.rs` | restarting and stopping one step of a task |
+| `src/runlog.rs` | the task runner's redacted event log, `runner.log` |
 | `src/workspace.rs` | git worktree and branch per coding task |
 | `src/sidebar.rs` | task panel: list and detail views |
 | `src/sessions.rs` | session files: saving, listing, deleting |
