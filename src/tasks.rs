@@ -1134,6 +1134,12 @@ impl Board {
         self.log.event(event, &fields);
     }
 
+    fn log_merge_skipped(&self, index: usize, pr: u32) {
+        let pr = pr.to_string();
+        let extra = [("pr", pr.as_str()), ("reason", "auto_squash_merge is off")];
+        self.log_step("auto_merge_skipped", index, &extra);
+    }
+
     /// Records every task whose state, step, round or model changed.
     pub fn log_changes(&mut self) {
         if self.log.path().is_none() {
@@ -1956,6 +1962,9 @@ impl Board {
     fn start_auto_jobs(&mut self, main: &Conversation) {
         for (id, pr) in std::mem::take(&mut self.pending_merge) {
             if !self.settings.auto_squash_merge {
+                if let Some(index) = self.index(id) {
+                    self.log_merge_skipped(index, pr);
+                }
                 continue;
             }
             let Some(task) = self.task(id) else { continue };
@@ -2780,9 +2789,15 @@ impl Board {
         if state == State::Done
             && let Some(pr) = pr
         {
-            if self.settings.auto_squash_merge && approved && !self.auto_merged.contains(&id) {
+            let mergeable = approved && !self.auto_merged.contains(&id);
+            if mergeable && self.settings.auto_squash_merge {
                 self.pending_merge.push((id, pr));
-            } else if self.settings.auto_clean_worktree {
+                return;
+            }
+            if mergeable {
+                self.log_merge_skipped(index, pr);
+            }
+            if self.settings.auto_clean_worktree {
                 self.pending_check.push((id, pr));
             }
         }
@@ -6824,6 +6839,25 @@ pub mod tests {
         run_until(&mut changes_app, settled);
         assert_eq!(changes_app.board.tasks[0].state, State::NeedsYou);
         assert!(calls.lock().unwrap().is_empty(), "{:?}", calls.lock().unwrap());
+    }
+
+    #[test]
+    fn an_approved_pr_left_unmerged_by_the_setting_is_logged() {
+        let dir = std::env::temp_dir().join(format!("dani-merge-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut app, _) = app(pr_pipeline("VERDICT: APPROVE"));
+        app.board.log = crate::runlog::RunLog::runner(&dir);
+        let calls = gh_calls(&mut app, "MERGED");
+        create(&mut app, &[("one", PIPELINE, None)]);
+        run_until(&mut app, settled);
+        assert!(calls.lock().unwrap().is_empty());
+        let log = std::fs::read_to_string(dir.join(crate::runlog::LOG_FILE)).unwrap();
+        let skipped: Vec<_> =
+            log.lines().filter(|line| line.contains(" auto_merge_skipped ")).collect();
+        assert_eq!(skipped.len(), 1, "{log}");
+        assert!(skipped[0].contains("pr=7 reason=\"auto_squash_merge is off\""), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
