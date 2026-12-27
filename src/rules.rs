@@ -74,7 +74,7 @@ impl Severity {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Info => "INFO",
             Self::Low => "LOW",

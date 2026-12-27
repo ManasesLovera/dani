@@ -18,6 +18,7 @@ pub mod finding;
 pub mod governor;
 pub mod guidance;
 pub mod guard;
+pub mod guardrails;
 pub mod herdr;
 pub mod images;
 pub mod input;

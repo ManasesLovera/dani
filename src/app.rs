@@ -509,7 +509,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashCommand; 16] = [
+pub const SLASH_COMMANDS: [SlashCommand; 18] = [
     SlashCommand { name: "/model", arg: Some("[name]"), description: "Choose a model for the current provider" },
     SlashCommand { name: "/mode", arg: None, description: "Change the provider agent mode" },
     SlashCommand { name: "/effort", arg: Some("[level]"), description: "low, medium, high, xhigh" },
@@ -519,6 +519,8 @@ pub const SLASH_COMMANDS: [SlashCommand; 16] = [
     SlashCommand { name: "/settings", arg: None, description: "Task settings and the OpenRouter API key" },
     SlashCommand { name: "/usage", arg: None, description: "Show provider subscription usage" },
     SlashCommand { name: "/compact", arg: Some("[@model] [instructions]"), description: "Summarize the conversation to free up context" },
+    SlashCommand { name: "/review", arg: Some("[base]"), description: "Security review of this branch's changes" },
+    SlashCommand { name: "/guard", arg: Some("[on|off]"), description: "Show or switch the security guardrails" },
     SlashCommand { name: "/clear", arg: None, description: "Clear the messages in this session" },
     SlashCommand { name: "/stop", arg: None, description: "Engage the cyber kill switch (stops cyber tools and workers)" },
     SlashCommand { name: "/resume", arg: None, description: "Release the cyber kill switch" },
@@ -863,6 +865,7 @@ impl App {
             cwd: self.chat.cwd.clone(),
             path: self.chat.path.clone(),
             tasks: self.board.settings.clone(),
+            guardrails: self.chat.guard.switch,
         }
     }
 
@@ -1046,6 +1049,11 @@ impl App {
             && self.compact.is_none();
         if self.agent_prompt.is_none() && quiet {
             self.agent_prompt = self.board.needs_user();
+        }
+
+        if let Some(review) = self.chat.poll_review() {
+            self.system(review.clone());
+            self.pending_notices.push(review);
         }
 
         // What the user queued goes first.
@@ -2728,6 +2736,8 @@ impl App {
             "/usage" => self.open_usage(),
             "/sessions" => self.open_sessions(),
             "/compact" => self.command_compact(rest),
+            "/review" => self.command_security_review(argument),
+            "/guard" => self.command_guardrails(argument),
             "/clear" => self.clear_session(),
             "/commands" => self.commands = Some(CommandPalette { selected: 0 }),
             "/help" => self.show_help(),
@@ -2737,6 +2747,28 @@ impl App {
             "/stop-tasks" => self.stop_all_tasks(),
             other => self.system(format!("Unknown command {other}. Try /help.")),
         }
+    }
+
+    fn command_security_review(&mut self, base: Option<&str>) {
+        match self.chat.review_on_demand(base) {
+            Ok(()) => self.system("Security review started.".to_string()),
+            Err(err) => self.system(err),
+        }
+    }
+
+    /// `/guard [on|off]`: the session's switch, then what is in effect.
+    fn command_guardrails(&mut self, argument: Option<&str>) {
+        match argument {
+            Some("on") => self.chat.guard.switch = Some(true),
+            Some("off") => {
+                self.chat.guard.switch = Some(false);
+                self.chat.guard.cancel();
+            }
+            Some(_) => return self.system("Usage: /guard [on|off]".to_string()),
+            None => {}
+        }
+        let text = crate::guardrails::Policy::load(&self.cwd, self.chat.guard.switch).describe();
+        self.system(text);
     }
 
     fn command_model(&mut self, argument: Option<&str>) {
@@ -2873,7 +2905,7 @@ mod slash_tests {
 
     #[test]
     fn slash_alone_lists_everything() {
-        assert_eq!(names("/").len(), 16);
+        assert_eq!(names("/").len(), 18);
         assert_eq!(names("/comp"), vec!["/compact"]);
         assert_eq!(names("/set"), vec!["/settings"]);
         assert_eq!(names("/sess"), vec!["/sessions"]);
@@ -3727,6 +3759,7 @@ mod runner_client_tests {
                         retries: 0,
                         chat: None,
                         report: Some("all done".into()),
+                        review: None,
                         inbox: Vec::new(),
                     }],
                     current: 0,
@@ -3830,6 +3863,7 @@ mod runner_client_tests {
                     retries: 0,
                     chat: None,
                     report: Some("done".into()),
+                    review: None,
                     inbox: Vec::new(),
                 }],
                 current: 0,

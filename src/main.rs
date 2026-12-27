@@ -38,6 +38,14 @@ struct Cli {
     #[arg(long)]
     list_models: bool,
 
+    /// Turn the advisory security guardrails on for this session.
+    #[arg(long, conflicts_with = "no_guardrails")]
+    guardrails: bool,
+
+    /// Turn the security guardrails off, whatever the config says.
+    #[arg(long)]
+    no_guardrails: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 
@@ -51,6 +59,16 @@ enum Command {
     /// Watch the sessions and tasks of every project.
     #[command(visible_alias = "agents")]
     Sessions,
+    /// Review this branch's changes for security problems (advisory).
+    SecurityReview {
+        /// Project folder (default: the current folder).
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+        /// Revision to compare with (default: where the branch left the
+        /// default one).
+        #[arg(long)]
+        base: Option<String>,
+    },
     /// Manage cyber engagement scopes stored in the host state directory.
     Cyber {
         #[command(subcommand)]
@@ -202,6 +220,8 @@ fn main() -> io::Result<()> {
         });
     }
 
+    let switch = cli.guardrails.then_some(true).or(cli.no_guardrails.then_some(false));
+
     match cli.command {
         Some(Command::Sessions) => {
             install_panic_hook();
@@ -212,6 +232,33 @@ fn main() -> io::Result<()> {
             if let Err(err) = run_cyber_command(action) {
                 eprintln!("dani cyber: {err}");
                 std::process::exit(2);
+            }
+            return Ok(());
+        }
+        Some(Command::SecurityReview { project, base }) => {
+            let mut app = App::new();
+            let dir = project.unwrap_or_else(|| ".".into());
+            let review = std::fs::canonicalize(&dir)
+                .map_err(|err| format!("cannot use project folder {}: {err}", dir.display()))
+                .and_then(|dir| {
+                    app.cwd = dir;
+                    app.apply_cli(cli.provider.as_deref(), cli.model.as_deref())?;
+                    app.chat.guard.switch = switch;
+                    app.chat.review_on_demand(base.as_deref())
+                });
+            match review {
+                Ok(()) => {
+                    while app.chat.reviewing() {
+                        if let Some(text) = app.chat.poll_review() {
+                            println!("{text}");
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                Err(err) => {
+                    eprintln!("dani security-review: {err}");
+                    std::process::exit(2);
+                }
             }
             return Ok(());
         }
@@ -245,6 +292,7 @@ fn main() -> io::Result<()> {
     // Here rather than in `App::new`, which tests also run.
     config::ensure_credentials_file();
     app.voice_ready = auth::openrouter_key().is_some();
+    app.chat.guard.switch = switch;
     app.load_agents();
     app.notice_deterministic_mode();
     app.attach_sessions();
