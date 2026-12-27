@@ -36,6 +36,8 @@ cargo run -- cyber requeue <id> --reason <why> [--project <dir>]  # send a triag
 cargo run -- cyber secrets [paths] [--changes|--push|--history [range]] [--include-tests] [--json]  # offline secret scan
 ```
 
+**Coder sub-agents only:** run cargo commands with `CARGO_BUILD_JOBS=2` (for example `CARGO_BUILD_JOBS=2 cargo test`) to keep memory use low. Parallel builds have driven the user's 16 GiB machine into memory pressure, and systemd-oomd killed the terminal running dani.
+
 Cyber engagement scope is trusted host state at
 `$XDG_STATE_HOME/dani/cyber/engagements/<project-id>/engagement.toml` (default
 `~/.local/state/dani/cyber/...`), keyed by the canonical project path and
