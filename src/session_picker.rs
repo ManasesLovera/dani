@@ -12,6 +12,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 use crate::app::{App, Role, intro_messages};
 use crate::catalog::{self, ProviderId};
+use crate::runlog::RunLog;
 use crate::runner::{self, RunnerClient};
 use crate::sessions::{self, Session};
 use crate::sidebar::Sidebar;
@@ -87,7 +88,7 @@ impl App {
         chat.scroll = 0;
         let title = sessions::title_from(&self.chat.messages)
             .or_else(|| self.board.tasks.first().map(|task| task.title.clone()));
-        let board = self.runner.is_none().then(|| self.board.to_state());
+        let board = (self.runner.is_none() && !self.runner_lost).then(|| self.board.to_state());
         let provider = self.chat.provider.slug();
         let model = self.chat.model;
         let create = used.then(|| self.chat.cwd.clone());
@@ -308,46 +309,77 @@ impl App {
             return;
         };
         let dir = active.runtime();
-        match RunnerClient::connect(&dir) {
-            Ok(client) => {
+        self.log = RunLog::client(&dir);
+        let found = runner::inspect(&dir).and_then(|found| {
+            found
+                .map(|found| Ok((found, RunnerClient::connect(&dir)?)))
+                .transpose()
+        });
+        match found {
+            Ok(Some((found, client))) => {
                 self.set_runner(client);
-                self.warn_if_outdated_runner(&dir);
+                self.adopt_connection(&dir, found);
             }
-            Err(_) => {
+            Ok(None) => {
                 // No runner: anything still marked running was interrupted.
                 self.board.mark_interrupted();
                 self.save_session();
+            }
+            Err(err) => {
+                // Its tasks are not ours to run or save.
+                self.runner_lost = runner::is_alive(&dir);
+                self.log.event("handshake_failed", &[("error", &err.to_string())]);
+                self.system(format!("Could not connect to the task runner: {err}"));
             }
         }
     }
 
     /// Starts the runner of the current session and connects to it.
     pub fn start_runner(&mut self) -> std::io::Result<()> {
-        // The runner reads the session, so it has to be there.
-        self.save_session();
         let dir = match &self.session {
             Some(active) => active.runtime(),
             None => return Err(std::io::Error::other("there is no session")),
         };
-        runner::ensure_supervisor(&self.cwd, &dir)?;
-        let client = RunnerClient::connect(&dir)?;
+        // A live runner owns the board. So did a lost one that has since
+        // exited: what it saved is newer than the copy here.
+        self.runner_lost |= runner::is_alive(&dir);
+        // The runner reads the session, so it has to be there.
+        self.save_session();
+        self.log = RunLog::client(&dir);
+        let connected = runner::ensure_supervisor(&self.cwd, &dir)
+            .and_then(|found| Ok((found, RunnerClient::connect(&dir)?)));
+        let (found, client) = connected.inspect_err(|err| {
+            self.runner_lost |= runner::is_alive(&dir);
+            self.log.event("runner_start_failed", &[("error", &err.to_string())]);
+        })?;
         self.set_runner(client);
-        self.warn_if_outdated_runner(&dir);
+        self.adopt_connection(&dir, found);
         Ok(())
     }
 
-    /// A runner outlives updates, and restarting it would stop its tasks, so
-    /// only say so and leave the moment to the user.
-    fn warn_if_outdated_runner(&mut self, dir: &Path) {
-        if runner::runs_replaced_binary(dir) {
+    /// Keeps what the handshake said. A runner outlives updates, and a busy one
+    /// is not restarted, since that would stop its tasks.
+    fn adopt_connection(&mut self, dir: &Path, found: runner::Connection) {
+        self.runner_protocol = found.protocol;
+        self.runner_outdated = found.outdated;
+        self.pending_notices.extend(found.notices);
+        self.log.event(
+            "handshake",
+            &[
+                ("protocol", &found.protocol.to_string()),
+                ("outdated", &found.outdated.to_string()),
+                ("restarted", &found.restarted.to_string()),
+            ],
+        );
+        if found.outdated || runner::runs_replaced_binary(dir) {
             self.system(OUTDATED_RUNNER.to_string());
         }
     }
 }
 
 const OUTDATED_RUNNER: &str = "dani was updated, but the task runner of this session still runs \
-    the old build, so its tasks miss the newest fixes. When its tasks have finished, close \
-    dani on this session, wait 30 seconds and open it again.";
+    another build, so its tasks miss the newest fixes. It is replaced once its tasks have \
+    finished.";
 
 pub fn draw(frame: &mut Frame, app: &App, picker: &SessionsPicker, theme: Theme) {
     let screen = frame.area();
@@ -518,8 +550,16 @@ mod tests {
         let (mut app, dir) = app("outdated");
         let runtime = app.session.as_ref().unwrap().runtime();
         std::fs::create_dir_all(&runtime).unwrap();
-        let _listener =
-            std::os::unix::net::UnixListener::bind(runner::socket_path(&runtime)).unwrap();
+        // A busy runner of another build, which must be kept.
+        runner::tests::scripted_runner(&runtime, |_| runner::Reply {
+            id: 1,
+            kind: runner::ReplyKind::Hello {
+                protocol: runner::PROTOCOL_VERSION,
+                build: "other".into(),
+                active: 1,
+                busy: true,
+            },
+        });
         let (mut child, exe) = runner::tests::fake_runner(&runtime);
         std::fs::remove_file(exe).unwrap();
         let warnings =
@@ -533,6 +573,51 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runner_that_does_not_answer_keeps_its_tasks() {
+        let (mut app, dir) = app("silent");
+        // Were a task started here by mistake, it must reach no provider.
+        app.chat.backend = std::sync::Arc::new(|_request, _tx, _cancel| {});
+        app.runner_enabled = true;
+        app.board.ready = |_| true;
+        app.load_agents();
+        let tasks = vec![crate::tools::TaskSpec {
+            title: "queued".into(),
+            prompt: "do it".into(),
+            steps: vec!["general".into()],
+            after: None,
+        }];
+        app.board.handle(&crate::tools::ToolCall::CreateTasks { tasks }, &app.chat);
+        say(&mut app, "a prompt");
+        let state = app.board.to_state();
+        let (base, id) = (dir.join("sessions"), id(&app));
+        app.save_session();
+        sessions::update(&base, &id, None, |session| session.board = state).unwrap();
+        let saved = || {
+            let board = sessions::load(&base, &id).unwrap().board;
+            serde_json::to_string(&board).unwrap()
+        };
+        let before = saved();
+
+        let runtime = app.session.as_ref().unwrap().runtime();
+        std::fs::create_dir_all(&runtime).unwrap();
+        // It listens and never answers.
+        let _listener =
+            std::os::unix::net::UnixListener::bind(runner::socket_path(&runtime)).unwrap();
+        app.connect_session();
+        app.poll_tasks();
+        // The copy here differs from the runner's by now, and must not be saved.
+        app.board.tasks[0].title = "stale".into();
+        app.save_session();
+        assert!(app.start_runner().is_err());
+        app.poll_tasks();
+        app.save_session();
+        assert_eq!(app.board.tasks[0].state, crate::tasks::State::Queued);
+        assert_eq!(saved(), before);
+        let _ = std::fs::remove_file(runner::socket_path(&runtime));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

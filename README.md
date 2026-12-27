@@ -333,9 +333,28 @@ terminal has 110 columns or more; a narrower one shows counts at the bottom.
 | `Esc` | back to the list, then back to the chat |
 | `Tab` | switch between the agents of an open task |
 | `Ctrl+X` | stop the task |
+| `R` | restart the selected step; in the list, the step the task failed or stopped at |
+| `S` | stop the running step and keep its work; in the list, stop the task |
 
 With a task open, what you type goes to its agent. The mouse works too: click a
 task, `‹ All tasks` or `×`.
+
+`R` and `S` work only while the panel has the keys and, in an open task, while
+the message is empty. Nothing happens until you press `Enter`; `Esc` cancels,
+and typing on instead cancels and keeps both letters. A restart keeps the
+earlier steps, their reports, the branch and the worktree, which is rebuilt
+from the branch if it is gone. `Left` and `Right` choose the model for it,
+including Claude, which a task never falls back to on its own.
+
+#### Runner log
+
+The task runner of each session records requests and their results, state
+changes, retries, model fallbacks and provider errors in
+`~/.local/state/dani/sessions/<id>/runner.log` (under `XDG_STATE_HOME` when it
+is set). At 1 MiB it moves to `runner.log.1`, replacing the one before. It never
+holds prompts, messages, reports, tool arguments or answers, and credentials
+are redacted. An idle runner from another build of dani is replaced when dani
+connects to it; a busy one is kept until its tasks finish.
 
 ### Your own agents
 
@@ -692,6 +711,8 @@ A PoC file lists requests with expectations, for example `{"requests":[{"url":"h
 | `src/netguard.rs` | Network gate: URL and DNS-pinned checks, redirect re-validation, IP policy and egress proxy |
 | `src/skills.rs` | Cyber skill library: embedded `assets/cyber/skills/**` playbooks, `load_skill`, prompt hints and overrides |
 | `src/tasks.rs` | Task board: steps, scheduling, reviews and notices |
+| `src/tasks/restart.rs` | Restarting and stopping one step of a task |
+| `src/runlog.rs` | The task runner's redacted event log, `runner.log` |
 | `src/workspace.rs` | Git branch and worktree of each coding task |
 | `src/sidebar.rs` | Task panel: list and detail views |
 | `src/sessions.rs` | Session files: saving, listing, deleting |

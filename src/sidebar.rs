@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::App;
-use crate::catalog::ProviderId;
+use crate::catalog::{ModelInfo, ProviderId};
 use crate::claude_view::{fit, wrap};
 use crate::tasks::{State, Task};
 use crate::theme::Theme;
@@ -22,8 +22,25 @@ const WIDE: u16 = 110;
 /// Rows of a task in the list, with the blank one after it.
 const ROWS: usize = 3;
 
+/// A restart or stop that waits for Enter, so a typed letter cannot do it.
+pub struct Confirm {
+    restart: bool,
+    task: usize,
+    /// None restarts from the step the task is at.
+    step: Option<usize>,
+    /// The key that asked, typed out if the user goes on writing.
+    typed: char,
+    /// The key was refused, so nothing waits for Enter; only the letter is
+    /// kept in case the user is typing a word.
+    refused: bool,
+    /// Models a restart can use, and why the step failed on each before.
+    models: Vec<(&'static ModelInfo, Option<String>)>,
+    chosen: usize,
+}
+
 #[derive(Default)]
 pub struct Sidebar {
+    pub confirm: Option<Confirm>,
     /// The user's choice; None shows it when there are tasks and room.
     shown: Option<bool>,
     /// Keys go to the panel.
@@ -58,6 +75,7 @@ impl App {
     }
 
     fn close_sidebar(&mut self) {
+        self.sidebar.confirm = None;
         self.sidebar.shown = Some(false);
         self.sidebar.focused = false;
         self.sidebar.list_scrolled = false;
@@ -73,6 +91,7 @@ impl App {
     }
 
     fn open_task(&mut self, id: usize) {
+        self.sidebar.confirm = None;
         self.sidebar.open = Some(id);
         self.sidebar.step = None;
         self.sidebar.scroll = 0;
@@ -93,6 +112,10 @@ impl App {
             self.sidebar.open = None;
         }
         self.sidebar.focused &= !self.board.tasks.is_empty();
+        let gone = |confirm: &Confirm| self.board.task(confirm.task).is_none();
+        if self.sidebar.confirm.as_ref().is_some_and(gone) {
+            self.sidebar.confirm = None;
+        }
         if !self.board.tasks.is_empty() {
             self.sidebar.selected = self.sidebar.selected.min(self.board.tasks.len() - 1);
         }
@@ -158,6 +181,123 @@ impl App {
         Some((task.id, task.steps[step].label()))
     }
 
+    /// Asks to confirm a restart or stop of `id`, or says why it cannot be done.
+    /// `shown` is the step on display in an open task.
+    fn ask_confirm(&mut self, typed: char, id: usize, shown: Option<usize>) {
+        let Some(task) = self.board.task(id) else { return };
+        let restart = typed.eq_ignore_ascii_case(&'r');
+        let mut models = Vec::new();
+        let mut refusal = None;
+        let step = if restart {
+            match self.board.restart_target(id, shown) {
+                Ok(at) => {
+                    models = self
+                        .board
+                        .restart_models(id, at, Some(&self.chat))
+                        .into_iter()
+                        .map(|choice| (choice.model, choice.failed))
+                        .collect();
+                    shown
+                }
+                Err(err) => {
+                    refusal = Some(format!("Could not restart: {err}"));
+                    None
+                }
+            }
+        } else if matches!(task.state, State::Running | State::Queued | State::NeedsYou) {
+            Some(task.current)
+        } else {
+            refusal = Some(format!("Could not stop: task {id} has already ended"));
+            None
+        };
+        let chosen = models.iter().position(|(_, failed)| failed.is_none()).unwrap_or(0);
+        let refused = refusal.is_some();
+        if let Some(refusal) = refusal {
+            self.set_error(refusal);
+        }
+        self.sidebar.confirm =
+            Some(Confirm { restart, task: id, step, typed, refused, models, chosen });
+    }
+
+    /// Keys while a restart or stop waits to be confirmed. Returns true if the
+    /// key is used up.
+    pub(crate) fn handle_confirm_key(&mut self, key: &KeyEvent) -> bool {
+        let Some(mut confirm) = self.sidebar.confirm.take() else {
+            return false;
+        };
+        if !self.sidebar.focused {
+            return false;
+        }
+        if confirm.refused && !matches!(key.code, KeyCode::Char(_)) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() => self.carry_out(confirm),
+            KeyCode::Esc => {}
+            KeyCode::Left | KeyCode::Right if confirm.restart => {
+                let count = confirm.models.len().max(1);
+                let step = if key.code == KeyCode::Left { count - 1 } else { 1 };
+                confirm.chosen = (confirm.chosen + step) % count;
+                self.sidebar.confirm = Some(confirm);
+            }
+            // The user was typing after all: both letters go where they would
+            // have gone without the panel's keys.
+            KeyCode::Char(ch) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                if self.open_question().is_none() && self.approval().is_none() {
+                    if self.displayed().is_none() {
+                        self.sidebar.focused = false;
+                    }
+                    self.input.insert_char(confirm.typed);
+                    self.input.insert_char(ch);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn carry_out(&mut self, confirm: Confirm) {
+        let Confirm { restart, task, step, models, chosen, .. } = confirm;
+        if !restart {
+            if let Some(step) = step {
+                self.request_stop_step(task, step);
+            }
+            return;
+        }
+        // Name a model only to change it.
+        let current = self.board.task(task).and_then(|found| {
+            found.steps.get(step.unwrap_or(found.current))?.model()
+        });
+        let model = models
+            .get(chosen)
+            .map(|(model, _)| *model)
+            .filter(|model| {
+                current.is_none_or(|now| (now.provider, now.id) != (model.provider, model.id))
+            })
+            .map(|model| format!("{}/{}", model.provider.slug(), model.id));
+        self.request_restart(task, step, model);
+    }
+
+    /// The question the confirmation asks.
+    fn confirm_text(&self) -> Option<String> {
+        let confirm = self.sidebar.confirm.as_ref().filter(|confirm| !confirm.refused)?;
+        let task = self.board.task(confirm.task)?;
+        let at = confirm.step.unwrap_or(task.current);
+        let step = task.steps.get(at)?;
+        let what = format!("{} (step {}) of task {}", step.label(), at + 1, task.id);
+        if !confirm.restart {
+            return Some(format!("Stop {what}? enter to confirm · esc to cancel"));
+        }
+        let Some((model, failed)) = confirm.models.get(confirm.chosen) else {
+            return Some(format!("Restart {what}? enter to confirm · esc to cancel"));
+        };
+        let failed = failed.as_ref().map(|why| format!(" (failed: {why})")).unwrap_or_default();
+        Some(format!(
+            "Restart {what} on {}{failed}? ‹ › model · enter to confirm · esc to cancel",
+            model.name
+        ))
+    }
+
     /// Returns true if the key was for the panel.
     pub fn handle_sidebar_key(&mut self, key: &KeyEvent) -> bool {
         if !self.sidebar.focused || self.board.tasks.is_empty() || self.input.starts_with('/') {
@@ -180,8 +320,18 @@ impl App {
             code => code,
         };
 
+        // Restart and stop take a letter only while nothing is typed.
+        let letter = match key.code {
+            KeyCode::Char(ch @ ('r' | 'R' | 's' | 'S')) if plain && self.input.is_empty() => Some(ch),
+            _ => None,
+        };
+
         let Some((task, step)) = self.displayed() else {
             let selected = self.board.tasks[self.sidebar.selected].id;
+            if let Some(ch) = letter {
+                self.ask_confirm(ch, selected, None);
+                return true;
+            }
             match code {
                 KeyCode::Up => self.sidebar.selected = self.sidebar.selected.saturating_sub(1),
                 KeyCode::Down => self.sidebar.selected = (self.sidebar.selected + 1).min(last),
@@ -211,6 +361,10 @@ impl App {
         };
 
         let (id, steps, worker) = (task.id, task.steps.len(), task.steps[step].worker.clone());
+        if let Some(ch) = letter {
+            self.ask_confirm(ch, id, Some(step));
+            return true;
+        }
         let mut scroll = |delta: i32| {
             self.sidebar.scroll = (i32::from(self.sidebar.scroll) + delta).clamp(0, u16::MAX.into()) as u16;
         };
@@ -274,6 +428,7 @@ impl App {
 
     /// Returns true if the click landed on something in the panel.
     pub fn click_sidebar(&mut self, at: (u16, u16)) -> bool {
+        self.sidebar.confirm = None;
         let over = |area: Rect| area.contains(at.into());
         if !over(self.sidebar.area) {
             self.sidebar.focused = false;
@@ -473,7 +628,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: Rect, theme: Theme) {
     let pad = if area.width < 50 { 2 } else { 4 };
     let inner = Rect::new(area.x + pad, area.y + 1, area.width - pad - 2, area.height - 2);
     let foot = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
-    let body = Rect::new(inner.x, inner.y, inner.width, inner.height - 2);
+    let question: Vec<Line> = app.confirm_text().map_or_else(Vec::new, |text| {
+        let width = inner.width as usize;
+        wrap(&text, width, width, 6)
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row, fg(theme.warn).add_modifier(Modifier::BOLD))))
+            .collect()
+    });
+    let asked = (question.len() as u16).min(inner.height.saturating_sub(5));
+    let body = Rect::new(inner.x, inner.y, inner.width, inner.height - 2 - asked);
+    if asked > 0 {
+        let area = Rect::new(inner.x, body.bottom() + 1, inner.width, asked);
+        frame.render_widget(Paragraph::new(question), area);
+    }
     let foot_line = if app.displayed().is_some() {
         draw_task(frame, app, body, theme)
     } else {
@@ -558,7 +725,12 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
     }
 
     if app.sidebar.focused {
-        footer("Open", &["enter to open", "wheel", "ctrl+x to stop", "esc to leave"], area.width, theme)
+        footer(
+            "Open",
+            &["enter to open", "R restart", "S stop", "wheel", "ctrl+x to stop", "esc to leave"],
+            area.width,
+            theme,
+        )
     } else {
         footer("", &["ctrl+t/click to focus", "wheel to scroll"], area.width, theme)
     }
@@ -618,6 +790,14 @@ fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
         let text = format!("{} · {}", model.name, model.provider.label());
         head.push(Line::from(Span::styled(fit(&text, width), muted)));
     }
+    // The note already says why the step at work failed.
+    let noted = crate::llm::safe_error(&crate::secrets::redact(&task.note), 600);
+    if let Some(error) = task.steps[shown].last_error.as_ref().filter(|error| error.text != noted) {
+        let text = format!("Last error {}: {}", error.at, error.text);
+        for row in wrap(&text, width, width, 3) {
+            head.push(Line::from(Span::styled(row, fg(theme.warn))));
+        }
+    }
     if let Some(budget) = task.steps[shown].chat.as_ref().and_then(|chat| chat.budget_status()) {
         for row in wrap(&budget, width, width, 2) {
             head.push(Line::from(Span::styled(row, fg(theme.warn))));
@@ -627,6 +807,7 @@ fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
 
     let (id, prompt) = (task.id, task.prompt.clone());
     let active = matches!(task.state, State::Running | State::Queued | State::NeedsYou);
+    let needs_you = task.state == State::NeedsYou;
     let height = (head.len() as u16).min(area.height.saturating_sub(3));
     frame.render_widget(Paragraph::new(head), Rect { height, ..area });
     app.sidebar.back = Rect::new(area.x, area.y, 11.min(area.width), 1);
@@ -661,10 +842,14 @@ fn draw_task(frame: &mut Frame, app: &mut App, area: Rect, theme: Theme) -> Line
         footer("", &["ctrl+t/click to type", "wheel to scroll"], area.width, theme)
     } else if !app.input.is_empty() {
         footer("Send", &["enter to send", "esc to clear"], area.width, theme)
+    } else if needs_you {
+        let hints = ["esc to go back", "ctrl+x to stop", "R restart", "S stop", "↑↓/JK/wheel to scroll"];
+        footer("", &hints, area.width, theme)
     } else if active {
-        footer("", &["esc to go back", "ctrl+x to stop", "↑↓/JK/wheel to scroll"], area.width, theme)
+        let hints = ["esc to go back", "ctrl+x to stop", "S stop", "↑↓/JK/wheel to scroll"];
+        footer("", &hints, area.width, theme)
     } else {
-        footer("", &["esc to go back", "↑↓/JK/wheel to scroll"], area.width, theme)
+        footer("", &["esc to go back", "R restart", "↑↓/JK/wheel to scroll"], area.width, theme)
     }
 }
 
@@ -1351,5 +1536,115 @@ mod tests {
                 screen(&mut app, width, height);
             }
         }
+    }
+
+    fn text(app: &mut App, typed: &str) {
+        for ch in typed.chars() {
+            press(app, KeyCode::Char(ch));
+        }
+    }
+
+    fn state(app: &App, id: usize) -> State {
+        app.board.task(id).unwrap().state
+    }
+
+    #[test]
+    fn restart_and_stop_in_the_list_wait_for_enter() {
+        for provider in ProviderId::ALL {
+            let mut app = busy_board(provider);
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Down);
+
+            press(&mut app, KeyCode::Char('s'));
+            assert_eq!(state(&app, 2), State::Running, "the letter alone does nothing");
+            has(&screen(&mut app, 140, 34), &["Stop reviewer", "of task 2?"]);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.sidebar.confirm.is_none() && app.sidebar.focused);
+            assert_eq!(state(&app, 2), State::Running);
+
+            press(&mut app, KeyCode::Char('S'));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(state(&app, 2), State::Stopped);
+
+            press(&mut app, KeyCode::Char('r'));
+            assert_eq!(state(&app, 2), State::Stopped);
+            has(&screen(&mut app, 140, 34), &["Restart reviewer", "enter"]);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(state(&app, 2), State::Queued, "{:?}", app.active_notice());
+            assert!(app.input.is_empty());
+        }
+    }
+
+    #[test]
+    fn words_starting_with_r_or_s_are_typed_whole() {
+        for (open, stopped, word) in
+            [(false, false, "run"), (false, true, "run"), (false, false, "Stop"), (true, true, "run"), (true, false, "Stop")]
+        {
+            let mut app = busy_board(ProviderId::Claude);
+            if stopped {
+                app.board.stop(2).unwrap();
+            }
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Down);
+            if open {
+                press(&mut app, KeyCode::Enter);
+            }
+            text(&mut app, word);
+            assert_eq!(app.input, word, "open: {open}, stopped: {stopped}");
+            assert_eq!(app.sidebar.focused, open);
+            assert!(app.sidebar.confirm.is_none());
+            assert_eq!(state(&app, 2), if stopped { State::Stopped } else { State::Running });
+        }
+    }
+
+    #[test]
+    fn an_open_task_takes_r_and_s_only_with_an_empty_message() {
+        let mut app = busy_board(ProviderId::Claude);
+        ctrl(&mut app, 't');
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        text(&mut app, "x");
+        text(&mut app, "rs");
+        assert_eq!(app.input, "xrs");
+        assert!(app.sidebar.confirm.is_none());
+        app.input.clear();
+
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(state(&app, 2), State::Stopped);
+        // The step on display is the one restarted.
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('R'));
+        has(&screen(&mut app, 140, 34), &["Restart coder (step 1)"]);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.board.task(2).unwrap().current, 0);
+        assert_eq!(state(&app, 2), State::Queued);
+    }
+
+    #[test]
+    fn r_and_s_without_panel_focus_are_typing() {
+        let mut app = busy_board(ProviderId::Claude);
+        ctrl(&mut app, 't');
+        app.sidebar.focused = false;
+        text(&mut app, "rS");
+        assert_eq!(app.input, "rS");
+        assert!(app.sidebar.confirm.is_none());
+        assert_eq!(state(&app, 2), State::Running);
+    }
+
+    #[test]
+    fn no_approval_pops_up_over_a_confirmation() {
+        let mut app = busy_board(ProviderId::Claude);
+        ctrl(&mut app, 't');
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('s'));
+        app.board.chat_mut(2).unwrap().pending_tool = Some(crate::tools::ToolCall::ListTasks);
+        app.tick += 100;
+        app.poll_tasks();
+        assert_eq!(app.agent_prompt, None);
+        press(&mut app, KeyCode::Esc);
+        app.tick += 100;
+        app.poll_tasks();
+        assert_eq!(app.agent_prompt, Some(2));
     }
 }

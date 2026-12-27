@@ -35,6 +35,7 @@ pub mod question_view;
 pub mod ratelimit;
 pub mod report;
 pub mod rules;
+pub mod runlog;
 pub mod runner;
 pub mod sandbox;
 pub mod scope;

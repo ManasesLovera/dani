@@ -408,6 +408,7 @@ pub mod tests {
                 report: None,
                 review: None,
                 inbox: Vec::new(),
+                last_error: None,
             }],
             current: 0,
             state,

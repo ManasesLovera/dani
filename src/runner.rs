@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use crate::catalog::{self, ProviderId};
 use crate::config;
 use crate::conversation::Conversation;
 use crate::question;
+use crate::runlog::{LOG_FILE, RunLog};
 use crate::sessions;
 use crate::tasks::{Board, BoardState};
 use crate::tools::{TaskSpec, ToolCall};
@@ -30,6 +31,33 @@ pub const SOCKET_FILE: &str = "runner.sock";
 pub const LOCK_FILE: &str = "runner.lock";
 pub const PID_FILE: &str = "runner.pid";
 const DEFAULT_IDLE_SECS: u64 = 30;
+/// Bumped when requests or replies change. A runner that does not know
+/// `Hello` speaks protocol 0.
+pub const PROTOCOL_VERSION: u32 = 1;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How `disconnect_reason` starts when the runner is alive but its reply could
+/// not be read.
+pub const UNREADABLE_REPLY: &str = "the task runner sent a reply this dani cannot read";
+
+/// Tells one build of dani from another: the version, and the modification
+/// time and size of the running executable.
+pub fn build_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        // `/proc/self/exe` still names this binary after it was replaced.
+        let meta = fs::metadata("/proc/self/exe")
+            .or_else(|_| std::env::current_exe().and_then(fs::metadata));
+        let stamp = meta.ok().map_or_else(String::new, |meta| {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_nanos());
+            format!("-{modified}-{}", meta.len())
+        });
+        format!("{}{stamp}", env!("CARGO_PKG_VERSION"))
+    })
+}
 
 /// Where the runner of a session keeps its socket, lock and log:
 /// `$XDG_STATE_HOME/dani/sessions/<id>`, or under `~/.local/state`.
@@ -82,11 +110,21 @@ pub fn clean_stale_socket(state_dir: &Path) -> bool {
 }
 
 /// Writes the board into its session. A session that was deleted stays so.
-fn save_board(base: &Path, id: &str, board: &Board) {
+fn save_board(base: &Path, id: &str, board: &Board) -> Result<(), String> {
     let state = board.to_state();
-    if let Err(err) = sessions::update(base, id, None, |session| session.board = state) {
-        eprintln!("dani task runner: could not save the session: {err}");
+    sessions::update(base, id, None, |session| session.board = state).map_err(|err| err.to_string())
+}
+
+/// `save_board`, logging each distinct failure once.
+fn persist(base: &Path, id: &str, board: &Board, last_error: &mut Option<String>) {
+    let error = save_board(base, id, board).err();
+    if error != *last_error
+        && let Some(error) = &error
+    {
+        eprintln!("dani task runner: could not save the session: {error}");
+        board.log.event("save_failed", &[("error", error)]);
     }
+    *last_error = error;
 }
 
 /// A call the main chat makes about the task board, in serializable form.
@@ -194,6 +232,11 @@ pub enum Request {
     /// `None` declines; `Some(text)` is the tool result carrying the answers.
     Answer { task: usize, result: Option<String> },
     SetModel { task: usize, agent: Option<String>, model: Option<String> },
+    Hello { protocol: u32, build: String },
+    /// `model` is `provider/id`; none keeps the step's model.
+    Restart { task: usize, step: Option<usize>, model: Option<String> },
+    /// Stops the task only while it is still at `step`.
+    StopStep { task: usize, step: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +256,7 @@ pub struct Reply {
 pub enum ReplyKind {
     Snapshot { state: BoardState, notices: Vec<String>, active: usize },
     Result { result: Result<String, String> },
+    Hello { protocol: u32, build: String, active: usize, busy: bool },
 }
 
 /// The TUI's non-blocking connection to the runner: sends go to a worker
@@ -221,6 +265,7 @@ pub struct RunnerClient {
     requests: Sender<(u64, Request)>,
     replies: Receiver<Reply>,
     disconnected: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<String>>>,
     next_id: u64,
 }
 
@@ -235,10 +280,17 @@ impl RunnerClient {
         let (reply_tx, replies) = mpsc::channel::<Reply>();
         let disconnected = Arc::new(AtomicBool::new(false));
         let flag = disconnected.clone();
+        let reason = Arc::new(Mutex::new(None));
+        let why = reason.clone();
         thread::spawn(move || {
-            let Ok(mut reader_stream) = stream.try_clone() else {
+            let lost = |text: String| {
+                if let Ok(mut why) = why.lock() {
+                    *why = Some(text);
+                }
                 flag.store(true, Ordering::Relaxed);
-                return;
+            };
+            let Ok(mut reader_stream) = stream.try_clone() else {
+                return lost("the connection could not be set up".to_string());
             };
             let mut writer = BufWriter::new(stream);
             let mut reader = BufReader::new(&mut reader_stream);
@@ -246,24 +298,42 @@ impl RunnerClient {
                 let Ok(line) = serde_json::to_string(&RequestEnvelope { id, request }) else {
                     continue;
                 };
-                if writeln!(writer, "{line}").is_err() || writer.flush().is_err() {
-                    break;
+                if let Err(err) = writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+                    return lost(format!("could not write to the task runner: {err}"));
                 }
                 let mut answer = String::new();
                 match reader.read_line(&mut answer) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => return lost("the task runner closed the connection".to_string()),
+                    Err(err) => return lost(format!("could not read from the task runner: {err}")),
                     Ok(_) => {}
                 }
-                let Ok(reply) = serde_json::from_str::<Reply>(&answer) else {
-                    break;
+                let mut reply = match serde_json::from_str::<Reply>(&answer) {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        return lost(format!(
+                            "{UNREADABLE_REPLY} ({:?} at column {})",
+                            err.classify(),
+                            err.column()
+                        ));
+                    }
                 };
+                // Requests are answered in turn, so an error with no id is
+                // about the one just sent; older runners send those.
+                if reply.id == 0 && matches!(reply.kind, ReplyKind::Result { result: Err(_) }) {
+                    reply.id = id;
+                }
                 if reply_tx.send(reply).is_err() {
                     break;
                 }
             }
             flag.store(true, Ordering::Relaxed);
         });
-        Self { requests, replies, disconnected, next_id: 1 }
+        Self { requests, replies, disconnected, reason, next_id: 1 }
+    }
+
+    /// Why the connection was lost, when it is known.
+    pub fn disconnect_reason(&self) -> Option<String> {
+        self.reason.lock().ok().and_then(|reason| reason.clone())
     }
 
     pub fn send(&mut self, request: Request) -> u64 {
@@ -289,18 +359,157 @@ impl RunnerClient {
     }
 }
 
-/// Makes sure a runner for the session folder `dir` is listening, starting a
-/// detached one that works in `cwd` when needed.
-pub fn ensure_supervisor(cwd: &Path, dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    if UnixStream::connect(socket_path(dir)).is_ok() {
-        return Ok(());
+/// What `ensure_supervisor` found or started.
+#[derive(Debug, Default)]
+pub struct Connection {
+    /// The runner is another build, kept because it is busy.
+    pub outdated: bool,
+    pub protocol: u32,
+    /// Notices taken from an old runner while asking about its tasks.
+    pub notices: Vec<String>,
+    /// An idle runner of another build was replaced.
+    pub restarted: bool,
+}
+
+struct Probe {
+    protocol: u32,
+    build: String,
+    busy: bool,
+    notices: Vec<String>,
+    stream: UnixStream,
+}
+
+impl Probe {
+    fn outdated(&self) -> bool {
+        self.protocol != PROTOCOL_VERSION || self.build != build_id()
     }
-    let exe = std::env::current_exe()?;
-    let log = OpenOptions::new()
+}
+
+/// Sends one request and reads its reply; none when the runner hung up.
+fn ask(stream: &mut UnixStream, id: u64, request: Request) -> io::Result<Option<ReplyKind>> {
+    let line = serde_json::to_string(&RequestEnvelope { id, request })?;
+    writeln!(stream, "{line}")?;
+    let mut answer = String::new();
+    // One reply per request, so the buffer never holds part of the next.
+    if BufReader::new(stream).read_line(&mut answer)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_str::<Reply>(&answer)?.kind))
+}
+
+/// Asks a listening runner what it is; none when there is none.
+fn probe(dir: &Path) -> io::Result<Option<Probe>> {
+    let Ok(mut stream) = UnixStream::connect(socket_path(dir)) else {
+        return Ok(None);
+    };
+    stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
+    stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
+    let silent = |err: io::Error| {
+        let pid = fs::read_to_string(dir.join(PID_FILE)).unwrap_or_default();
+        io::Error::new(
+            err.kind(),
+            format!(
+                "the task runner (pid {}) is not responding: {err}; see {}",
+                pid.trim(),
+                dir.join(LOG_FILE).display()
+            ),
+        )
+    };
+    let hello = Request::Hello { protocol: PROTOCOL_VERSION, build: build_id().to_string() };
+    let (protocol, build, busy, notices) = match ask(&mut stream, 1, hello).map_err(silent)? {
+        None => return Ok(None),
+        Some(ReplyKind::Hello { protocol, build, busy, .. }) => (protocol, build, busy, Vec::new()),
+        // It does not know `Hello`.
+        Some(_) => {
+            match ask(&mut stream, 2, Request::Snapshot { context: None }).map_err(silent)? {
+                Some(ReplyKind::Snapshot { active, notices, .. }) => {
+                    (0, String::new(), active > 0, notices)
+                }
+                _ => (0, String::new(), true, Vec::new()),
+            }
+        }
+    };
+    Ok(Some(Probe { protocol, build, busy, notices, stream }))
+}
+
+/// Whether a runner still owns the session folder `dir`, even one too busy to
+/// answer: something listens, or the lock is held.
+pub fn is_alive(dir: &Path) -> bool {
+    if UnixStream::connect(socket_path(dir)).is_ok() {
+        return true;
+    }
+    // Closing the file gives the lock up again.
+    OpenOptions::new().write(true).open(dir.join(LOCK_FILE)).is_ok_and(|lock| {
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    })
+}
+
+/// Says what the runner listening for `dir` is, without starting or replacing
+/// one; none when there is none.
+pub fn inspect(dir: &Path) -> io::Result<Option<Connection>> {
+    Ok(probe(dir)?.map(|found| Connection {
+        outdated: found.outdated(),
+        protocol: found.protocol,
+        notices: found.notices,
+        restarted: false,
+    }))
+}
+
+/// Waits for a runner that is shutting down to let go of its lock; a new one
+/// started before that would exit at once.
+fn wait_unlocked(dir: &Path) -> io::Result<()> {
+    let lock = OpenOptions::new()
         .create(true)
-        .append(true)
-        .open(dir.join("runner.log"))?;
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK_FILE))?;
+    let started = Instant::now();
+    // Closing the file gives the lock up again.
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if started.elapsed() >= Duration::from_secs(5) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the old task runner did not stop"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Makes sure a runner for the session folder `dir` is listening, starting a
+/// detached one that works in `cwd` when needed. An idle runner of another
+/// build is replaced.
+pub fn ensure_supervisor(cwd: &Path, dir: &Path) -> io::Result<Connection> {
+    fs::create_dir_all(dir)?;
+    let mut connection = Connection::default();
+    if let Some(mut found) = probe(dir)? {
+        connection.notices = std::mem::take(&mut found.notices);
+        if !found.outdated() || found.busy {
+            connection.outdated = found.outdated();
+            connection.protocol = found.protocol;
+            return Ok(connection);
+        }
+        ask(&mut found.stream, 3, Request::Shutdown)?;
+        wait_unlocked(dir)?;
+        connection.restarted = true;
+    }
+    spawn_supervisor(cwd, dir)?;
+    connection.protocol = PROTOCOL_VERSION;
+    Ok(connection)
+}
+
+fn spawn_supervisor(cwd: &Path, dir: &Path) -> io::Result<()> {
+    let mut exe = std::env::current_exe()?;
+    // After a rebuild the path reads `… (deleted)`, but this still runs.
+    if !exe.exists() && cfg!(target_os = "linux") {
+        exe = PathBuf::from("/proc/self/exe");
+    }
+    let path = dir.join(LOG_FILE);
+    let failed = |kind, why: String| {
+        io::Error::new(kind, format!("{why}; see {}", path.display()))
+    };
+    let log = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?
+    };
     let log_err = log.try_clone()?;
     let mut command = Command::new(exe);
     command
@@ -320,7 +529,9 @@ pub fn ensure_supervisor(cwd: &Path, dir: &Path) -> io::Result<()> {
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
+    let mut child = command
+        .spawn()
+        .map_err(|err| failed(err.kind(), format!("could not start the task runner: {err}")))?;
     // Reap on exit without blocking the TUI or leaving a zombie behind.
     thread::spawn(move || {
         let _ = child.wait();
@@ -332,10 +543,7 @@ pub fn ensure_supervisor(cwd: &Path, dir: &Path) -> io::Result<()> {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "the task runner did not start",
-    ))
+    Err(failed(io::ErrorKind::TimedOut, "the task runner did not start".to_string()))
 }
 
 /// Whether the runner of `state_dir` still runs a dani binary that has since
@@ -353,9 +561,10 @@ pub fn runs_replaced_binary(state_dir: &Path) -> bool {
 }
 
 /// Runs the detached runner for a state directory, named after its session. The current directory is
-/// the project folder.
-pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
+/// the project folder. Setting `terminate` stops it as a signal would.
+pub fn run_supervisor(state_dir: &Path, terminate: &AtomicBool) -> io::Result<()> {
     fs::create_dir_all(state_dir)?;
+    let log = RunLog::runner(state_dir);
     let lock = OpenOptions::new()
         .create(true)
         .read(true)
@@ -364,7 +573,18 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if locked != 0 {
         // Another runner already owns this session.
+        log.event("lock_held", &[]);
         return Ok(());
+    }
+    let panics = log.clone();
+    // Only the location: a panic message can quote a prompt, and the default
+    // hook would write it to stderr, which is `runner.log` too.
+    std::panic::set_hook(Box::new(move |info| {
+        let at = info.location().map(ToString::to_string).unwrap_or_default();
+        panics.event("panic", &[("at", &at)]);
+    }));
+    if state_dir.join(PID_FILE).exists() {
+        log.event("previous_runner_did_not_stop_cleanly", &[]);
     }
 
     let cwd = std::env::current_dir()?;
@@ -384,15 +604,33 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     main.cwd = cwd.clone();
     main.path = crate::display_path(&cwd);
 
-    let (defs, _problems) = agents::load(&cwd, provider);
+    let (defs, problems) = agents::load(&cwd, provider);
+    for problem in &problems {
+        log.event("agent_definition", &[("error", problem)]);
+    }
     let mut board = Board::new(defs, saved_config.worktree_home());
+    board.log = log.clone();
     board.settings = saved_config.tasks.clone();
     let sessions_dir = sessions::base_dir();
     let id = state_dir.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    if let Some(session) = sessions::load(&sessions_dir, id) {
-        board.apply_state(session.board);
+    match sessions::load(&sessions_dir, id) {
+        Some(session) => board.apply_state(session.board),
+        None => log.event("session_not_read", &[("session", id)]),
+    }
+    let interrupted = board.active();
+    if interrupted > 0 {
+        log.event("tasks_interrupted", &[("count", &interrupted.to_string())]);
     }
     board.mark_interrupted();
+    board.log_changes();
+    log.event(
+        "runner_start",
+        &[
+            ("build", build_id()),
+            ("protocol", &PROTOCOL_VERSION.to_string()),
+            ("tasks", &board.tasks.len().to_string()),
+        ],
+    );
 
     // The socket belongs to this lock holder; any file here is stale.
     let sock = socket_path(state_dir);
@@ -412,14 +650,16 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     {
         let requests_tx = requests_tx.clone();
         let clients = clients.clone();
+        let log = log.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let requests_tx = requests_tx.clone();
                 let clients = clients.clone();
+                let log = log.clone();
                 clients.fetch_add(1, Ordering::SeqCst);
                 thread::spawn(move || {
-                    serve_connection(stream, &requests_tx);
+                    serve_connection(stream, &requests_tx, &log);
                     clients.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -438,12 +678,17 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
     let mut shutdown = false;
     let mut was_active = false;
     let mut had_client = false;
-    loop {
+    let mut save_error = None;
+    let reason = loop {
+        if terminate.load(Ordering::Relaxed) {
+            break "signal";
+        }
+        let pass = Instant::now();
         while let Ok((envelope, reply)) = requests_rx.try_recv() {
             process_request(&mut inner, envelope.request, &mut dirty, &mut shutdown, reply);
         }
         if shutdown {
-            break;
+            break "request";
         }
         let active;
         {
@@ -460,7 +705,7 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
             } else {
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= idle {
-                    break;
+                    break "idle";
                 }
             }
         }
@@ -470,15 +715,23 @@ pub fn run_supervisor(state_dir: &Path) -> io::Result<()> {
         }
         was_active = active > 0;
         if dirty || (active > 0 && last_persist.elapsed() >= Duration::from_millis(500)) {
-            save_board(&sessions_dir, id, &inner.board);
+            persist(&sessions_dir, id, &inner.board, &mut save_error);
             dirty = false;
             last_persist = Instant::now();
         }
+        if pass.elapsed() > Duration::from_secs(2) {
+            log.event("slow_loop", &[("ms", &pass.elapsed().as_millis().to_string())]);
+        }
         thread::sleep(Duration::from_millis(25));
-    }
+    };
 
     // Save one last time and clean up the socket and pid file.
-    save_board(&sessions_dir, id, &inner.board);
+    persist(&sessions_dir, id, &inner.board, &mut save_error);
+    if !inner.board.notices.is_empty() {
+        let count = inner.board.notices.len().to_string();
+        log.event("notices_dropped", &[("count", &count)]);
+    }
+    log.event("runner_stop", &[("reason", reason)]);
     let _ = fs::remove_file(&sock);
     if fs::read_to_string(state_dir.join(PID_FILE))
         .ok()
@@ -517,6 +770,58 @@ struct Inner {
     main: Conversation,
 }
 
+/// The name, call and tasks of a request worth logging.
+fn describe(request: &Request) -> Option<(&'static str, &'static str, String)> {
+    let one = |task: &usize| task.to_string();
+    Some(match request {
+        Request::Snapshot { .. } | Request::Hello { .. } => return None,
+        Request::Handle { call, .. } => {
+            let (name, tasks) = match call {
+                BoardCall::SpawnAgent { .. } => ("spawn_agent", String::new()),
+                BoardCall::CreateTasks { .. } => ("create_tasks", String::new()),
+                BoardCall::MessageAgent { task, .. } => ("message_agent", one(task)),
+                BoardCall::SetTaskModel { task, .. } => ("set_task_model", one(task)),
+                BoardCall::EditTask { task, .. } => ("edit_task", one(task)),
+                BoardCall::ListTasks => ("list_tasks", String::new()),
+                BoardCall::StopTask { task } => ("stop_task", one(task)),
+                BoardCall::DeleteTask { tasks } => (
+                    "delete_task",
+                    tasks.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+                ),
+            };
+            ("handle", name, tasks)
+        }
+        Request::Message { task, .. } => ("message", "", one(task)),
+        Request::Stop { task } => ("stop", "", one(task)),
+        Request::StopAll => ("stop_all", "", String::new()),
+        Request::Shutdown => ("shutdown", "", String::new()),
+        Request::Approve { task, .. } => ("approve", "", one(task)),
+        Request::Answer { task, .. } => ("answer", "", one(task)),
+        Request::SetModel { task, .. } => ("set_model", "", one(task)),
+        Request::Restart { task, .. } => ("restart", "", one(task)),
+        Request::StopStep { task, .. } => ("stop_step", "", one(task)),
+    })
+}
+
+fn log_result(
+    log: &RunLog,
+    (op, call, tasks): &(&str, &str, String),
+    result: &Result<String, String>,
+) {
+    let mut fields = vec![("op", *op)];
+    if !call.is_empty() {
+        fields.push(("call", call));
+    }
+    if !tasks.is_empty() {
+        fields.push(("task", tasks));
+    }
+    match result {
+        Ok(_) => fields.push(("result", "ok")),
+        Err(err) => fields.extend([("result", "error"), ("error", err)]),
+    }
+    log.event("request", &fields);
+}
+
 fn process_request(
     inner: &mut Inner,
     request: Request,
@@ -524,7 +829,24 @@ fn process_request(
     shutdown: &mut bool,
     reply: Sender<ReplyKind>,
 ) {
+    let described = describe(&request);
     let kind = match request {
+        Request::Hello { .. } => ReplyKind::Hello {
+            protocol: PROTOCOL_VERSION,
+            build: build_id().to_string(),
+            active: inner.board.active(),
+            busy: inner.board.active() > 0 || inner.board.jobs_pending(),
+        },
+        Request::Restart { task, step, model } => {
+            let result = inner.board.restart(task, step, model.as_deref(), &inner.main);
+            *dirty = true;
+            ReplyKind::Result { result }
+        }
+        Request::StopStep { task, step } => {
+            let result = inner.board.stop_step(task, step);
+            *dirty = true;
+            ReplyKind::Result { result }
+        }
         Request::Snapshot { context } => {
             if let Some(context) = &context {
                 apply_context(&mut inner.board, &mut inner.main, context);
@@ -540,14 +862,22 @@ fn process_request(
             if let BoardCall::DeleteTask { tasks } = call {
                 let dir = inner.main.cwd.clone();
                 let job = inner.board.delete(&tasks, &dir);
+                let log = inner.board.log.clone();
                 thread::spawn(move || {
-                    let result = Ok(job());
+                    let text = job();
+                    let result = match text.strip_prefix("Error: ") {
+                        Some(err) => Err(err.to_string()),
+                        None => Ok(text),
+                    };
+                    if let Some(described) = &described {
+                        log_result(&log, described, &result);
+                    }
                     let _ = reply.send(ReplyKind::Result { result });
                 });
                 return;
             }
             let call = call.into_tool();
-            let result = Ok(inner.board.handle(&call, &inner.main));
+            let result = inner.board.try_handle(&call, &inner.main);
             ReplyKind::Result { result }
         }
         Request::Message { task, agent, message } => {
@@ -591,6 +921,10 @@ fn process_request(
             ReplyKind::Result { result }
         }
     };
+    if let (Some(described), ReplyKind::Result { result }) = (&described, &kind) {
+        log_result(&inner.board.log, described, result);
+    }
+    inner.board.log_changes();
     let _ = reply.send(kind);
 }
 
@@ -666,7 +1000,43 @@ fn answer_task(board: &mut Board, task: usize, result: Option<String>) -> Result
     Ok("Answer sent.".to_string())
 }
 
-fn serve_connection(stream: UnixStream, requests: &Sender<(RequestEnvelope, Sender<ReplyKind>)>) {
+/// The reply to a line that is not a request this runner knows, under the
+/// line's own id so its sender can match it.
+fn bad_request(line: &str, err: &serde_json::Error, log: &RunLog) -> Reply {
+    let value: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    let id = value["id"].as_u64().unwrap_or(0);
+    // Only names: serde's message can quote prompt text.
+    let name = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .filter(|name| {
+                (1..=40).contains(&name.len())
+                    && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            })
+            .unwrap_or("")
+            .to_string()
+    };
+    let request = &value["request"];
+    let (op, call) = (name(&request["op"]), name(&request["call"]["call"]));
+    log.event(
+        "bad_request",
+        &[
+            ("id", &id.to_string()),
+            ("op", &op),
+            ("call", &call),
+            ("kind", &format!("{:?}", err.classify())),
+            ("line", &err.line().to_string()),
+            ("column", &err.column().to_string()),
+        ],
+    );
+    Reply { id, kind: ReplyKind::Result { result: Err(format!("bad request: {err}")) } }
+}
+
+fn serve_connection(
+    stream: UnixStream,
+    requests: &Sender<(RequestEnvelope, Sender<ReplyKind>)>,
+    log: &RunLog,
+) {
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
@@ -681,10 +1051,7 @@ fn serve_connection(stream: UnixStream, requests: &Sender<(RequestEnvelope, Send
         let envelope = match serde_json::from_str::<RequestEnvelope>(&line) {
             Ok(envelope) => envelope,
             Err(err) => {
-                let reply = Reply {
-                    id: 0,
-                    kind: ReplyKind::Result { result: Err(format!("bad request: {err}")) },
-                };
+                let reply = bad_request(&line, &err, log);
                 let Ok(line) = serde_json::to_string(&reply) else { break };
                 if writeln!(writer, "{line}").is_err() || writer.flush().is_err() {
                     break;
@@ -712,6 +1079,7 @@ pub(crate) mod tests {
     use crate::catalog::ProviderId;
     use crate::tools::TaskSpec;
     use std::os::unix::net::UnixListener;
+    use crate::tasks::BoardState;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("dani-runner-{name}-{}", std::process::id()));
@@ -783,10 +1151,10 @@ pub(crate) mod tests {
         assert!(result.starts_with("Started"), "{result}");
         assert_eq!(board.to_state().next_id, 3);
         // The runner never makes a session, so a deleted one stays deleted.
-        save_board(&base, "0a", &board);
+        save_board(&base, "0a", &board).ok();
         assert!(sessions::load(&base, "0a").is_none());
         sessions::update(&base, "0a", Some(&project), |_| {}).unwrap();
-        save_board(&base, "0a", &board);
+        save_board(&base, "0a", &board).ok();
 
         let loaded = sessions::load(&base, "0a").expect("session reloads").board;
         let mut restored = board_for(&project);
@@ -1149,6 +1517,132 @@ pub(crate) mod tests {
         board.poll_checked(&main, false);
         assert_eq!(board.tasks[0].state, crate::tasks::State::Stopped);
         crate::governor::clear_global_stop(&state).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unparseable_request_is_answered_under_its_own_id() {
+        let dir = temp_dir("badrequest");
+        let log = RunLog::runner(&dir);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (requests, _kept) = mpsc::channel();
+        let serving = thread::spawn(move || serve_connection(server, &requests, &log));
+        let line = r#"{"id":42,"request":{"op":"handle","call":{"call":"from_the_future","prompt":"hushhush"}}}"#;
+        writeln!(client, "{line}").unwrap();
+        let mut answer = String::new();
+        BufReader::new(client.try_clone().unwrap()).read_line(&mut answer).unwrap();
+        let reply: Reply = serde_json::from_str(&answer).unwrap();
+        assert_eq!(reply.id, 42);
+        assert!(matches!(reply.kind, ReplyKind::Result { result: Err(_) }));
+        drop(client);
+        serving.join().unwrap();
+        let text = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        assert!(text.contains("bad_request id=42 op=handle call=from_the_future"), "{text}");
+        assert!(!text.contains("hushhush"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_error_without_an_id_answers_the_request_just_sent() {
+        let (stream, server) = UnixStream::pair().unwrap();
+        let serving = thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut writer = server;
+            reader.read_line(&mut String::new()).unwrap();
+            let old = r#"{"id":0,"kind":{"kind":"result","result":{"Err":"bad request: x"}}}"#;
+            writeln!(writer, "{old}").unwrap();
+        });
+        let mut client = RunnerClient::from_stream(stream);
+        let id = client.send(Request::StopAll);
+        let reply = loop {
+            if let Some(reply) = client.try_recv() {
+                break reply;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(reply.id, id);
+        serving.join().unwrap();
+    }
+
+    /// A listener that answers as a runner would with `answer`, until told to
+    /// shut down. Returns the names of the requests it got.
+    pub(crate) fn scripted_runner(
+        dir: &Path,
+        answer: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+    ) -> Arc<Mutex<Vec<&'static str>>> {
+        let sock = socket_path(dir);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let asked: Arc<Mutex<Vec<&'static str>>> = Default::default();
+        let (log, answer) = (asked.clone(), Arc::new(answer));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let (log, answer, sock) = (log.clone(), answer.clone(), sock.clone());
+                thread::spawn(move || {
+                    let mut writer = stream.try_clone().unwrap();
+                    for line in BufReader::new(stream).lines() {
+                        let Ok(line) = line else { break };
+                        let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
+                        log.lock().unwrap().push(match envelope.request {
+                            Request::Hello { .. } => "hello",
+                            Request::Snapshot { .. } => "snapshot",
+                            Request::Shutdown => "shutdown",
+                            _ => "other",
+                        });
+                        if matches!(envelope.request, Request::Shutdown) {
+                            let _ = fs::remove_file(&sock);
+                        }
+                        let mut reply = answer(&envelope.request);
+                        if reply.id != 0 {
+                            reply.id = envelope.id;
+                        }
+                        let text = serde_json::to_string(&reply).unwrap();
+                        if writeln!(writer, "{text}").is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        asked
+    }
+
+    /// A runner from before `Hello`, with `active` tasks and one notice.
+    fn old_runner(dir: &Path, active: usize) -> Arc<Mutex<Vec<&'static str>>> {
+        scripted_runner(dir, move |request| match request {
+            Request::Hello { .. } => Reply {
+                id: 0,
+                kind: ReplyKind::Result { result: Err("bad request: unknown".into()) },
+            },
+            Request::Snapshot { .. } => Reply {
+                id: 1,
+                kind: ReplyKind::Snapshot {
+                    state: BoardState::default(),
+                    notices: vec!["Task 1 finished".into()],
+                    active,
+                },
+            },
+            _ => Reply { id: 1, kind: ReplyKind::Result { result: Ok(String::new()) } },
+        })
+    }
+
+    #[test]
+    fn a_busy_runner_of_another_protocol_is_kept_and_an_idle_one_replaced() {
+        let dir = temp_dir("oldbusy");
+        let asked = old_runner(&dir, 2);
+        let found = ensure_supervisor(&dir, &dir).unwrap();
+        assert!(found.outdated && !found.restarted);
+        assert_eq!((found.protocol, found.notices.len()), (0, 1));
+        assert_eq!(*asked.lock().unwrap(), ["hello", "snapshot"]);
+        let _ = fs::remove_file(socket_path(&dir));
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("oldidle");
+        let asked = old_runner(&dir, 0);
+        // The replacement is this test binary, which is no task runner.
+        let err = ensure_supervisor(&dir, &dir).unwrap_err();
+        assert!(err.to_string().contains("did not start"), "{err}");
+        assert_eq!(*asked.lock().unwrap(), ["hello", "snapshot", "shutdown"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

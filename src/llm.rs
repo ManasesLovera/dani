@@ -2212,6 +2212,11 @@ const BRIEF_ERROR_CHARS: usize = 160;
 /// A short, one-line form of a provider error that is safe to show in a notice:
 /// anything that looks like a key, token or address is left out.
 pub fn brief_error(text: &str) -> String {
+    safe_error(text, BRIEF_ERROR_CHARS)
+}
+
+/// `brief_error` with room for `max` characters.
+pub fn safe_error(text: &str, max: usize) -> String {
     // Headers go first: their value runs to the end of the line.
     let line = text
         .lines()
@@ -2226,8 +2231,8 @@ pub fn brief_error(text: &str) -> String {
         .filter(|c| !c.is_control())
         .collect::<String>();
     let mut brief = redact_words(&redact_values(&line));
-    if brief.chars().count() > BRIEF_ERROR_CHARS {
-        brief = brief.chars().take(BRIEF_ERROR_CHARS - 1).collect();
+    if brief.chars().count() > max {
+        brief = brief.chars().take(max.saturating_sub(1)).collect();
         brief.push('…');
     }
     brief
