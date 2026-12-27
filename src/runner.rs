@@ -432,6 +432,18 @@ fn probe(dir: &Path) -> io::Result<Option<Probe>> {
     Ok(Some(Probe { protocol, build, busy, notices, stream }))
 }
 
+/// Whether a runner still owns the session folder `dir`, even one too busy to
+/// answer: something listens, or the lock is held.
+pub fn is_alive(dir: &Path) -> bool {
+    if UnixStream::connect(socket_path(dir)).is_ok() {
+        return true;
+    }
+    // Closing the file gives the lock up again.
+    OpenOptions::new().write(true).open(dir.join(LOCK_FILE)).is_ok_and(|lock| {
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    })
+}
+
 /// Says what the runner listening for `dir` is, without starting or replacing
 /// one; none when there is none.
 pub fn inspect(dir: &Path) -> io::Result<Option<Connection>> {

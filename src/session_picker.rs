@@ -326,6 +326,8 @@ impl App {
                 self.save_session();
             }
             Err(err) => {
+                // Its tasks are not ours to run or save.
+                self.runner_lost = runner::is_alive(&dir);
                 self.log.event("handshake_failed", &[("error", &err.to_string())]);
                 self.system(format!("Could not connect to the task runner: {err}"));
             }
@@ -334,16 +336,20 @@ impl App {
 
     /// Starts the runner of the current session and connects to it.
     pub fn start_runner(&mut self) -> std::io::Result<()> {
-        // The runner reads the session, so it has to be there.
-        self.save_session();
         let dir = match &self.session {
             Some(active) => active.runtime(),
             None => return Err(std::io::Error::other("there is no session")),
         };
+        // A live runner owns the board. So did a lost one that has since
+        // exited: what it saved is newer than the copy here.
+        self.runner_lost |= runner::is_alive(&dir);
+        // The runner reads the session, so it has to be there.
+        self.save_session();
         self.log = RunLog::client(&dir);
         let connected = runner::ensure_supervisor(&self.cwd, &dir)
             .and_then(|found| Ok((found, RunnerClient::connect(&dir)?)));
         let (found, client) = connected.inspect_err(|err| {
+            self.runner_lost |= runner::is_alive(&dir);
             self.log.event("runner_start_failed", &[("error", &err.to_string())]);
         })?;
         self.set_runner(client);
@@ -567,6 +573,51 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runner_that_does_not_answer_keeps_its_tasks() {
+        let (mut app, dir) = app("silent");
+        // Were a task started here by mistake, it must reach no provider.
+        app.chat.backend = std::sync::Arc::new(|_request, _tx, _cancel| {});
+        app.runner_enabled = true;
+        app.board.ready = |_| true;
+        app.load_agents();
+        let tasks = vec![crate::tools::TaskSpec {
+            title: "queued".into(),
+            prompt: "do it".into(),
+            steps: vec!["general".into()],
+            after: None,
+        }];
+        app.board.handle(&crate::tools::ToolCall::CreateTasks { tasks }, &app.chat);
+        say(&mut app, "a prompt");
+        let state = app.board.to_state();
+        let (base, id) = (dir.join("sessions"), id(&app));
+        app.save_session();
+        sessions::update(&base, &id, None, |session| session.board = state).unwrap();
+        let saved = || {
+            let board = sessions::load(&base, &id).unwrap().board;
+            serde_json::to_string(&board).unwrap()
+        };
+        let before = saved();
+
+        let runtime = app.session.as_ref().unwrap().runtime();
+        std::fs::create_dir_all(&runtime).unwrap();
+        // It listens and never answers.
+        let _listener =
+            std::os::unix::net::UnixListener::bind(runner::socket_path(&runtime)).unwrap();
+        app.connect_session();
+        app.poll_tasks();
+        // The copy here differs from the runner's by now, and must not be saved.
+        app.board.tasks[0].title = "stale".into();
+        app.save_session();
+        assert!(app.start_runner().is_err());
+        app.poll_tasks();
+        app.save_session();
+        assert_eq!(app.board.tasks[0].state, crate::tasks::State::Queued);
+        assert_eq!(saved(), before);
+        let _ = std::fs::remove_file(runner::socket_path(&runtime));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

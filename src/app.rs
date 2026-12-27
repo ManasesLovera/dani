@@ -1050,7 +1050,9 @@ impl App {
 
     /// Puts an old runner's parse error in words the user can act on.
     fn explain(&self, name: &str, err: String) -> String {
-        self.log.event("request_failed", &[("call", name), ("error", &err)]);
+        // The runner's parse message can quote prompt text, so it is not logged.
+        let logged = if err.starts_with("bad request") { "bad request" } else { &err };
+        self.log.event("request_failed", &[("call", name), ("error", logged)]);
         let other_build =
             self.runner_outdated || self.runner_protocol < runner::PROTOCOL_VERSION;
         if other_build && err.starts_with("bad request") {
@@ -1906,10 +1908,16 @@ impl App {
 
     /// Stops waiting for the runner and ends the main chat's turn.
     fn abandon_remote(&mut self) {
-        self.finish_remote(Err("the user stopped waiting for the task runner; the call may \
-                                still be carried out"
-            .to_string()));
-        self.interrupt();
+        if self.remote_pending.take().is_none() {
+            return;
+        }
+        // Not `finish_remote`: that would go on to the next call of the reply.
+        self.chat.tool_queue.clear();
+        self.chat.push_tool_result(
+            "Error: the user stopped waiting for the task runner; the call may still be \
+             carried out"
+                .to_string(),
+        );
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -4108,6 +4116,44 @@ mod runner_client_tests {
         let (mut app, _server, _) = waiting();
         app.handle_key(KeyEvent::from(KeyCode::Esc));
         assert!(only_result(&mut app).contains("stopped waiting"));
+    }
+
+    #[test]
+    fn esc_drops_the_calls_queued_behind_the_waiting_one() {
+        let (mut app, server, _) = waiting();
+        let second = crate::tools::Block::from_named_args("list_tasks", serde_json::json!({}));
+        app.chat.tool_queue.push_back(second);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(only_result(&mut app).contains("stopped waiting"));
+        assert!(app.chat.tool_queue.is_empty() && app.chat.board_call.is_none());
+        server.set_nonblocking(true).unwrap();
+        let mut reader = BufReader::new(server);
+        for _ in 0..40 {
+            app.poll_tasks();
+            thread::sleep(Duration::from_millis(5));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                assert!(!line.contains("\"op\":\"handle\""), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_request_is_logged_without_the_quoted_text() {
+        let dir = std::env::temp_dir().join(format!("dani-app-badlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut app, mut server, id) = waiting();
+        app.log = RunLog::client(&dir);
+        let reply = Reply {
+            id,
+            kind: ReplyKind::Result { result: Err("bad request: near `hushhush`".into()) },
+        };
+        writeln!(server, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+        only_result(&mut app);
+        let text = std::fs::read_to_string(dir.join(crate::runlog::LOG_FILE)).unwrap();
+        assert!(text.contains("request_failed") && !text.contains("hushhush"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
