@@ -700,6 +700,9 @@ fn version(id: &str) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// Label words that name only a provider; `gemini` and `claude` name models too.
+const PROVIDER_WORDS: [&str; 4] = ["anthropic", "antigravity", "opencode", "go"];
+
 /// How well a model matches, lower being better; None when a word matches
 /// nothing. Zero is the whole name, else the weakest word decides.
 fn match_quality(model: &ModelInfo, whole: &str, words: &[String]) -> Option<u8> {
@@ -738,7 +741,9 @@ fn match_quality(model: &ModelInfo, whole: &str, words: &[String]) -> Option<u8>
                 if token == word {
                     Some((name_only, at))
                 } else if token.starts_with(word.as_str()) && (!number || word.len() > 1) {
-                    Some((2 + name_only, at))
+                    // `op` means Opus before it means OpenCode.
+                    let provider = PROVIDER_WORDS.contains(&token.as_str());
+                    Some((2 + u8::from(provider || at >= split), at))
                 } else {
                     None
                 }
@@ -831,6 +836,7 @@ mod tests {
         }
         assert_eq!(ranked("sonnet"), ["anthropic/sonnet-5.6", "antigravity/sonnet-5.5"]);
         assert_eq!(ranked("sonnet 5.5"), ["antigravity/sonnet-5.5"]);
+        assert_eq!(ranked("op")[..2], ["anthropic/opus-5.6", "antigravity/opus-5.5"]);
         assert!(ranked("no-such-model").is_empty());
         assert!(ranked("zzz").is_empty());
     }

@@ -2085,7 +2085,12 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
         Span::styled(format!("effort: {}", app.effort), bold(Color::LightMagenta)),
     ];
 
-    if let Some(context_used) = app.context_used_pct {
+    // Unified mode draws this line for every provider, and these figures stay
+    // behind when the model changes: Antigravity never reports its context, and
+    // only Claude reports rate limits.
+    if let Some(context_used) = app.context_used_pct
+        && app.provider != ProviderId::Antigravity
+    {
         spans.push(separator());
         spans.push(Span::styled(
             format!("ctx: {context_used:.0}% used"),
@@ -2094,7 +2099,8 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     }
 
     let mut rate = String::new();
-    if let Some(used) = app.five_hour_used_pct {
+    let limited = app.provider == ProviderId::Claude;
+    if let Some(used) = app.five_hour_used_pct.filter(|_| limited) {
         let remaining = (100.0 - used).max(0.0);
         rate.push_str(&format!("5h: {remaining:.0}% left"));
 
@@ -2108,7 +2114,7 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
         }
     }
 
-    if let Some(used) = app.seven_day_used_pct {
+    if let Some(used) = app.seven_day_used_pct.filter(|_| limited) {
         if !rate.is_empty() {
             rate.push_str(", ");
         }
@@ -3716,6 +3722,26 @@ mod layout_tests {
             let shown = screen(&mut app).join("\n");
             assert!(shown.contains('▛') && shown.contains("· Claude"), "{shown}");
         }
+    }
+
+    #[test]
+    fn unified_status_line_drops_figures_of_another_provider() {
+        let mut app = chat(ProviderId::Claude, "hi");
+        app.unified = true;
+        app.context_used_pct = Some(30.0);
+        app.five_hour_used_pct = Some(60.0);
+        app.seven_day_used_pct = Some(20.0);
+        let mut status = |provider| {
+            app.select_model(catalog::default_model(provider), false);
+            screen_at(&mut app, 200, 20).join("\n")
+        };
+        let shown = status(ProviderId::Claude);
+        assert!(shown.contains("5h: 40% left") && shown.contains("7d: 80% left"), "{shown}");
+        for provider in [ProviderId::OpencodeGo, ProviderId::Antigravity] {
+            let shown = status(provider);
+            assert!(!shown.contains("5h:") && !shown.contains("7d:"), "{shown}");
+        }
+        assert!(!status(ProviderId::Antigravity).contains("ctx:"));
     }
 
     #[test]
