@@ -4842,7 +4842,7 @@ mod settings_tests {
             app.handle_input(InputEvent::Paste(key.into()));
             assert_eq!(draft(&app), key, "{provider:?}");
             let rows = render(&mut app).join("\n");
-            assert!(rows.contains("│ Save │"), "{provider:?}: {rows}");
+            assert!(rows.contains("[ Save ]"), "{provider:?}: {rows}");
             assert!(!rows.contains("testsecret"), "{provider:?}: {rows}");
             let save = app.settings.as_ref().unwrap().save_area.get();
             assert!(save.width > 0 && save.height > 0, "{provider:?}");
@@ -5178,7 +5178,7 @@ mod settings_tests {
         assert!(rows.contains("default (provider default)"), "{rows}");
         assert!(rows.contains("Auto squash merge after reviewer approval"), "{rows}");
         assert!(rows.contains("Off"), "{rows}");
-        assert!(rows.contains("│ Save │"), "{rows}");
+        assert!(rows.contains("[ Save ]"), "{rows}");
         assert!(!rows.contains("On"));
 
         // Up/Down wrap between the sidebar sections.
@@ -5216,7 +5216,7 @@ mod settings_tests {
         assert_eq!(app.settings.as_ref().unwrap().focus, SettingsFocus::Sidebar);
         let rows = render(&mut app).join("\n");
         assert!(rows.contains("In use: file ("), "{rows}");
-        assert!(rows.contains("│ Save │"), "{rows}");
+        assert!(rows.contains("[ Save ]"), "{rows}");
 
         let tasks = app.settings.as_ref().unwrap().section_areas[0].get();
         click(&mut app, tasks.x + 1, tasks.y);

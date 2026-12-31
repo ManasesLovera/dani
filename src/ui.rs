@@ -2940,12 +2940,28 @@ fn field_line(
 
 /// Rows of the settings popup, border included.
 const SETTINGS_ROWS: u16 = 22;
-const SAVE: &str = "Save";
+const SAVE: &str = "[ Save ]";
 
-/// Rows of the Save button: a full box only when the popup has its full
-/// height, so that the box never takes rows from the settings above it.
-fn save_rows(pane: Rect) -> u16 {
-    if pane.height >= SETTINGS_ROWS - 2 { BUTTON_ROWS } else { 1 }
+/// The Save button in every settings section: a bracketed label on the panel
+/// background, in the same text colour as the rest of the popup, underlined
+/// while selected.
+fn draw_save_button(
+    frame: &mut Frame,
+    settings: &Settings,
+    area: Rect,
+    selected: bool,
+    theme: Theme,
+) {
+    let button = Rect {
+        width: (SAVE.chars().count() as u16).min(area.width),
+        ..area
+    };
+    settings.save_area.set(button);
+    let mut style = Style::default().fg(theme.fg).bg(theme.panel).add_modifier(Modifier::BOLD);
+    if selected {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(SAVE, style))), button);
 }
 
 fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme) {
@@ -3065,20 +3081,13 @@ fn draw_interface_settings(frame: &mut Frame, settings: &Settings, pane: Rect, t
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
 
-    let label = "[ Save ]";
-    let button = Rect {
-        width: (label.chars().count() as u16).min(chunks[1].width),
-        ..chunks[1]
-    };
-    settings.save_area.set(button);
-    let mut style = Style::default()
-        .fg(theme.highlight_fg())
-        .bg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    if focused && settings.interface_save {
-        style = style.add_modifier(Modifier::UNDERLINED);
-    }
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(label, style))), button);
+    draw_save_button(
+        frame,
+        settings,
+        chunks[1],
+        focused && settings.interface_save,
+        theme,
+    );
     let keys = if focused { "↑/↓ select · enter change" } else { "↑/↓ section · → pane" };
     frame.render_widget(
         Paragraph::new(vec![
@@ -3117,7 +3126,7 @@ fn draw_openrouter_settings(frame: &mut Frame, settings: &Settings, pane: Rect, 
         .map_or_else(|| "no config directory".to_string(), crate::display_path);
     let chunks = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(save_rows(pane)),
+        Constraint::Length(1),
         Constraint::Length(2),
     ])
     .split(pane);
@@ -3141,12 +3150,7 @@ fn draw_openrouter_settings(frame: &mut Frame, settings: &Settings, pane: Rect, 
         chunks[0],
     );
 
-    let button = Rect {
-        width: button_width(SAVE).min(chunks[1].width),
-        ..chunks[1]
-    };
-    settings.save_area.set(button);
-    draw_button(frame, button, SAVE, Modifier::empty(), theme);
+    draw_save_button(frame, settings, chunks[1], false, theme);
     let hints = vec![
         Line::from(Span::styled("enter save · tab sidebar · esc cancel", muted)),
         Line::from(Span::styled("ctrl+u clear · ctrl+t test", muted)),
@@ -3173,7 +3177,7 @@ fn draw_task_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme:
     let muted = Style::default().fg(theme.muted);
     let chunks = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(save_rows(pane)),
+        Constraint::Length(1),
         Constraint::Length(2),
     ])
     .split(inner);
@@ -3246,15 +3250,9 @@ fn draw_task_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme:
         chunks[0],
     );
 
-    let button = Rect {
-        width: button_width(SAVE).min(chunks[1].width),
-        ..chunks[1]
-    };
-    settings.save_area.set(button);
     let save_selected =
         settings.focus == SettingsFocus::Pane && settings.current_task_control() == TaskControl::Save;
-    let modifier = if save_selected { Modifier::UNDERLINED } else { Modifier::empty() };
-    draw_button(frame, button, SAVE, modifier, theme);
+    draw_save_button(frame, settings, chunks[1], save_selected, theme);
     let hints = if settings.focus == SettingsFocus::Sidebar {
         vec![
             Line::from(Span::styled("↑/↓ section · → pane", muted)),
@@ -4148,7 +4146,7 @@ mod layout_tests {
             let rows = screen_at(&mut app, 80, 24).join("\n");
             assert!(rows.contains("env (sk-or-v1-…wxyz)"), "{rows}");
             assert!(rows.contains(&"•".repeat(18)), "{rows}");
-            assert!(rows.contains("│ Save │"), "{rows}");
+            assert!(rows.contains("[ Save ]"), "{rows}");
             assert!(!rows.contains("secret") && !rows.contains("draft"), "{rows}");
         }
     }
@@ -4170,7 +4168,7 @@ mod layout_tests {
                 Some("Could not save the OpenRouter key: invalid TOML file".to_string());
             app.settings = Some(settings);
             let rows = screen_at(&mut app, 80, 24).join("\n");
-            assert!(rows.contains("│ Save │"), "{provider:?}: {rows}");
+            assert!(rows.contains("[ Save ]"), "{provider:?}: {rows}");
             assert!(rows.contains("Could not save"), "{provider:?}: {rows}");
             assert!(rows.contains("invalid TOML"), "{provider:?}: {rows}");
         }
@@ -4193,7 +4191,7 @@ mod layout_tests {
             "Auto squash merge after reviewer approval",
             "Auto clean worktree after PR is merged",
             "Off",
-            "│ Save │",
+            "[ Save ]",
         ] {
             assert!(rows.contains(text), "missing {text:?}:\n{rows}");
         }
@@ -4390,7 +4388,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn settings_save_button_is_outlined_in_both_sections() {
+    fn settings_save_button_is_a_plain_label_in_every_section() {
         for provider in ProviderId::ALL {
             for section in SettingsSection::ALL {
                 let mut app = chat(provider, "hi");
@@ -4398,11 +4396,20 @@ mod layout_tests {
                 let mut settings = Settings::new(None, None);
                 settings.section = section;
                 app.settings = Some(settings);
-                for (height, rows) in [(24, 3), (16, 1)] {
+                for height in [24, 16] {
                     let (_, buffer) = slash_screen(&mut app, 90, height);
                     let save = app.settings.as_ref().unwrap().save_area.get();
-                    assert_eq!(save.height, rows, "{provider:?}");
-                    assert_outlined(&buffer, save, SAVE, theme);
+                    assert_eq!(save.height, 1, "{provider:?}");
+                    let row: String = (save.x..save.right())
+                        .map(|x| buffer[(x, save.y)].symbol())
+                        .collect();
+                    assert_eq!(row, SAVE, "{provider:?} {section:?}");
+                    for at in save.positions() {
+                        assert_eq!(buffer[at].bg, theme.panel, "{provider:?} {at:?}");
+                    }
+                    let text = &buffer[(save.x + 2, save.y)];
+                    assert_eq!(text.fg, theme.fg, "{provider:?} {section:?}");
+                    assert!(text.modifier.contains(Modifier::BOLD));
                 }
             }
         }
