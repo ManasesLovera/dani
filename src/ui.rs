@@ -1216,7 +1216,43 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
     draw_jump_to_bottom(frame, app, area, theme);
 }
 
-const JUMP_TO_BOTTOM: &str = " Jump to bottom (alt+g) ↓ ";
+/// Rows of a button with a full box border.
+const BUTTON_ROWS: u16 = 3;
+
+/// Columns a button takes: the label, a space on each side and the outline.
+fn button_width(label: &str) -> u16 {
+    label.chars().count() as u16 + 4
+}
+
+/// An outlined button filling `area`: a rounded box when it has the rows for
+/// one, otherwise `[ label ]` on a single row.
+fn draw_button(frame: &mut Frame, area: Rect, label: &str, modifier: Modifier, theme: Theme) {
+    let base = Style::default().bg(theme.bg);
+    let outline = base.fg(theme.accent);
+    let text = Span::styled(
+        format!(" {label} "),
+        base.fg(theme.fg).add_modifier(Modifier::BOLD | modifier),
+    );
+    let button = if area.height >= BUTTON_ROWS {
+        Paragraph::new(text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(outline),
+        )
+    } else {
+        let bracket = outline.add_modifier(Modifier::BOLD);
+        Paragraph::new(Line::from(vec![
+            Span::styled("[", bracket),
+            text,
+            Span::styled("]", bracket),
+        ]))
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(button.style(base), area);
+}
+
+const JUMP_TO_BOTTOM: &str = "Jump to bottom (alt+g) ↓";
 
 /// A clickable Claude Code style pill over the bottom of the transcript while
 /// scrolled up. `alt+g` and clicking it jump to the bottom.
@@ -1225,19 +1261,16 @@ fn draw_jump_to_bottom(frame: &mut Frame, app: &App, area: Rect, theme: Theme) {
     if app.scroll == 0 || area.height == 0 {
         return;
     }
-    let width = JUMP_TO_BOTTOM.chars().count() as u16;
+    let width = button_width(JUMP_TO_BOTTOM);
     if area.width < width {
         return;
     }
     let x = area.x + (area.width - width) / 2;
-    let pill = Rect::new(x, area.bottom() - 1, width, 1);
+    // The box may cover at most half of a short transcript.
+    let height = if area.height >= 2 * BUTTON_ROWS { BUTTON_ROWS } else { 1 };
+    let pill = Rect::new(x, area.bottom() - height, width, height);
     app.jump_area.set(pill);
-    let style = Style::default()
-        .fg(theme.highlight_fg())
-        .bg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    frame.render_widget(Clear, pill);
-    frame.render_widget(Paragraph::new(Span::styled(JUMP_TO_BOTTOM, style)), pill);
+    draw_button(frame, pill, JUMP_TO_BOTTOM, Modifier::empty(), theme);
 }
 
 const MAX_QUEUE_LINES: usize = 5;
@@ -2905,10 +2938,20 @@ fn field_line(
     Line::from(spans)
 }
 
+/// Rows of the settings popup, border included.
+const SETTINGS_ROWS: u16 = 22;
+const SAVE: &str = "Save";
+
+/// Rows of the Save button: a full box only when the popup has its full
+/// height, so that the box never takes rows from the settings above it.
+fn save_rows(pane: Rect) -> u16 {
+    if pane.height >= SETTINGS_ROWS - 2 { BUTTON_ROWS } else { 1 }
+}
+
 fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme) {
     let screen = frame.area();
     let width = screen.width.min(88);
-    let height = screen.height.min(20);
+    let height = screen.height.min(SETTINGS_ROWS);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
@@ -3074,7 +3117,7 @@ fn draw_openrouter_settings(frame: &mut Frame, settings: &Settings, pane: Rect, 
         .map_or_else(|| "no config directory".to_string(), crate::display_path);
     let chunks = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(1),
+        Constraint::Length(save_rows(pane)),
         Constraint::Length(2),
     ])
     .split(pane);
@@ -3098,22 +3141,12 @@ fn draw_openrouter_settings(frame: &mut Frame, settings: &Settings, pane: Rect, 
         chunks[0],
     );
 
-    let label = "[ Save ]";
     let button = Rect {
-        width: (label.chars().count() as u16).min(chunks[1].width),
+        width: button_width(SAVE).min(chunks[1].width),
         ..chunks[1]
     };
     settings.save_area.set(button);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            label,
-            Style::default()
-                .fg(theme.highlight_fg())
-                .bg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))),
-        button,
-    );
+    draw_button(frame, button, SAVE, Modifier::empty(), theme);
     let hints = vec![
         Line::from(Span::styled("enter save · tab sidebar · esc cancel", muted)),
         Line::from(Span::styled("ctrl+u clear · ctrl+t test", muted)),
@@ -3140,7 +3173,7 @@ fn draw_task_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme:
     let muted = Style::default().fg(theme.muted);
     let chunks = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(1),
+        Constraint::Length(save_rows(pane)),
         Constraint::Length(2),
     ])
     .split(inner);
@@ -3213,29 +3246,15 @@ fn draw_task_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme:
         chunks[0],
     );
 
-    let label = "[ Save ]";
     let button = Rect {
-        width: (label.chars().count() as u16).min(chunks[1].width),
+        width: button_width(SAVE).min(chunks[1].width),
         ..chunks[1]
     };
     settings.save_area.set(button);
     let save_selected =
         settings.focus == SettingsFocus::Pane && settings.current_task_control() == TaskControl::Save;
-    let save_style = if save_selected {
-        Style::default()
-            .fg(theme.highlight_fg())
-            .bg(theme.accent)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else {
-        Style::default()
-            .fg(theme.highlight_fg())
-            .bg(theme.accent)
-            .add_modifier(Modifier::BOLD)
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(label, save_style))),
-        button,
-    );
+    let modifier = if save_selected { Modifier::UNDERLINED } else { Modifier::empty() };
+    draw_button(frame, button, SAVE, modifier, theme);
     let hints = if settings.focus == SettingsFocus::Sidebar {
         vec![
             Line::from(Span::styled("↑/↓ section · → pane", muted)),
@@ -4129,7 +4148,7 @@ mod layout_tests {
             let rows = screen_at(&mut app, 80, 24).join("\n");
             assert!(rows.contains("env (sk-or-v1-…wxyz)"), "{rows}");
             assert!(rows.contains(&"•".repeat(18)), "{rows}");
-            assert!(rows.contains("[ Save ]"), "{rows}");
+            assert!(rows.contains("│ Save │"), "{rows}");
             assert!(!rows.contains("secret") && !rows.contains("draft"), "{rows}");
         }
     }
@@ -4151,7 +4170,7 @@ mod layout_tests {
                 Some("Could not save the OpenRouter key: invalid TOML file".to_string());
             app.settings = Some(settings);
             let rows = screen_at(&mut app, 80, 24).join("\n");
-            assert!(rows.contains("[ Save ]"), "{provider:?}: {rows}");
+            assert!(rows.contains("│ Save │"), "{provider:?}: {rows}");
             assert!(rows.contains("Could not save"), "{provider:?}: {rows}");
             assert!(rows.contains("invalid TOML"), "{provider:?}: {rows}");
         }
@@ -4174,7 +4193,7 @@ mod layout_tests {
             "Auto squash merge after reviewer approval",
             "Auto clean worktree after PR is merged",
             "Off",
-            "[ Save ]",
+            "│ Save │",
         ] {
             assert!(rows.contains(text), "missing {text:?}:\n{rows}");
         }
@@ -4218,8 +4237,8 @@ mod layout_tests {
             // Near the bottom of the transcript, not over the input or footer.
             assert!(pill >= 10 && pill < 20, "{provider:?}: {pill}\n{rows:#?}");
             let area = app.jump_area.get();
-            assert_eq!(area.y as usize, pill, "{provider:?}");
-            assert!(area.width > 0 && area.height == 1, "{provider:?}: {area:?}");
+            assert_eq!(area.y as usize + 1, pill, "{provider:?}");
+            assert!(area.width > 0 && area.height == 3, "{provider:?}: {area:?}");
 
             app.scroll = 0;
             let rows = screen(&mut app);
@@ -4337,13 +4356,55 @@ mod layout_tests {
             let (_, buffer) = slash_screen(&mut app, 40, 20);
             let pill = app.jump_area.get();
             assert!(!pill.is_empty(), "{provider:?}");
-            let cell = &buffer[(pill.x + 1, pill.y)];
-            assert_eq!(
-                (cell.fg, cell.bg),
-                (theme.highlight_fg(), theme.accent),
-                "{provider:?}"
-            );
-            assert!(cell.modifier.contains(Modifier::BOLD), "{provider:?}");
+            assert_eq!(pill.height, 3, "{provider:?}");
+            assert_outlined(&buffer, pill, JUMP_TO_BOTTOM, theme);
+
+            // One row on a short transcript, still outlined.
+            let (_, buffer) = slash_screen(&mut app, 40, 9);
+            let pill = app.jump_area.get();
+            assert_eq!(pill.height, 1, "{provider:?}");
+            assert_outlined(&buffer, pill, JUMP_TO_BOTTOM, theme);
+        }
+    }
+
+    /// `area` holds exactly the button: accent outline at its edges, readable
+    /// label inside, all on the theme background.
+    fn assert_outlined(buffer: &ratatui::buffer::Buffer, area: Rect, label: &str, theme: Theme) {
+        let boxed = area.height == 3;
+        let y = area.y + area.height / 2;
+        let row: String = (area.x..area.right()).map(|x| buffer[(x, y)].symbol()).collect();
+        let expected = if boxed { format!("│ {label} │") } else { format!("[ {label} ]") };
+        assert_eq!(row, expected);
+        for at in area.positions() {
+            assert_eq!(buffer[at].bg, theme.bg, "{at:?}");
+        }
+        let first = &buffer[(area.x, area.y)];
+        let last = &buffer[(area.right() - 1, area.bottom() - 1)];
+        assert_eq!((first.fg, last.fg), (theme.accent, theme.accent));
+        if boxed {
+            assert_eq!((first.symbol(), last.symbol()), ("╭", "╯"));
+        }
+        let text = &buffer[(area.x + 2, y)];
+        assert_eq!(text.fg, theme.fg);
+        assert!(text.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn settings_save_button_is_outlined_in_both_sections() {
+        for provider in ProviderId::ALL {
+            for section in SettingsSection::ALL {
+                let mut app = chat(provider, "hi");
+                let theme = theme::active(provider, app.active_theme_choice());
+                let mut settings = Settings::new(None, None);
+                settings.section = section;
+                app.settings = Some(settings);
+                for (height, rows) in [(24, 3), (16, 1)] {
+                    let (_, buffer) = slash_screen(&mut app, 90, height);
+                    let save = app.settings.as_ref().unwrap().save_area.get();
+                    assert_eq!(save.height, rows, "{provider:?}");
+                    assert_outlined(&buffer, save, SAVE, theme);
+                }
+            }
         }
     }
 
