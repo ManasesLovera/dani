@@ -10,6 +10,7 @@ use ratatui::widgets::{Block as Panel, Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::{App, ChatMessage, INTRO_HELP, INTRO_STATUS, Role};
+use crate::catalog;
 use crate::markdown::{self, LinkRegion};
 use crate::question_view;
 use crate::theme::Theme;
@@ -22,6 +23,8 @@ const OUTPUT_LINES: usize = 3;
 const DIFF_LINES: usize = 40;
 const WRITE_LINES: usize = 10;
 const DETAIL_ROWS: usize = 2;
+/// Indent of the logo-less header of unified provider mode.
+pub(crate) const UNIFIED_INDENT: &str = "  ";
 
 const VERBS: [&str; 12] = [
     "Pondering", "Cooking", "Brewing", "Tinkering", "Noodling", "Simmering", "Computing",
@@ -73,11 +76,22 @@ pub fn spinner_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
             Span::styled(format!("({} · ↓ {tokens} tokens)", duration(elapsed)), muted),
         ]),
         Line::from(Span::styled(
-            format!("{GUTTER}Tip: {}", TIPS[turn % TIPS.len()]),
+            format!("{GUTTER}Tip: {}", tip(app.unified, turn)),
             muted,
         )),
         Line::from(""),
     ]
+}
+
+fn tip(unified: bool, turn: usize) -> &'static str {
+    let index = turn % TIPS.len();
+    // The last tip is about switching providers, which unified mode has no
+    // separate step for.
+    if unified && index == TIPS.len() - 1 {
+        "Press Ctrl+O to pick a model from any provider."
+    } else {
+        TIPS[index]
+    }
 }
 
 fn duration(elapsed: Duration) -> String {
@@ -92,26 +106,48 @@ fn header(app: &App, theme: Theme) -> Vec<Line<'static>> {
     // Pure black: terminal themes often draw ANSI black as grey.
     let filled = body.bg(Color::Rgb(0, 0, 0));
     let muted = Style::default().fg(theme.muted);
+    let title = [
+        Span::styled("dani", Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)),
+        Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), muted),
+    ];
+    // Three rows either way: the transcript treats them as the header when
+    // copying.
+    let [first, second, third] = if app.unified {
+        let model = catalog::find_model(app.provider, app.model)
+            .map_or_else(|| app.model.to_string(), catalog::unified_label);
+        [
+            [Span::raw(UNIFIED_INDENT)].into_iter().chain(title).collect::<Vec<_>>(),
+            vec![Span::raw(UNIFIED_INDENT), Span::styled(model, muted)],
+            vec![Span::raw(UNIFIED_INDENT), Span::styled(app.path.clone(), muted)],
+        ]
+    } else {
+        [
+            [
+                Span::styled(" ▐", body),
+                // The gaps in these glyphs are the eyes.
+                Span::styled("▛███▛█", filled),
+                Span::raw("   "),
+            ]
+            .into_iter()
+            .chain(title)
+            .collect(),
+            vec![
+                Span::styled("▝▜", body),
+                Span::styled("█████", filled),
+                Span::styled("█▀  ", body),
+                Span::styled(format!("{} · Claude", ui::model_short(app)), muted),
+            ],
+            vec![
+                Span::styled(" ▝▝   ▝▝   ", body),
+                Span::styled(app.path.clone(), muted),
+            ],
+        ]
+    };
     vec![
         Line::from(""),
-        Line::from(vec![
-            Span::styled(" ▐", body),
-            // The gaps in these glyphs are the eyes.
-            Span::styled("▛███▛█", filled),
-            Span::raw("   "),
-            Span::styled("dani", Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)),
-            Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), muted),
-        ]),
-        Line::from(vec![
-            Span::styled("▝▜", body),
-            Span::styled("█████", filled),
-            Span::styled("█▀  ", body),
-            Span::styled(format!("{} · Claude", ui::model_short(app)), muted),
-        ]),
-        Line::from(vec![
-            Span::styled(" ▝▝   ▝▝   ", body),
-            Span::styled(app.path.clone(), muted),
-        ]),
+        Line::from(first),
+        Line::from(second),
+        Line::from(third),
         Line::from(""),
         Line::from(vec![
             Span::styled("  Type a message to start. ", Style::default().fg(theme.fg)),
