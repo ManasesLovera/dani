@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::ZonedDateTime;
 use ratatui::layout::Rect;
 
-use crate::agents;
+use crate::agents::{self, PermissionMode};
 use crate::auth::{self, AuthStatus, KeySource};
 use crate::catalog::{self, ModelInfo, ProviderId};
 use crate::compact::CompactPopup;
@@ -139,15 +139,18 @@ pub struct ThemePicker {
 pub enum SettingsSection {
     Tasks,
     OpenRouter,
+    Interface,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 2] = [SettingsSection::Tasks, SettingsSection::OpenRouter];
+    pub const ALL: [SettingsSection; 3] =
+        [SettingsSection::Tasks, SettingsSection::OpenRouter, SettingsSection::Interface];
 
     pub fn title(self) -> &'static str {
         match self {
             SettingsSection::Tasks => "Task settings",
             SettingsSection::OpenRouter => "OpenRouter API key",
+            SettingsSection::Interface => "Interface",
         }
     }
 
@@ -155,6 +158,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Tasks => "Defaults for background tasks",
             SettingsSection::OpenRouter => "Key used for voice and OpenRouter",
+            SettingsSection::Interface => "How providers are shown",
         }
     }
 }
@@ -316,10 +320,14 @@ pub struct Settings {
     pub task_control: usize,
     pub tasks: TaskSettingsDraft,
     pub task_picker: Option<TaskModelPicker>,
+    /// The draft of unified provider mode.
+    pub unified: bool,
+    /// Whether the Save button of the Interface section is highlighted.
+    pub interface_save: bool,
     /// Where task settings are saved; `None` without a config directory.
     pub config_path: Option<PathBuf>,
     /// Screen cells of the sidebar rows drawn by the popup.
-    pub section_areas: [Cell<Rect>; 2],
+    pub section_areas: [Cell<Rect>; 3],
     /// The draft of the key saved in the credentials file.
     pub input: Input,
     /// True until the draft is edited; a paste then replaces the saved key.
@@ -359,6 +367,8 @@ impl Settings {
             task_control: 0,
             tasks: TaskSettingsDraft::from_settings(&tasks),
             task_picker: None,
+            unified: false,
+            interface_save: false,
             config_path,
             section_areas: std::array::from_fn(|_| Cell::new(Rect::default())),
             input: saved.unwrap_or_default().into(),
@@ -504,6 +514,7 @@ pub const COMMANDS: [(&str, &str); 10] = [
     ("Quit", "Exit dani"),
 ];
 
+#[derive(Clone, Copy)]
 pub struct SlashCommand {
     pub name: &'static str,
     pub arg: Option<&'static str>,
@@ -617,6 +628,8 @@ pub struct App {
     pub prompt_top: u16,
     pub slash_selected: usize,
     pub last_models: [&'static str; 3],
+    /// One interface and one model list for every provider.
+    pub unified: bool,
     /// Agents and what they work on.
     pub board: Board,
     /// Reports dani's state to Herdr when it runs inside Herdr.
@@ -800,6 +813,7 @@ impl App {
             prompt_top: 0,
             slash_selected: 0,
             last_models,
+            unified: saved.unified_providers,
             board: {
                 let mut board = Board::new(Vec::new(), saved.worktree_home());
                 board.settings = saved.tasks.clone();
@@ -1437,6 +1451,26 @@ impl App {
         Ok(())
     }
 
+    /// The provider whose interface is on screen. It decides looks and keys
+    /// only; requests, modes and effort follow `provider`.
+    pub fn style(&self) -> ProviderId {
+        if self.unified { ProviderId::Claude } else { self.provider }
+    }
+
+    /// The command palette rows, each with its index in `COMMANDS`. Unified
+    /// mode has no providers to switch between.
+    pub fn palette(&self) -> Vec<(usize, &'static str, &'static str)> {
+        COMMANDS
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !(self.unified && *index == 1))
+            .map(|(index, &(name, description))| match index {
+                0 if self.unified => (index, name, "Choose a model from any provider"),
+                _ => (index, name, description),
+            })
+            .collect()
+    }
+
     pub fn spinner(&self) -> &'static str {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         FRAMES[(self.tick as usize / 2) % FRAMES.len()]
@@ -1626,7 +1660,7 @@ impl App {
                 self.last_click = Some((now, at, count));
                 // OpenCode only selects by dragging.
                 let unit = match count {
-                    _ if self.provider == ProviderId::OpencodeGo => Unit::Char,
+                    _ if self.style() == ProviderId::OpencodeGo => Unit::Char,
                     1 => Unit::Char,
                     2 => Unit::Word,
                     _ => Unit::Line,
@@ -1780,7 +1814,7 @@ impl App {
     pub fn copy_done(&mut self, text: &str, confirmed: bool) {
         let count = text.chars().count();
         let plural = if count == 1 { "" } else { "s" };
-        let opencode = self.provider == ProviderId::OpencodeGo;
+        let opencode = self.style() == ProviderId::OpencodeGo;
         let notice = match (opencode, confirmed) {
             (true, true) => "Copied to clipboard".to_string(),
             (true, false) => "Sent to the terminal's clipboard".to_string(),
@@ -1804,9 +1838,9 @@ impl App {
         self.last_key_tick = self.tick;
         self.cancel_voice_send();
 
-        let provider = self.provider;
+        let style = self.style();
         if let Some(prompt) = self.open_question_mut() {
-            prompt.paste(&raw, provider);
+            prompt.paste(&raw, style);
             return;
         }
 
@@ -1832,8 +1866,9 @@ impl App {
             return;
         }
 
+        let filters = self.unified || self.provider != ProviderId::Claude;
         if let Some(picker) = &mut self.picker {
-            if provider != ProviderId::Claude {
+            if filters {
                 let cleaned = raw.replace(['\r', '\n'], " ");
                 picker.query.push_str(cleaned.trim());
                 picker.selected = 0;
@@ -2198,11 +2233,11 @@ impl App {
     }
 
     fn move_commands(&mut self, delta: isize) {
+        let len = self.palette().len() as isize;
         let Some(commands) = &mut self.commands else {
             return;
         };
 
-        let len = COMMANDS.len() as isize;
         commands.selected = (commands.selected as isize + delta).rem_euclid(len) as usize;
     }
 
@@ -2211,7 +2246,10 @@ impl App {
             return;
         };
 
-        match commands.selected {
+        let Some(&(command, ..)) = self.palette().get(commands.selected) else {
+            return;
+        };
+        match command {
             0 => self.open_picker(),
             1 => self.switch_provider(),
             2 => self.cycle_mode(),
@@ -2226,7 +2264,36 @@ impl App {
         }
     }
 
+    /// The unified list takes every character as filter text, so Tab, not `s`,
+    /// picks for this session only.
+    fn handle_unified_picker_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Up => self.move_picker(-1),
+            KeyCode::Down => self.move_picker(1),
+            KeyCode::Left => self.cycle_effort(-1),
+            KeyCode::Right => self.cycle_effort(1),
+            KeyCode::Enter => self.accept_picker(false),
+            KeyCode::Tab => self.accept_picker(true),
+            KeyCode::Backspace => self.picker_backspace(),
+            KeyCode::Char('u') if control => {
+                if let Some(picker) = &mut self.picker {
+                    picker.query.clear();
+                    picker.selected = 0;
+                }
+            }
+            KeyCode::Char(c) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.picker_push(c);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_picker_key(&mut self, key: KeyEvent) {
+        if self.unified {
+            return self.handle_unified_picker_key(key);
+        }
         match key.code {
             KeyCode::Esc => self.picker = None,
             KeyCode::Up => self.move_picker(-1),
@@ -2281,8 +2348,13 @@ impl App {
             .unwrap_or("")
     }
 
-    fn picker_models(&self) -> Vec<&'static ModelInfo> {
-        catalog::search_models(self.provider, self.picker_query())
+    /// The rows of the model picker for what has been typed.
+    pub fn picker_models(&self) -> Vec<&'static ModelInfo> {
+        if self.unified {
+            catalog::rank_models(self.picker_query())
+        } else {
+            catalog::search_models(self.provider, self.picker_query())
+        }
     }
 
     fn picker_push(&mut self, c: char) {
@@ -2313,8 +2385,14 @@ impl App {
     }
 
     fn open_picker(&mut self) {
-        let selected = catalog::models_for(self.provider)
-            .position(|model| model.id == self.model)
+        let listed = if self.unified {
+            catalog::rank_models("")
+        } else {
+            catalog::models_for(self.provider).collect()
+        };
+        let selected = listed
+            .iter()
+            .position(|model| model.provider == self.provider && model.id == self.model)
             .unwrap_or(0);
 
         self.auth_status = ProviderId::ALL.map(auth::status);
@@ -2361,7 +2439,9 @@ impl App {
     fn open_settings(&mut self) {
         self.picker = None;
         self.commands = None;
-        self.settings = Some(Settings::new(config::credentials_path(), auth::openrouter_env_key()));
+        let mut settings = Settings::new(config::credentials_path(), auth::openrouter_env_key());
+        settings.unified = self.unified;
+        self.settings = Some(settings);
     }
 
     fn handle_settings_key(&mut self, key: KeyEvent) {
@@ -2428,6 +2508,19 @@ impl App {
                             _ => {}
                         },
                         SettingsFocus::Pane => match settings.section {
+                            SettingsSection::Interface => match list_code {
+                                KeyCode::Left => settings.focus = SettingsFocus::Sidebar,
+                                KeyCode::Up | KeyCode::Down => {
+                                    settings.interface_save = !settings.interface_save;
+                                }
+                                KeyCode::Enter | KeyCode::Char(' ') if settings.interface_save => {
+                                    save = true;
+                                }
+                                KeyCode::Enter | KeyCode::Char(' ') => {
+                                    settings.unified = !settings.unified;
+                                }
+                                _ => {}
+                            },
                             SettingsSection::Tasks => match list_code {
                                 KeyCode::Left => settings.focus = SettingsFocus::Sidebar,
                                 KeyCode::Up => settings.move_task_control(-1),
@@ -2515,6 +2608,7 @@ impl App {
         match self.settings.as_ref().map(|settings| settings.section) {
             Some(SettingsSection::Tasks) => self.save_task_settings(),
             Some(SettingsSection::OpenRouter) => self.save_settings(),
+            Some(SettingsSection::Interface) => self.save_interface_settings(),
             None => {}
         }
     }
@@ -2541,6 +2635,31 @@ impl App {
         self.next_snapshot = 0;
         self.settings = None;
         self.set_notice("Task settings saved".to_string());
+    }
+
+    /// Writes and applies unified provider mode; a failure keeps the popup open.
+    fn save_interface_settings(&mut self) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let unified = settings.unified;
+        let saved = match &settings.config_path {
+            Some(path) => {
+                config::save_unified_providers(path, unified).map_err(|err| err.to_string())
+            }
+            None => Err("no config directory".to_string()),
+        };
+        if let Err(err) = saved {
+            let message = format!("Could not save interface settings: {err}");
+            settings.result = Some(message.clone());
+            self.set_notice(message);
+            return;
+        }
+
+        self.unified = unified;
+        self.settings = None;
+        let state = if unified { "on" } else { "off" };
+        self.set_notice(format!("Unified provider mode {state}"));
     }
 
     /// Writes the draft and closes the popup; a failure keeps it open.
@@ -2632,11 +2751,11 @@ impl App {
     }
 
     fn accept_picker(&mut self, session_only: bool) {
+        let models = self.picker_models();
         let Some(picker) = self.picker.take() else {
             return;
         };
 
-        let models = catalog::search_models(self.provider, &picker.query);
         if let Some(model) = models.get(picker.selected).copied() {
             self.select_model(model, !session_only);
         }
@@ -2644,6 +2763,9 @@ impl App {
 
     pub fn select_model(&mut self, model: &'static ModelInfo, persist: bool) {
         let changed = self.provider != model.provider || self.model != model.id;
+        if self.unified && self.provider != model.provider {
+            self.carry_mode(model.provider);
+        }
         self.provider = model.provider;
         self.model = model.id;
         self.last_models[model.provider.index()] = model.id;
@@ -2659,7 +2781,31 @@ impl App {
         }
     }
 
+    /// Keeps the permission level when a model brings another provider, so
+    /// that picking one never leaves plan mode behind.
+    fn carry_mode(&mut self, next: ProviderId) {
+        let modes = self.provider.modes();
+        let permission = match modes[self.mode_index[self.provider.index()] % modes.len()] {
+            "build" | "agent" => PermissionMode::Auto,
+            "ask" => PermissionMode::Manual,
+            // Anything unknown narrows to plan.
+            mode => PermissionMode::parse(mode).unwrap_or(PermissionMode::Plan),
+        };
+        let wanted = permission.provider_mode(next);
+        if let Some(index) = next.modes().iter().position(|mode| *mode == wanted) {
+            self.mode_index[next.index()] = index;
+        }
+    }
+
     fn switch_provider(&mut self) {
+        // In unified mode the provider comes with the model.
+        if self.unified {
+            if self.picker.is_none() && self.open_question().is_none() {
+                self.open_picker();
+            }
+            return;
+        }
+
         let next = ProviderId::ALL[(self.provider.index() + 1) % ProviderId::ALL.len()];
         let model_id = self.last_models[next.index()];
         let model =
@@ -2764,7 +2910,7 @@ impl App {
 
     fn handle_tool_confirm_key(&mut self, key: KeyEvent) {
         // Only the Claude sheet draws numbered options with a highlight.
-        let numbered = self.provider == ProviderId::Claude;
+        let numbered = self.style() == ProviderId::Claude;
         let chat = match self.agent_prompt {
             Some(id) => match self.board.chat_mut(id) {
                 Some(chat) => chat,
@@ -2832,9 +2978,9 @@ impl App {
             KeyCode::PageUp => self.scroll_up(10),
             KeyCode::PageDown => self.scroll_down(10),
             _ => {
-                let provider = self.provider;
+                let style = self.style();
                 if let Some(prompt) = self.open_question_mut() {
-                    let outcome = prompt.handle_key(key, provider);
+                    let outcome = prompt.handle_key(key, style);
                     self.close_question(outcome);
                 }
             }
@@ -2847,7 +2993,7 @@ impl App {
         if outcome == Outcome::Open {
             return;
         }
-        let provider = self.provider;
+        let provider = self.style();
         if self.runner_enabled
             && let Some(id) = self.agent_prompt
         {
@@ -3002,7 +3148,17 @@ impl App {
             return;
         };
 
-        let result = if let Some((provider, model)) = target.split_once('/') {
+        let labelled = self
+            .unified
+            .then(|| catalog::rank_models(""))
+            .and_then(|models| {
+                models
+                    .into_iter()
+                    .find(|model| catalog::unified_label(model).eq_ignore_ascii_case(target))
+            });
+        let result = if let Some(model) = labelled {
+            Ok(model)
+        } else if let Some((provider, model)) = target.split_once('/') {
             match ProviderId::from_slug(provider) {
                 Some(provider) => catalog::find_model(provider, model).ok_or_else(|| {
                     format!(
@@ -3080,9 +3236,10 @@ impl App {
         if let Some(label) = self.session_label() {
             self.system(format!("Session: {label}"));
         }
+        let switch = if self.unified { "Ctrl+O model list" } else { "Ctrl+O provider" };
         self.system(
             "Commands: /model, /mode, /effort, /sessions, /agents, /theme, /settings, /usage, /compact [@model] [instructions], /clear, /stop, /resume, /commands, /help, /quit, /exit. /settings holds task defaults and the OpenRouter API key. !<command> runs a shell command. Keys: Ctrl+V/Alt+V paste image (or drag-and-drop), Alt+Enter queue, Shift+Enter newline, Alt+G or clicking Jump to bottom jumps to bottom (Ctrl+Enter/Ctrl+End also jump to bottom), Ctrl+Home jump to top, Ctrl+O provider, Shift+Tab mode, Ctrl+T tasks, Ctrl+P commands, Ctrl+K cyber kill switch."
-                .to_string(),
+                .replace("Ctrl+O provider", switch),
         );
     }
 
@@ -4241,6 +4398,101 @@ mod runner_client_tests {
 }
 
 #[cfg(test)]
+mod unified_mode_tests {
+    use super::*;
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_key(KeyEvent::new(code, modifiers));
+    }
+
+    fn enter(app: &mut App, text: &str) {
+        app.input.set(text);
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    fn chat() -> App {
+        let mut app = App::new();
+        app.unified = true;
+        app
+    }
+
+    #[test]
+    fn picking_a_model_picks_its_provider() {
+        let mut app = chat();
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(app.picker.is_some());
+        assert_eq!(app.provider, ProviderId::OpencodeGo);
+        // `s`, `j` and `k` are filter text here, not commands.
+        for c in "sonnet 5.5".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!((app.provider, app.model), (ProviderId::Antigravity, "claude-sonnet-5-5"));
+        assert_eq!(config::load().model.as_deref(), Some("claude-sonnet-5-5"));
+
+        enter(&mut app, "/model anthropic/opus-5.6");
+        assert_eq!((app.provider, app.model), (ProviderId::Claude, "claude-opus-5-6"));
+        enter(&mut app, "/model gemini/carbon");
+        assert_eq!((app.provider, app.model), (ProviderId::Antigravity, "gemini-4-carbon"));
+    }
+
+    #[test]
+    fn tab_picks_for_this_session_only() {
+        let mut app = chat();
+        enter(&mut app, "/model");
+        for c in "opus".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.model, "claude-opus-5-6");
+        assert_eq!(config::load().model, None);
+    }
+
+    #[test]
+    fn changing_provider_keeps_the_permission_level() {
+        let mut app = chat();
+        enter(&mut app, "/model anthropic/opus-5.6");
+        for (mode, opencode) in [("plan", "plan"), ("manual", "ask"), ("acceptEdits", "ask"), ("auto", "build")] {
+            let index = ProviderId::Claude.modes().iter().position(|m| *m == mode).unwrap();
+            app.mode_index[ProviderId::Claude.index()] = index;
+            enter(&mut app, "/model opencode-go/glm-5.4");
+            assert_eq!(app.mode(), opencode, "{mode}");
+            enter(&mut app, "/model anthropic/opus-5.6");
+        }
+    }
+
+    #[test]
+    fn settings_switch_unified_mode_on_and_off() {
+        let mut app = App::new();
+        assert!(!app.unified);
+        for wanted in [true, false] {
+            enter(&mut app, "/settings");
+            for code in [KeyCode::Down, KeyCode::Down, KeyCode::Right, KeyCode::Enter] {
+                press(&mut app, code, KeyModifiers::NONE);
+            }
+            // Nothing changes until it is saved.
+            assert_eq!(app.unified, !wanted);
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.settings.is_none());
+            assert_eq!(app.unified, wanted);
+            assert_eq!(App::new().unified, wanted);
+        }
+    }
+
+    #[test]
+    fn the_palette_drops_provider_switching() {
+        let mut app = chat();
+        assert!(app.palette().iter().all(|(_, name, _)| *name != "Switch provider"));
+        app.commands = Some(CommandPalette { selected: 1 });
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!((app.provider, app.mode()), (ProviderId::OpencodeGo, "ask"));
+        app.unified = false;
+        assert_eq!(app.palette().len(), COMMANDS.len());
+    }
+}
+
+#[cfg(test)]
 mod theme_picker_tests {
     use super::*;
 
@@ -4836,7 +5088,11 @@ mod settings_tests {
         press(&mut app, KeyCode::Char('j'), none);
         assert_eq!(section(&app), SettingsSection::OpenRouter);
         press(&mut app, KeyCode::Char('j'), none);
+        assert_eq!(section(&app), SettingsSection::Interface);
+        press(&mut app, KeyCode::Char('j'), none);
         assert_eq!(section(&app), SettingsSection::Tasks);
+        press(&mut app, KeyCode::Char('k'), none);
+        assert_eq!(section(&app), SettingsSection::Interface);
         press(&mut app, KeyCode::Char('k'), none);
         assert_eq!(section(&app), SettingsSection::OpenRouter);
         press(&mut app, KeyCode::Char('k'), none);
@@ -4929,7 +5185,11 @@ mod settings_tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::OpenRouter);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::Interface);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::Tasks);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::Interface);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.settings.as_ref().unwrap().section, SettingsSection::OpenRouter);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);

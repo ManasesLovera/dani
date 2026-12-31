@@ -8,7 +8,7 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    App, COMMANDS, CommandPalette, Picker, Role, SLASH_COMMANDS, Settings, SettingsFocus,
+    App, CommandPalette, Picker, Role, SLASH_COMMANDS, Settings, SettingsFocus,
     SettingsSection, SlashCommand, TaskControl, TaskModelPicker, ThemePicker,
 };
 use crate::catalog::{self, ProviderId};
@@ -35,7 +35,7 @@ const SLASH_INDENT: usize = 4;
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let theme = theme::active(app.provider, app.active_theme_choice());
+    let theme = theme::active(app.style(), app.active_theme_choice());
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg)),
         frame.area(),
@@ -56,7 +56,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         // The question takes the place of the input, as in each harness.
         question_view::draw(frame, app, theme);
     } else {
-        match app.provider {
+        match app.style() {
             ProviderId::Claude => draw_claude_chat(frame, app, theme),
             ProviderId::OpencodeGo => draw_opencode_chat(frame, app, theme),
             ProviderId::Antigravity => draw_antigravity_chat(frame, app, theme),
@@ -68,7 +68,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some((chat, who)) = app.approval()
         && let Some(call) = &chat.pending_tool
     {
-        if app.provider == ProviderId::Claude {
+        if app.style() == ProviderId::Claude {
             claude_view::draw_tool_prompt(frame, app, call, chat.deny_selected, who, theme);
         } else {
             draw_tool_prompt(frame, app, call, who, theme);
@@ -133,7 +133,7 @@ fn draw_copy_notice(frame: &mut Frame, app: &App, theme: Theme) {
         return;
     };
     let screen = frame.area();
-    if app.provider == ProviderId::OpencodeGo {
+    if app.style() == ProviderId::OpencodeGo {
         let info = Color::Rgb(86, 182, 194);
         let width = (notice.chars().count() as u16 + 6).min(screen.width);
         let x = screen.right().saturating_sub(width + 2).max(screen.x);
@@ -158,7 +158,7 @@ fn draw_copy_notice(frame: &mut Frame, app: &App, theme: Theme) {
     let width = notice.chars().count() as u16;
     let x = screen.right().saturating_sub(width + 2).max(screen.x);
     let area = Rect::new(x, y, width, 1).intersection(screen);
-    let color = if app.provider == ProviderId::Claude { theme.accent2 } else { theme.muted };
+    let color = if app.style() == ProviderId::Claude { theme.accent2 } else { theme.muted };
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(Span::styled(notice, Style::default().fg(color).bg(theme.bg))),
@@ -220,7 +220,17 @@ fn draw_claude_chat(frame: &mut Frame, app: &mut App, theme: Theme) {
     status_spans.extend(status_line(app, theme).spans);
     frame.render_widget(Paragraph::new(Line::from(status_spans)), status);
 
-    let mode_color = mode_color(app.provider, app.mode());
+    let mode_color = if app.unified {
+        // One palette: each provider's mode takes the colour of its Claude peer.
+        let peer = match app.mode() {
+            "build" | "agent" => "auto",
+            "ask" => "manual",
+            mode => mode,
+        };
+        mode_color(ProviderId::Claude, peer)
+    } else {
+        mode_color(app.provider, app.mode())
+    };
     let shell_mode = app.shell_mode();
     let mut mode_spans = if shell_mode {
         vec![
@@ -506,8 +516,12 @@ const HEADER_GAP: u16 = 3;
 const CLAUDE_HEADER_WIDTH: u16 = 11;
 
 /// Columns the logo mark occupies before the header text on its three rows.
-fn header_logo_width(provider: ProviderId) -> u16 {
-    match provider {
+fn header_logo_width(app: &App) -> u16 {
+    if app.unified {
+        // No logo, only the indent.
+        return claude_view::UNIFIED_INDENT.len() as u16;
+    }
+    match app.provider {
         ProviderId::Claude => CLAUDE_HEADER_WIDTH,
         ProviderId::OpencodeGo | ProviderId::Antigravity => {
             logo::HEADER_MARK_W as u16 + HEADER_GAP
@@ -549,7 +563,7 @@ fn chat_header(app: &App, theme: Theme) -> Vec<Line<'static>> {
 }
 
 pub fn provider_lines(app: &App, theme: Theme, width: u16) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
-    if app.provider == ProviderId::Claude {
+    if app.style() == ProviderId::Claude {
         let (mut lines, links) = claude_view::transcript_lines(app, theme, width);
         let from = lines.len();
         compacting_line(app, theme, &mut lines);
@@ -567,7 +581,7 @@ fn provider_lines_marked(
     theme: Theme,
     width: u16,
 ) -> (Vec<Line<'static>>, Vec<LinkRegion>) {
-    let (mut lines, links) = if app.provider == ProviderId::Claude {
+    let (mut lines, links) = if app.style() == ProviderId::Claude {
         claude_view::transcript_lines_marked(app, theme, width)
     } else {
         transcript_lines(app, theme, width)
@@ -987,6 +1001,8 @@ fn messages_fingerprint(app: &App) -> u64 {
     hash_bytes(
         &mut hash,
         &[
+            app.unified as u8,
+            app.provider.index() as u8,
             app.streaming as u8,
             app.running_tool.is_some() as u8,
             app.pending_tool.is_some() as u8,
@@ -1020,7 +1036,7 @@ fn messages_fingerprint(app: &App) -> u64 {
 
 fn transcript_key(app: &App, theme: Theme, width: u16) -> TranscriptKey {
     TranscriptKey {
-        provider: app.provider,
+        provider: app.style(),
         theme,
         width,
         fingerprint: messages_fingerprint(app),
@@ -1128,7 +1144,7 @@ pub fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect, theme: Them
         cache.as_ref().and_then(|cache| {
             let rows = cache.row_starts.get(1..=3)?;
             Some(selection::Header {
-                width: header_logo_width(app.provider),
+                width: header_logo_width(app),
                 rows: [rows[0], rows[1], rows[2]],
             })
         })
@@ -1705,7 +1721,7 @@ const PROMPT_WIDTH: usize = 2;
 
 /// Width of the prompt prefix for the draft. OpenCode has no marker in shell mode.
 fn prompt_width(app: &App) -> usize {
-    if app.shell_mode() && app.provider == ProviderId::OpencodeGo {
+    if app.shell_mode() && app.style() == ProviderId::OpencodeGo {
         0
     } else {
         PROMPT_WIDTH
@@ -1885,7 +1901,7 @@ fn draw_mic(frame: &mut Frame, app: &App, theme: Theme) {
         theme.muted
     };
 
-    let background = if app.provider == ProviderId::OpencodeGo {
+    let background = if app.style() == ProviderId::OpencodeGo {
         theme.panel
     } else {
         theme.bg
@@ -1958,12 +1974,12 @@ fn input_lines(
     placeholder: &'static str,
     width: u16,
 ) -> (Vec<Line<'static>>, (u16, u16)) {
-    let claude = app.provider == ProviderId::Claude;
+    let claude = app.style() == ProviderId::Claude;
     let shell = app.shell_mode();
     let prompt_width = prompt_width(app);
     let prompt = || -> Option<Span<'static>> {
         // OpenCode shows no marker while typing a shell command.
-        if shell && app.provider == ProviderId::OpencodeGo {
+        if shell && app.style() == ProviderId::OpencodeGo {
             return None;
         }
         let glyph = if shell { "!" } else { theme.prompt };
@@ -1980,7 +1996,7 @@ fn input_lines(
     let (content, cursor) = input_content(app);
     if content.is_empty() {
         let hint = if shell {
-            shell_placeholder(app.provider).to_string()
+            shell_placeholder(app.style()).to_string()
         } else if let Some((id, worker)) = app.message_target() {
             format!("message {worker} about task {id}")
         } else if app.attachments.is_empty() {
@@ -2069,7 +2085,12 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
         Span::styled(format!("effort: {}", app.effort), bold(Color::LightMagenta)),
     ];
 
-    if let Some(context_used) = app.context_used_pct {
+    // Unified mode draws this line for every provider, and these figures stay
+    // behind when the model changes: Antigravity never reports its context, and
+    // only Claude reports rate limits.
+    if let Some(context_used) = app.context_used_pct
+        && app.provider != ProviderId::Antigravity
+    {
         spans.push(separator());
         spans.push(Span::styled(
             format!("ctx: {context_used:.0}% used"),
@@ -2078,7 +2099,8 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
     }
 
     let mut rate = String::new();
-    if let Some(used) = app.five_hour_used_pct {
+    let limited = app.provider == ProviderId::Claude;
+    if let Some(used) = app.five_hour_used_pct.filter(|_| limited) {
         let remaining = (100.0 - used).max(0.0);
         rate.push_str(&format!("5h: {remaining:.0}% left"));
 
@@ -2092,7 +2114,7 @@ fn status_line(app: &App, _theme: Theme) -> Line<'static> {
         }
     }
 
-    if let Some(used) = app.seven_day_used_pct {
+    if let Some(used) = app.seven_day_used_pct.filter(|_| limited) {
         if !rate.is_empty() {
             rate.push_str(", ");
         }
@@ -2318,11 +2340,98 @@ fn diff_line(
 }
 
 fn draw_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
+    if app.unified {
+        return draw_unified_picker(frame, app, picker, theme);
+    }
     match app.provider {
         ProviderId::Claude => draw_claude_picker(frame, app, picker, theme),
         ProviderId::OpencodeGo => draw_opencode_picker(frame, app, picker, theme),
         ProviderId::Antigravity => draw_antigravity_picker(frame, app, picker, theme),
     }
+}
+
+/// The one list of every provider's models, in the Claude Code sheet.
+fn draw_unified_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
+    let area = frame.area();
+    let height = (area.height as u32 * 70 / 100)
+        .max(12)
+        .min(area.height as u32) as u16;
+    let sheet = Rect::new(area.x, area.bottom() - height, area.width, height);
+    frame.render_widget(Clear, sheet);
+    app.overlay.set(sheet);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(theme.border))
+            .style(Style::default().bg(theme.bg)),
+        sheet,
+    );
+    let inner = Rect::new(
+        sheet.x + 2.min(sheet.width),
+        sheet.y + 1.min(sheet.height),
+        sheet.width.saturating_sub(4),
+        sheet.height.saturating_sub(1),
+    );
+
+    let muted = Style::default().fg(theme.muted);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Select model",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled("Search: ", muted),
+            Span::styled(picker.query.clone(), Style::default().fg(theme.fg)),
+            Span::styled("▏", Style::default().fg(theme.accent)),
+        ]),
+        Line::from(""),
+    ];
+
+    let models = app.picker_models();
+    // Three rows above the list and four below; scroll to keep the pick in view.
+    let room = (inner.height as usize).saturating_sub(lines.len() + 4).max(1);
+    let first = (picker.selected + 1).saturating_sub(room);
+    if models.is_empty() {
+        lines.push(Line::from(Span::styled("  No models match", muted)));
+    }
+    for (index, model) in models.iter().enumerate().skip(first).take(room) {
+        let selected = index == picker.selected;
+        let name_style = if selected {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let mut spans = vec![
+            Span::styled(if selected { "> " } else { "  " }, Style::default().fg(theme.accent)),
+            Span::styled(format!("{:<38}", catalog::unified_label(model)), name_style),
+        ];
+        if model.provider == app.provider && model.id == app.model {
+            spans.push(Span::styled("✓ ", Style::default().fg(theme.ok)));
+        }
+        if !app.auth_status[model.provider.index()].is_ready() {
+            spans.push(Span::styled("not signed in · ", Style::default().fg(theme.warn)));
+        }
+        spans.push(Span::styled(model.blurb, muted));
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("● ", Style::default().fg(theme.effort)),
+        Span::styled(
+            format!("{} effort", capitalize(app.effort)),
+            Style::default().fg(theme.effort),
+        ),
+        Span::styled("  ←/→ to adjust", muted),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "type to filter · ↑/↓ navigate · Enter save · Tab session only · Esc cancel",
+        muted,
+    )));
+
+    // No wrapping: each model keeps to one row.
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_claude_picker(frame: &mut Frame, app: &App, picker: &Picker, theme: Theme) {
@@ -2631,7 +2740,7 @@ fn draw_antigravity_picker(frame: &mut Frame, app: &App, picker: &Picker, theme:
 /// The `/compact` popup, framed as each harness frames its model picker.
 fn draw_compact(frame: &mut Frame, app: &App, popup: &CompactPopup, theme: Theme) {
     let screen = frame.area();
-    let inner = match app.provider {
+    let inner = match app.style() {
         ProviderId::Claude => {
             let height = screen.height.min(20);
             let sheet = Rect::new(screen.x, screen.bottom() - height, screen.width, height);
@@ -2859,7 +2968,82 @@ fn draw_settings(frame: &mut Frame, app: &App, settings: &Settings, theme: Theme
     match settings.section {
         SettingsSection::Tasks => draw_task_settings(frame, settings, pane, theme),
         SettingsSection::OpenRouter => draw_openrouter_settings(frame, settings, pane, theme),
+        SettingsSection::Interface => draw_interface_settings(frame, settings, pane, theme),
     }
+}
+
+fn draw_interface_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme: Theme) {
+    if pane.width < 2 || pane.height == 0 {
+        return;
+    }
+    let inner = Rect {
+        x: pane.x + 1,
+        width: pane.width - 1,
+        ..pane
+    };
+    let muted = Style::default().fg(theme.muted);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .split(inner);
+
+    let focused = settings.focus == SettingsFocus::Pane;
+    let toggle = !settings.interface_save;
+    let label_style = if toggle && focused {
+        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.fg)
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            settings.section.title(),
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(settings.section.description(), muted)),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(if toggle { "› " } else { "  " }, Style::default().fg(theme.accent)),
+            Span::styled("Unified provider mode", label_style),
+        ]),
+        Line::from(vec![
+            Span::raw("    "),
+            Span::styled(
+                if settings.unified { "On" } else { "Off" },
+                if toggle { Style::default().fg(theme.accent2) } else { muted },
+            ),
+        ]),
+        Line::from(Span::styled("    One interface and model list for all providers", muted)),
+    ];
+    if let Some(result) = &settings.result {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(result.clone(), Style::default().fg(theme.accent2))));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
+
+    let label = "[ Save ]";
+    let button = Rect {
+        width: (label.chars().count() as u16).min(chunks[1].width),
+        ..chunks[1]
+    };
+    settings.save_area.set(button);
+    let mut style = Style::default()
+        .fg(theme.highlight_fg())
+        .bg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    if focused && settings.interface_save {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(label, style))), button);
+    let keys = if focused { "↑/↓ select · enter change" } else { "↑/↓ section · → pane" };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(keys, muted)),
+            Line::from(Span::styled("ctrl+s save · esc cancel", muted)),
+        ]),
+        chunks[2],
+    );
 }
 
 fn draw_openrouter_settings(frame: &mut Frame, settings: &Settings, pane: Rect, theme: Theme) {
@@ -3164,9 +3348,10 @@ fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette,
 
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
 
-    let items: Vec<ListItem> = COMMANDS
+    let palette = app.palette();
+    let items: Vec<ListItem> = palette
         .iter()
-        .map(|(name, description)| {
+        .map(|(_, name, description)| {
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{name:<16}"), Style::default().fg(theme.fg)),
                 Span::styled(*description, Style::default().fg(theme.muted)),
@@ -3184,7 +3369,7 @@ fn draw_command_palette(frame: &mut Frame, app: &App, commands: &CommandPalette,
         .highlight_symbol("> ");
 
     let mut state = ListState::default();
-    state.select(Some(commands.selected.min(COMMANDS.len() - 1)));
+    state.select(Some(commands.selected.min(palette.len() - 1)));
     frame.render_stateful_widget(list, chunks[0], &mut state);
 
     let status = app.auth_status[app.provider.index()];
@@ -3366,7 +3551,17 @@ fn draw_slash_popup(frame: &mut Frame, app: &App, theme: Theme) {
     let items: Vec<Vec<Line>> = matches
         .iter()
         .enumerate()
-        .map(|(index, command)| slash_item(command, index == selected, width, theme))
+        .map(|(index, command)| {
+            let selected = index == selected;
+            if app.unified && command.name == "/model" {
+                let unified = SlashCommand {
+                    description: "Choose a model from any provider",
+                    ..**command
+                };
+                return slash_item(&unified, selected, width, theme);
+            }
+            slash_item(command, selected, width, theme)
+        })
         .collect();
 
     // Whole commands only, scrolled just far enough to reach the selected one.
@@ -3506,6 +3701,73 @@ mod layout_tests {
         ] {
             assert!(text.contains(needle), "{needle}:\n{text}");
         }
+    }
+
+    #[test]
+    fn unified_mode_draws_the_claude_view_without_the_logo_for_every_provider() {
+        for provider in ProviderId::ALL {
+            let mut app = App::new();
+            app.unified = true;
+            app.select_model(catalog::default_model(provider), false);
+            let label = catalog::unified_label(catalog::default_model(provider));
+            let shown = screen(&mut app).join("\n");
+            assert!(shown.contains(&label), "{provider:?}: {shown}");
+            assert!(shown.contains("❯"), "{provider:?}: {shown}");
+            assert!(shown.contains("shift+tab to cycle"), "{provider:?}: {shown}");
+            assert!(!shown.contains('▛') && !shown.contains('▝'), "{provider:?}: {shown}");
+
+            app.unified = false;
+            app.provider = ProviderId::Claude;
+            app.model = catalog::default_model(ProviderId::Claude).id;
+            let shown = screen(&mut app).join("\n");
+            assert!(shown.contains('▛') && shown.contains("· Claude"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn unified_status_line_drops_figures_of_another_provider() {
+        let mut app = chat(ProviderId::Claude, "hi");
+        app.unified = true;
+        app.context_used_pct = Some(30.0);
+        app.five_hour_used_pct = Some(60.0);
+        app.seven_day_used_pct = Some(20.0);
+        let mut status = |provider| {
+            app.select_model(catalog::default_model(provider), false);
+            screen_at(&mut app, 200, 20).join("\n")
+        };
+        let shown = status(ProviderId::Claude);
+        assert!(shown.contains("5h: 40% left") && shown.contains("7d: 80% left"), "{shown}");
+        for provider in [ProviderId::OpencodeGo, ProviderId::Antigravity] {
+            let shown = status(provider);
+            assert!(!shown.contains("5h:") && !shown.contains("7d:"), "{shown}");
+        }
+        assert!(!status(ProviderId::Antigravity).contains("ctx:"));
+    }
+
+    #[test]
+    fn the_unified_picker_lists_every_provider_and_filters() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = chat(ProviderId::OpencodeGo, "hi");
+        app.unified = true;
+        for c in "/model".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        let shown = screen_at(&mut app, 100, 30).join("\n");
+        assert!(shown.contains("> opencode-go/deepseek-v4.1-flash"), "{shown}");
+        for c in "sonnet".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        let rows = screen_at(&mut app, 100, 30);
+        let at = |needle: &str| rows.iter().position(|row| row.contains(needle));
+        let newest = at("> anthropic/sonnet-5.6").expect("newest Sonnet first");
+        assert_eq!(at("antigravity/sonnet-5.5"), Some(newest + 1));
+        assert!(!rows[newest..].iter().any(|row| row.contains("opencode-go/")), "{rows:?}");
+        // A short screen scrolls the list to the pick instead of cutting it off.
+        app.picker = Some(Picker { selected: catalog::MODELS.len() - 1, query: String::new() });
+        let last = catalog::unified_label(catalog::MODELS.last().unwrap());
+        let shown = screen_at(&mut app, 80, 14).join("\n");
+        assert!(shown.contains(&format!("> {last}")), "{shown}");
     }
 
     #[test]

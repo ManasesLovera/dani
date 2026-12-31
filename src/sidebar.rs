@@ -524,7 +524,7 @@ fn fg(color: Color) -> Style {
 }
 
 fn title_style(app: &App, theme: Theme) -> Style {
-    let color = if app.provider == ProviderId::Claude && theme.bg == Color::Reset {
+    let color = if app.style() == ProviderId::Claude && theme.bg == Color::Reset {
         Color::Rgb(72, 150, 140)
     } else {
         theme.accent

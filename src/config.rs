@@ -15,6 +15,9 @@ pub struct Config {
     pub theme: Option<String>,
     /// Folder for the git worktrees of agents; `~/dev/worktrees` by default.
     pub worktrees: Option<String>,
+    /// One Claude Code-style interface and one model list for every provider.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unified_providers: bool,
     /// Defaults for background tasks, edited in `/settings`.
     #[serde(skip_serializing_if = "TaskSettings::is_empty")]
     pub tasks: TaskSettings,
@@ -381,14 +384,7 @@ pub fn save(config: &Config) -> io::Result<()> {
 /// Writes the `[tasks]` table of a config file, keeping every other field and
 /// table, including ones edited by hand. An invalid file is left alone.
 pub fn save_tasks(path: &Path, tasks: &TaskSettings) -> io::Result<()> {
-    let invalid =
-        || io::Error::new(io::ErrorKind::InvalidData, "config.toml is not valid TOML");
-    let mut table: toml::Table = match fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => text.parse().map_err(|_| invalid())?,
-        Ok(_) => toml::Table::new(),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
-        Err(err) => return Err(err),
-    };
+    let mut table = read_table(path)?;
 
     if tasks.is_empty() {
         table.remove("tasks");
@@ -408,7 +404,35 @@ pub fn save_tasks(path: &Path, tasks: &TaskSettings) -> io::Result<()> {
         table.insert("tasks".into(), toml::Value::Table(section));
     }
 
-    let text = toml::to_string_pretty(&table).map_err(|_| invalid())?;
+    write_table(path, &table)
+}
+
+/// Writes `unified_providers`, keeping the rest of the file like `save_tasks`.
+pub fn save_unified_providers(path: &Path, on: bool) -> io::Result<()> {
+    let mut table = read_table(path)?;
+    if on {
+        table.insert("unified_providers".into(), true.into());
+    } else {
+        table.remove("unified_providers");
+    }
+    write_table(path, &table)
+}
+
+fn invalid_config() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "config.toml is not valid TOML")
+}
+
+fn read_table(path: &Path) -> io::Result<toml::Table> {
+    match fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => text.parse().map_err(|_| invalid_config()),
+        Ok(_) => Ok(toml::Table::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_table(path: &Path, table: &toml::Table) -> io::Result<()> {
+    let text = toml::to_string_pretty(table).map_err(|_| invalid_config())?;
     replace_file(path, &text)
 }
 
@@ -507,6 +531,22 @@ mod tests {
     }
 
     #[test]
+    fn unified_providers_defaults_off_and_saves_without_touching_the_rest() {
+        let path = temp("unified").with_file_name("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "theme = \"dark\"\n[sandbox]\nruntime = \"podman\"\n").unwrap();
+        let load = || toml::from_str::<Config>(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!load().unified_providers);
+        save_unified_providers(&path, true).unwrap();
+        let config = load();
+        assert!(config.unified_providers);
+        assert_eq!(config.theme.as_deref(), Some("dark"));
+        assert_eq!(config.sandbox.runtime.as_deref(), Some("podman"));
+        save_unified_providers(&path, false).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("unified"));
+    }
+
+    #[test]
     fn saving_tasks_keeps_a_symlinked_config_and_its_mode() {
         let real = temp("replace").with_file_name("real.toml");
         let link = real.with_file_name("config.toml");
@@ -581,6 +621,7 @@ mod tests {
             auto_clean_worktree: false,
         };
         let config = Config {
+            unified_providers: false,
             guardrails: None,
             provider: Some("claude".into()),
             model: Some("claude-sonnet-5-6".into()),

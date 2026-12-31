@@ -73,7 +73,7 @@ streaming; use `/quit` to exit.
 | Double / triple click | Copy a word / a line (Claude and Antigravity views) |
 | `Shift+Tab` | Switch agent mode for the current provider |
 | `Ctrl+P` | Open the command palette |
-| `/model` | Open the current provider's model picker |
+| `/model` | Open the current provider's model picker (every provider's models in unified provider mode) |
 | `/model p/m` | Select a provider/model directly |
 | `/provider id` | Select a provider's default model |
 | `/mode` | Cycle the provider agent mode |
@@ -83,7 +83,7 @@ streaming; use `/quit` to exit.
 | `/guard [on\|off]` | Show or switch the security guardrails |
 | `/theme` | Open the Claude theme picker |
 | `/sessions` | Switch to another session or a new one; `Ctrl+D` twice deletes one |
-| `/settings` | Task settings (default models per agent, auto squash merge, worktree cleanup) in `~/.config/dani/config.toml`, and the OpenRouter API key in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it) |
+| `/settings` | Task settings (default models per agent, auto squash merge, worktree cleanup) in `~/.config/dani/config.toml`, and the OpenRouter API key in `~/.config/dani/credentials.toml` (`OPENROUTER_API_KEY` overrides it), and [unified provider mode](#unified-provider-mode) |
 | Click the mic | Start or stop [voice input](#voice-input) |
 | `/commands` | Open the command palette |
 | `/help` | Show commands |
@@ -109,6 +109,12 @@ Inside a model picker:
 | `s` | Select for this session only |
 | `Esc` | Cancel |
 | Typing | Filter models in OpenCode Go and Antigravity pickers |
+
+## Unified provider mode
+
+Off by default; switch it on under `/settings` → Interface (saved as `unified_providers` in `config.toml`). Every model is then shown in the Claude Code view, without the logo, and `/model` (or `Ctrl+O`) opens one list of all providers' models, named `anthropic/…`, `antigravity/…` (Claude through Antigravity), `gemini/…` and `opencode-go/…`. Choosing a model chooses its provider, and the permission level (plan, ask, auto) carries over.
+
+Type to filter: words match in any order and ignore `-`, `.`, `/` and spaces; better matches come first, then newer versions. `Enter` saves the pick, `Tab` uses it for this session only, `Ctrl+U` clears the filter.
 
 ## Chat
 

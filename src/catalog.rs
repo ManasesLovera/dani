@@ -622,6 +622,155 @@ pub fn search_all_models(query: &str) -> Vec<&'static ModelInfo> {
         .collect()
 }
 
+/// The `provider/model` name a model is listed under in unified provider mode.
+/// Only a label: API calls use `id`.
+pub fn unified_label(model: &ModelInfo) -> String {
+    let id = model.id;
+    if let Some(claude) = id.strip_prefix("claude-") {
+        let prefix = if model.provider == ProviderId::Claude { "anthropic" } else { "antigravity" };
+        return match claude.split_once('-') {
+            Some((family, version)) => format!("{prefix}/{family}-{}", version.replace('-', ".")),
+            None => format!("{prefix}/{claude}"),
+        };
+    }
+    if model.provider == ProviderId::OpencodeGo {
+        return format!("opencode-go/{id}");
+    }
+    let name = id.strip_prefix("gemini-").unwrap_or(id);
+    let name = match name.split_once('-') {
+        Some((version, rest)) if version.parse::<u32>().is_ok() => rest,
+        _ => name,
+    };
+    format!("gemini/{name}")
+}
+
+/// The models of every provider that match `query`, best first: by match
+/// quality, then newer version, then the model's own provider. An empty query
+/// lists them all in catalog order.
+pub fn rank_models(query: &str) -> Vec<&'static ModelInfo> {
+    let words = tokens(query);
+    if words.is_empty() {
+        return MODELS.iter().collect();
+    }
+    let mut ranked: Vec<_> = MODELS
+        .iter()
+        .filter_map(|model| {
+            let quality = match_quality(model, &squash(query), &words)?;
+            let resold = match model.provider {
+                ProviderId::Antigravity => model.id.starts_with("claude-"),
+                ProviderId::OpencodeGo => model.id.starts_with("gemini-"),
+                ProviderId::Claude => false,
+            };
+            Some(((quality, std::cmp::Reverse(version(model.id)), resold), model))
+        })
+        .collect();
+    ranked.sort_by(|(left, _), (right, _)| left.cmp(right));
+    ranked.into_iter().map(|(_, model)| model).collect()
+}
+
+/// Lowercase letters and digits only, so separators never matter.
+fn squash(text: &str) -> String {
+    text.chars().filter(|ch| ch.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Words and numbers: `Qwen3.8-max` is `qwen`, `3`, `8`, `max`.
+fn tokens(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut previous: Option<bool> = None;
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if !ch.is_alphanumeric() {
+            previous = None;
+            continue;
+        }
+        let digit = ch.is_ascii_digit();
+        match found.last_mut() {
+            Some(token) if previous == Some(digit) => token.push(ch),
+            _ => found.push(ch.to_string()),
+        }
+        previous = Some(digit);
+    }
+    found
+}
+
+/// The first version number in a model id, compared part by part.
+fn version(id: &str) -> Vec<u32> {
+    id.split(|ch: char| !ch.is_ascii_digit() && ch != '.' && ch != '-')
+        .map(|run| run.split(['.', '-']).filter_map(|part| part.parse().ok()).collect::<Vec<u32>>())
+        .find(|parts| !parts.is_empty())
+        .unwrap_or_default()
+}
+
+/// Label words that name only a provider; `gemini` and `claude` name models too.
+const PROVIDER_WORDS: [&str; 4] = ["anthropic", "antigravity", "opencode", "go"];
+
+/// How well a model matches, lower being better; None when a word matches
+/// nothing. Zero is the whole name, else the weakest word decides.
+fn match_quality(model: &ModelInfo, whole: &str, words: &[String]) -> Option<u8> {
+    let label = unified_label(model);
+    let short = label.split_once('/').map_or(label.as_str(), |(_, name)| name);
+    if [label.as_str(), short, model.id].iter().any(|name| squash(name) == whole) {
+        return Some(0);
+    }
+    // Tokens of the label and provider, then those only the display name has.
+    // Each serves one word, so `5.5` does not match `5.6`.
+    let mut own = tokens(&label);
+    for token in tokens(model.provider.label()) {
+        if !own.contains(&token) {
+            own.push(token);
+        }
+    }
+    let mut extra = tokens(model.name);
+    for token in &own {
+        if let Some(at) = extra.iter().position(|other| other == token) {
+            extra.remove(at);
+        }
+    }
+    let joined = [squash(&label), squash(model.name)];
+    let split = own.len();
+    let all: Vec<String> = own.into_iter().chain(extra).collect();
+    let mut used = vec![false; all.len()];
+    let mut worst = 0;
+    for word in words {
+        let number = word.chars().all(|ch| ch.is_ascii_digit());
+        let found = all
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !used[*at])
+            .filter_map(|(at, token)| {
+                let name_only = u8::from(at >= split);
+                if token == word {
+                    Some((name_only, at))
+                } else if token.starts_with(word.as_str()) && (!number || word.len() > 1) {
+                    // `op` means Opus before it means OpenCode.
+                    let provider = PROVIDER_WORDS.contains(&token.as_str());
+                    Some((2 + u8::from(provider || at >= split), at))
+                } else {
+                    None
+                }
+            })
+            .min();
+        let tier = match found {
+            Some((tier, at)) => {
+                used[at] = true;
+                tier
+            }
+            // Run together, as in `sonnet55`.
+            None if word.len() > 1 && joined.iter().any(|text| text.contains(word.as_str())) => 4,
+            // Letters left out, as in `snnt`.
+            None if !number && word.len() > 2 && all.iter().any(|token| abbreviates(word, token)) => 5,
+            None => return None,
+        };
+        worst = worst.max(tier);
+    }
+    Some(worst + 1)
+}
+
+/// Whether `word` is `token` with letters left out, keeping the first one.
+fn abbreviates(word: &str, token: &str) -> bool {
+    let mut rest = token.chars();
+    word.chars().next() == token.chars().next() && word.chars().all(|ch| rest.any(|other| other == ch))
+}
+
 pub fn print_catalog() {
     for provider in ProviderId::ALL {
         println!(
@@ -642,6 +791,62 @@ pub fn print_catalog() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ranked(query: &str) -> Vec<String> {
+        rank_models(query).into_iter().map(unified_label).collect()
+    }
+
+    #[test]
+    fn unified_labels_name_the_provider_and_are_unique() {
+        let labels = ranked("");
+        for label in [
+            "anthropic/sonnet-5.6",
+            "antigravity/opus-5.5",
+            "gemini/carbon",
+            "gemini/helium",
+            "opencode-go/deepseek-v4.1-flash",
+            "opencode-go/gemini-4-argon",
+        ] {
+            assert!(labels.iter().any(|found| found == label), "{label}");
+        }
+        let unique: std::collections::HashSet<_> = labels.iter().collect();
+        assert_eq!(unique.len(), MODELS.len());
+    }
+
+    #[test]
+    fn ranking_puts_the_best_and_newest_match_first() {
+        for (query, first) in [
+            ("sonnet", "anthropic/sonnet-5.6"),
+            ("Sonnet", "anthropic/sonnet-5.6"),
+            ("opus", "anthropic/opus-5.6"),
+            ("sonnet 5.5", "antigravity/sonnet-5.5"),
+            ("sonnet-5-5", "antigravity/sonnet-5.5"),
+            ("sonnet55", "antigravity/sonnet-5.5"),
+            ("5.6 sonnet", "anthropic/sonnet-5.6"),
+            ("claude", "anthropic/sonnet-5.6"),
+            ("snnt", "anthropic/sonnet-5.6"),
+            ("carbon", "gemini/carbon"),
+            ("gemini 4 carbon", "gemini/carbon"),
+            ("deep", "opencode-go/deepseek-v4.1-flash"),
+            ("flash deepseek", "opencode-go/deepseek-v4.1-flash"),
+            ("glm", "opencode-go/glm-5.4"),
+            ("glm 5.3", "opencode-go/glm-5.3"),
+        ] {
+            assert_eq!(ranked(query).first().map(String::as_str), Some(first), "{query}");
+        }
+        assert_eq!(ranked("sonnet"), ["anthropic/sonnet-5.6", "antigravity/sonnet-5.5"]);
+        assert_eq!(ranked("sonnet 5.5"), ["antigravity/sonnet-5.5"]);
+        assert_eq!(ranked("op")[..2], ["anthropic/opus-5.6", "antigravity/opus-5.5"]);
+        assert!(ranked("no-such-model").is_empty());
+        assert!(ranked("zzz").is_empty());
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(version("claude-sonnet-5-10") > version("claude-sonnet-5-9"));
+        assert!(version("qwen4-max") > version("qwen3.8-max"));
+        assert_eq!(version("deepseek-v4.1-flash"), [4, 1]);
+    }
 
     #[test]
     fn opencode_go_models_and_pricing_match() {

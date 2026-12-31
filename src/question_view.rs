@@ -57,7 +57,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, theme: Theme) {
     };
     let area = frame.area();
     let width = area.width as usize;
-    let mut sheet = match app.provider {
+    let mut sheet = match app.style() {
         ProviderId::Claude => claude(prompt, theme, width),
         ProviderId::OpencodeGo => opencode(prompt, theme, width.saturating_sub(5)),
         ProviderId::Antigravity => {
@@ -83,7 +83,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, theme: Theme) {
     sidebar::draw(frame, app, above, theme);
     frame.render_widget(Clear, below);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), below);
-    if app.provider == ProviderId::OpencodeGo {
+    if app.style() == ProviderId::OpencodeGo {
         let panel = Rect::new(below.x + 2, below.y, below.width.saturating_sub(2), height);
         let block = Block::default()
             .borders(Borders::LEFT)

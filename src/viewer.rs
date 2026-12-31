@@ -137,13 +137,16 @@ fn settings() -> (Theme, String) {
         .as_deref()
         .and_then(|slug| theme::THEMES.iter().position(|(id, _)| *id == slug))
         .unwrap_or(1);
-    let model = saved
+    let found = saved
         .model
         .as_deref()
         .and_then(|id| catalog::find_model(provider, id))
-        .unwrap_or_else(|| catalog::default_model(provider))
-        .id;
-    (theme::active(provider, choice), format!("{} / {model}", provider.label()))
+        .unwrap_or_else(|| catalog::default_model(provider));
+    if saved.unified_providers {
+        let label = catalog::unified_label(found);
+        return (theme::active(ProviderId::Claude, choice), label);
+    }
+    (theme::active(provider, choice), format!("{} / {}", provider.label(), found.id))
 }
 
 fn refresh(viewer: &mut Viewer, cache: &mut Cache, base: &PathBuf, root: &PathBuf) {
